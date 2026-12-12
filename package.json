@@ -1,0 +1,43 @@
+{
+  "name": "@oh-my-opencode/omo-opencode-port",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "All OMO features as microlithic modules in one monolithic OpenCode plugin (dual V1+V2 export). Desktop Toolkit, Browser Bridge, relay/bunshin, remote sessions and custom TUI are excluded by design.",
+  "exports": {
+    ".": {
+      "import": "./src/index.ts"
+    },
+    "./cli": {
+      "import": "./src/cli/main.ts"
+    }
+  },
+  "bin": {
+    "omo-port": "./src/cli/main.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit -p ./tsconfig.json",
+    "build:assets": "bun run ./script/build-assets.ts",
+    "check-assets": "bun run ./script/build-assets.ts --check"
+  },
+  "dependencies": {
+    "@oh-my-opencode/account-core": "workspace:*",
+    "@oh-my-opencode/isolation-core": "workspace:*",
+    "@oh-my-opencode/memory-core": "workspace:*",
+    "@oh-my-opencode/omo-config-core": "workspace:*",
+    "@oh-my-opencode/senpi-desktop-service": "workspace:*"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": ">=1.18.29",
+    "@opencode/plugin": ">=2.5.1"
+  },
+  "peerDependenciesMeta": {
+    "@opencode-ai/plugin": {
+      "optional": true
+    },
+    "@opencode/plugin": {
+      "optional": true
+    }
+  }
+}

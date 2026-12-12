@@ -1,0 +1,1004 @@
+// V2-native adapter (PLAN D3, Phase 0 addendum deep/17 §2.1-2.4, verified
+// against @opencode/plugin@2.5.1 types): Plugin.define({id, setup(ctx)}).
+// The same microlith cores compose; V2 editors receive tools/agents/commands.
+//
+// Slot hooks bridged via ctx.session.hook / ctx.tool.hook /
+// ctx.event.subscribe registrations (best-effort; Registration.dispose is
+// chained into setup cleanup, reverse order, before composed.dispose();
+// the event subscription is aborted there):
+// - slot "prompt.admission" -> hook "prompt": the V1 handler receives
+//   ({sessionID}, {message:{role:"user",parts:[{type:"text",text}]}}). The
+//   keyword-modes handler does not mutate output parts; it injects through
+//   ctx.injector (PromptGate over client.session.promptAsync, which
+//   clientFromV2 maps to ctx.session.prompt), so its ultrawork/search/...
+//   text reaches the host as a gated noReply prompt dispatch (subject to
+//   PromptGate dedupe/active semantics). Generic prompt.admission handlers
+//   that DO mutate output parts (appended text parts, a changed first part,
+//   or a synthetic/injected-marker part) have only the delta folded into
+//   input.prompt.text; the original user text is never re-appended.
+// - slot "request.context.messages" -> hook "context": handlers receive
+//   (v2Input, {messages:[{parts}]}) built from input.messages. Text parts a
+//   handler appends (memory pin, kibitzer nudge drain) are diffed per handler
+//   and appended to input.system as {type:"text",text}; input.messages itself
+//   is not mutated. Kibitzer take-once semantics are preserved because the
+//   drain happens inside its handler.
+// - slot "request.context.system" -> folded into the same "context" hook:
+//   handlers receive (v2Input, {system:string[]}) seeded from the texts of
+//   input.system; strings a handler appends (rules-injector file names) are
+//   written back to input.system as {type:"text",text} parts. Append-only to
+//   the seeded list: a handler that rewrites a seeded string in place is not
+//   folded back.
+// - slot "request.context.params" -> folded into the same "context" hook:
+//   handlers receive (v2Input, {options}) seeded with a shallow copy of
+//   input.options (SessionRequestOptions); after each handler the mutated
+//   options are merged back into the original input.options record
+//   (top-level keys set/deleted), preserving its identity for the host.
+//   The "context" hook registers once if ANY of messages/system/params
+//   handlers exist, and runs the slots in that order.
+// - slot "session.compacting" -> hook "compaction": handlers receive
+//   (v2Input, {context:[]}); kibitzer drops held nudges for the session.
+// - slot "event" -> ctx.event.subscribe({signal}) when the host exposes it:
+//   the subscription is iterated in the background (never awaited in setup)
+//   and each yielded event is forwarded to the handlers as ({event}), with a
+//   host envelope unwrapped when it carries {event:{type,...}}. Handler
+//   throws and subscription errors are contained (fallback session.error
+//   switching, goal session.idle resume). The AbortController is stored and
+//   aborted during cleanup, followed by a best-effort iterator return;
+//   cleanup does not await the loop, so an iterable that ignores the signal
+//   cannot hang teardown.
+// - slot "request.headers" -> hook "http.request" when the host exposes it:
+//   handlers receive (v2Input, {headers:Record<string,string>}) seeded from
+//   input.headers or input.request.headers, whichever the host carries (the
+//   exact http.request record is host-defined, so both are probed). After
+//   each handler the mutated headers are merged back into the originating
+//   plain record or Headers instance when object references allow, with a
+//   guarded Request rebuild as last resort; a read-only carrier drops the
+//   merge. Per-handler throws are contained.
+// - slot "tool.before" -> ONE ctx.tool.hook("execute.before") registration:
+//   handlers run in registration order, each receiving
+//   (inputV1{tool,sessionID,agent,args}, outputV1{args}) where args is the
+//   V2 tool input record, aliased in BOTH places (the planner guard reads it
+//   via the argsRecord pattern on input and output). A handler throw
+//   propagates out of the hook callback, which blocks the tool call and
+//   stops the chain (later handlers do not run). If a handler replaces
+//   outputV1.args wholesale, the replacement is written back to
+//   input.input (best-effort); in-place mutation already shares the record.
+// - slot "tool.after" -> ONE ctx.tool.hook("execute.after") registration:
+//   handlers run in registration order, best-effort (a throwing handler is
+//   contained and later handlers still run), receiving
+//   (inputV1{tool,sessionID,agent,args}, outputV1{output,args,status?,error?}).
+//   output is the V2 result payload (input.output ?? input.result ?? a
+//   second callback argument); status/error pass through when the host
+//   discriminates the outcome on the input record.
+// - slot "tool.definition" has NO V2 runtime equivalent (it is a
+//   registration-time transform on V1). It is baked instead: before the
+//   tool transform runs, each handler is invoked per tool with
+//   ({toolID:name}, {description}) in registration order (best-effort per
+//   handler) and the possibly-mutated description is what gets registered.
+//   Baked definitions are not runtime hook registrations, so they are not
+//   counted in the bridged-hooks announce count; tool.before/after are.
+//
+// - commands: editor.add execute is REAL. execute({sessionID,prompt,delivery})
+//   looks the template up in the composed registrations' commands by name,
+//   joins template + user prompt text, and dispatches through
+//   the host session-prompt method (falling back to session.command when
+//   prompt is absent or throws). The dispatch carries the combined text as
+//   prompt{text}, text, and a text part, so either host prompt shape reads it.
+// - slot "contributions": there is no runtime config hook on V2, so its
+//   runtime half stays V1-only. Its registration-time effects ride the
+//   editors: agents/tools from registrations go through the agent/tool
+//   transforms above, and provider defs found on registrations
+//   (providers/provider records) are registered through ctx.provider /
+//   ctx.auth editors when those editors exist on the host ctx (add/update
+//   probed defensively, per-def guarded).
+//
+// Slots with no V2 runtime surface stay V1-only and still compose into
+// composed.hooks on the V1 server path: command.before,
+// compaction.autocontinue, lifecycle, and the runtime half of contributions.
+// (Lifecycle dispose still runs through the setup cleanup return, which
+// chains composed.dispose().) The V2-only hooks (title, generate,
+// model.request, http.response, retry, experimental.ws.*,
+// experimental.idle) have no microlith slot consumer and are not bridged.
+import { composeFeatures, type MicroFeatureRegistry } from "./composer.ts"
+import type { HostClient } from "./host-types.ts"
+import type { ComposerDeps } from "./context.ts"
+
+export interface V2ToolEditor {
+  namespace(ns: { name: string; description?: string }): void
+  add(tool: {
+    name: string
+    description: string
+    input: Record<string, unknown>
+    execute(input: unknown, ctx: V2ToolContext): Promise<{ content: Array<{ type: "text"; text: string }> }>
+  }): void
+}
+
+export interface V2ToolContext {
+  sessionID: string
+  agent?: string
+  messageID?: string
+  id?: string
+  signal?: AbortSignal
+  progress?(update: unknown): Promise<void>
+  [key: string]: unknown
+}
+
+export type V2SessionHookName = "prompt" | "context" | "compaction" | "http.request"
+
+export interface V2SessionHookRegistration {
+  dispose?: () => void | Promise<void>
+}
+
+// ctx.tool.hook("execute.before", cb): cb receives
+// {tool, sessionID, agent, messageID, id, input} and throwing blocks the
+// tool call. ctx.tool.hook("execute.after", cb): cb receives a
+// status-discriminated record for the finished call. Registration returns
+// {dispose}, chained into setup cleanup like the session hooks.
+export type V2ToolHookName = "execute.before" | "execute.after"
+
+export interface V2ToolHookRegistration {
+  dispose?: () => void | Promise<void>
+}
+
+export interface V2SessionLike {
+  prompt?: (input: Record<string, unknown>) => Promise<unknown> | unknown
+  command?: (input: Record<string, unknown>) => Promise<unknown> | unknown
+  hook?: (
+    name: V2SessionHookName | (string & {}),
+    cb: (input: Record<string, unknown>) => Promise<void>,
+  ) => Promise<V2SessionHookRegistration | void> | V2SessionHookRegistration | void
+  [key: string]: unknown
+}
+
+export interface V2GenerateTextResult {
+  data: { text: string }
+}
+
+export interface V2GenerateLike {
+  text(input: { prompt: string; model?: unknown }): Promise<V2GenerateTextResult>
+}
+
+export interface V2ProviderEditor {
+  add?(input: { info: Record<string, unknown>; models: readonly unknown[] }): void
+  update?(providerID: string, fn: (provider: Record<string, unknown>) => void): void
+  list?(): unknown
+  get?(providerID: string): unknown
+  [key: string]: unknown
+}
+
+export interface V2Context {
+  location?: Record<string, unknown>
+  options?: Record<string, unknown>
+  experimental?: { generate?: V2GenerateLike; [key: string]: unknown }
+  generate?: V2GenerateLike
+  tool: {
+    transform(cb: (editor: V2ToolEditor) => void): Promise<unknown>
+    list?(): Promise<Array<{ id: string }>>
+    hook?(
+      name: V2ToolHookName | (string & {}),
+      cb: (input: Record<string, unknown>, ...rest: unknown[]) => Promise<void>,
+    ): Promise<V2ToolHookRegistration | void> | V2ToolHookRegistration | void
+  }
+  agent?: {
+    transform(cb: (editor: {
+      update(id: string, fn: (agent: Record<string, unknown>) => void): void
+      list?(): unknown
+    }) => void): Promise<unknown>
+  }
+  skill?: {
+    transform(cb: (editor: {
+      add(skill: { id: string; name: string; description?: string; path: string; content: string }): void
+      list?(): unknown
+    }) => void): Promise<unknown>
+  }
+  command?: {
+    transform(cb: (editor: {
+      add(def: { name: string; description?: string; execute(input: unknown): Promise<void> }): void
+    }) => void): Promise<unknown>
+  }
+  session?: V2SessionLike
+  event?: {
+    subscribe?(input: { types?: readonly string[]; signal?: AbortSignal }): Promise<AsyncIterable<unknown>> | AsyncIterable<unknown>
+    [key: string]: unknown
+  }
+  provider?: {
+    transform?(cb: (editor: V2ProviderEditor) => void): Promise<unknown>
+    [key: string]: unknown
+  }
+  auth?: {
+    transform?(cb: (editor: Record<string, unknown>) => void): Promise<unknown>
+    [key: string]: unknown
+  }
+  [key: string]: unknown
+}
+
+export interface V2PluginDef {
+  id: string
+  setup(ctx: V2Context): Promise<() => Promise<void>>
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" ? (v as Record<string, unknown>) : {}
+}
+
+function isRecordValue(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v)
+}
+
+function mergeRecordBack(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const key of Object.keys(target)) {
+    if (!(key in source)) delete target[key]
+  }
+  for (const [key, value] of Object.entries(source)) target[key] = value
+}
+
+function isHeadersLike(v: unknown): boolean {
+  if (!v || typeof v !== "object") return false
+  const rec = v as Record<string, unknown>
+  return typeof rec["forEach"] === "function" && typeof rec["set"] === "function"
+}
+
+function headersToPlain(h: unknown): Record<string, string> | undefined {
+  if (!h || typeof h !== "object" || Array.isArray(h)) return undefined
+  const out: Record<string, string> = {}
+  const forEach = (h as Record<string, unknown>)["forEach"]
+  if (typeof forEach === "function") {
+    try {
+      ;(forEach as (cb: (v: string, k: string) => void) => void).call(h, (v, k) => { out[String(k)] = String(v) })
+    } catch {
+      return undefined
+    }
+    return out
+  }
+  for (const [k, v] of Object.entries(h as Record<string, unknown>)) {
+    if (v !== undefined && v !== null) out[k] = String(v)
+  }
+  return out
+}
+
+function mergeHeadersBack(target: Record<string, unknown>, mutated: Record<string, string>): void {
+  if (isHeadersLike(target)) {
+    const currentKeys: string[] = []
+    ;(target["forEach"] as (cb: (v: string, k: string) => void) => void).call(target, (_v, k) => { currentKeys.push(String(k)) })
+    const deleteFn = target["delete"]
+    if (typeof deleteFn === "function") {
+      for (const key of currentKeys) {
+        if (!(key in mutated)) (deleteFn as (k: string) => void).call(target, key)
+      }
+    }
+    const setFn = target["set"] as (k: string, v: string) => void
+    for (const [k, v] of Object.entries(mutated)) setFn.call(target, k, String(v))
+    return
+  }
+  for (const key of Object.keys(target)) {
+    if (!(key in mutated)) delete target[key]
+  }
+  for (const [k, v] of Object.entries(mutated)) target[k] = v
+}
+
+// User text carried by a V2 command invocation: prompt may be a bare string,
+// a {text} record (the SessionPrompt shape), or a {parts} record.
+function extractCommandUserText(input: Record<string, unknown>): string {
+  const prompt = input["prompt"]
+  if (typeof prompt === "string") return prompt
+  if (isRecordValue(prompt)) {
+    if (typeof prompt["text"] === "string") return prompt["text"]
+    if (Array.isArray(prompt["parts"])) {
+      const joined = textsOfParts(prompt["parts"]).filter((t): t is string => typeof t === "string" && t.length > 0)
+      if (joined.length > 0) return joined.join("\n")
+    }
+    if (typeof prompt["content"] === "string") return prompt["content"]
+  }
+  if (typeof input["text"] === "string") return input["text"]
+  if (Array.isArray(input["parts"])) {
+    const joined = textsOfParts(input["parts"]).filter((t): t is string => typeof t === "string" && t.length > 0)
+    if (joined.length > 0) return joined.join("\n")
+  }
+  return ""
+}
+
+// Strings a system handler appended beyond its seeded snapshot: the appended
+// suffix when the seeded prefix is intact, else a multiset diff.
+function appendedSystemStrings(before: string[], after: unknown[]): string[] {
+  const afterTexts = after
+    .map((p) => (typeof p === "string" ? p : partText(p)))
+    .filter((t): t is string => typeof t === "string" && t.length > 0)
+  if (before.length <= afterTexts.length && before.every((t, i) => afterTexts[i] === t)) {
+    return afterTexts.slice(before.length)
+  }
+  const remaining = new Map<string, number>()
+  for (const t of before) remaining.set(t, (remaining.get(t) ?? 0) + 1)
+  const out: string[] = []
+  for (const t of afterTexts) {
+    const n = remaining.get(t) ?? 0
+    if (n > 0) remaining.set(t, n - 1)
+    else out.push(t)
+  }
+  return out
+}
+
+// Best-effort registration of provider defs through a host provider/auth
+// editor (ctx.provider.transform / ctx.auth.transform when present). The
+// editor shapes are probed defensively and every def is guarded, so an
+// editor that rejects a def never breaks setup.
+async function tryRegisterProviderDefs(
+  domain: unknown,
+  defs: Array<[string, Record<string, unknown>]>,
+  mode: "provider" | "auth",
+): Promise<void> {
+  if (defs.length === 0) return
+  const transform = asRecord(domain)["transform"]
+  if (typeof transform !== "function") return
+  try {
+    await (transform as (cb: (editor: unknown) => void) => Promise<unknown>)((rawEditor) => {
+      const editor = asRecord(rawEditor)
+      for (const [name, def] of defs) {
+        try {
+          const addFn = editor["add"]
+          if (mode === "provider" && typeof addFn === "function") {
+            ;(addFn as (input: { info: Record<string, unknown>; models: readonly unknown[] }) => void).call(rawEditor, {
+              info: def,
+              models: Array.isArray(def["models"]) ? (def["models"] as unknown[]) : [],
+            })
+            continue
+          }
+          if (mode === "auth" && typeof addFn === "function") {
+            ;(addFn as (input: Record<string, unknown>) => void).call(rawEditor, { name, ...def })
+            continue
+          }
+          if (mode === "auth" && typeof editor["register"] === "function") {
+            ;(editor["register"] as (input: Record<string, unknown>) => void).call(rawEditor, { name, ...def })
+            continue
+          }
+          const updateFn = editor["update"]
+          if (typeof updateFn === "function") {
+            ;(updateFn as (id: string, fn: (target: Record<string, unknown>) => void) => void).call(rawEditor, name, (target) => {
+              Object.assign(asRecord(target), def)
+            })
+          }
+        } catch { /* one provider def failing must not block the rest */ }
+      }
+    })
+  } catch { /* provider/auth editor unavailable on this host build */ }
+}
+
+type SlotHandlerFn = (input: Record<string, unknown>, output: Record<string, unknown>) => unknown
+
+function handlersForSlot(
+  registrations: Map<string, { hooks?: Array<{ slot: string; handler: unknown }> }>,
+  slot: string,
+): SlotHandlerFn[] {
+  const out: SlotHandlerFn[] = []
+  for (const reg of registrations.values()) {
+    for (const h of reg.hooks ?? []) {
+      if (h.slot === slot) out.push(h.handler as SlotHandlerFn)
+    }
+  }
+  return out
+}
+
+function partText(part: unknown): string | undefined {
+  if (typeof part === "string") return part.length > 0 ? part : undefined
+  if (part && typeof part === "object" && !Array.isArray(part)) {
+    const text = (part as Record<string, unknown>)["text"]
+    return typeof text === "string" && text.length > 0 ? text : undefined
+  }
+  return undefined
+}
+
+function textsOfParts(parts: unknown[]): Array<string | undefined> {
+  return parts.map(partText)
+}
+
+// Text a handler added relative to the snapshot taken before it ran: parts
+// appended beyond the previous length, wholly new messages, and the changed
+// suffix (or full replacement text) of a part whose text was rewritten.
+// A synthetic part (marker/injected field) replacing the first part is a
+// rewrite, so it is captured by the changed-text branch, never sent twice.
+function appendedDeltaTexts(before: Array<Array<string | undefined>>, after: unknown[][]): string[] {
+  const deltas: string[] = []
+  after.forEach((parts, messageIndex) => {
+    const beforeTexts = before[messageIndex] ?? []
+    parts.forEach((part, partIndex) => {
+      const text = partText(part)
+      if (!text) return
+      if (partIndex >= beforeTexts.length) {
+        deltas.push(text)
+        return
+      }
+      const prev = beforeTexts[partIndex] ?? ""
+      if (text !== prev) deltas.push(prev.length > 0 && text.startsWith(prev) ? text.slice(prev.length) : text)
+    })
+  })
+  return deltas.filter((t) => t.length > 0)
+}
+
+function v1PartsForMessage(message: unknown): unknown[] {
+  if (typeof message === "string") return message ? [{ type: "text", text: message }] : []
+  if (!message || typeof message !== "object" || Array.isArray(message)) return []
+  const rec = message as Record<string, unknown>
+  const raw = Array.isArray(rec["parts"])
+    ? rec["parts"]
+    : Array.isArray(rec["content"])
+      ? rec["content"]
+      : typeof rec["text"] === "string"
+        ? [{ type: "text", text: rec["text"] }]
+        : []
+  return raw.map((p) => (typeof p === "string" ? { type: "text", text: p } : p && typeof p === "object" && !Array.isArray(p) ? { ...(p as Record<string, unknown>) } : p))
+}
+
+function promptPartsOf(outputV1: Record<string, unknown>): unknown[] {
+  const message = asRecord(outputV1["message"])
+  if (Array.isArray(message["parts"])) return message["parts"] as unknown[]
+  if (Array.isArray(outputV1["parts"])) return outputV1["parts"] as unknown[]
+  return []
+}
+
+function jsonSchemaForArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const properties: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    const v = asRecord(value)
+    properties[key] = typeof v["type"] === "string" ? v : { type: "string" }
+  }
+  return { type: "object", properties, additionalProperties: true }
+}
+
+function clientFromV2(ctx: V2Context): HostClient {
+  const session = asRecord(ctx.session)
+  const prompt = session["prompt"]
+  const call = async (input: { path: { id: string }; body: Record<string, unknown> }): Promise<unknown> => {
+    if (typeof prompt === "function") {
+      return (prompt as (a: unknown) => Promise<unknown>)({ sessionID: input.path.id, ...input.body })
+    }
+    return {}
+  }
+  return {
+    session: {
+      prompt: call,
+      promptAsync: call,
+      messages: async () => ({ data: [] }),
+      abort: async () => ({}),
+    },
+  }
+}
+
+export function createV2PluginDef(deps: {
+  id: string
+  registry: MicroFeatureRegistry
+  directory?: string
+  options?: Record<string, unknown>
+  durableConfig?: Record<string, unknown>
+  announce?: (msg: string) => void
+}): V2PluginDef {
+  const announce = deps.announce ?? ((msg: string) => { try { process.stderr.write(`[omo-port] ${msg}\n`) } catch { /* stderr unavailable */ } })
+  return {
+    id: deps.id,
+    async setup(ctx: V2Context) {
+      const loc = asRecord(ctx.location)
+      const directory = deps.directory ?? String(loc["directory"] ?? loc["path"] ?? process.cwd())
+      // Host generate (verified @opencode/plugin 2.5.1): ctx.experimental.generate.text
+      // ({prompt, model?}) -> {data:{text}}; ctx.generate.text is the deprecated alias.
+      // Register a plain (prompt)=>Promise<string> in the shared services map BEFORE
+      // composing features, so memory depth resolves it as "generate-text". Guarded:
+      // a host without generate simply leaves the key absent (deterministic fallback).
+      const services = new Map<string, unknown>()
+      try {
+        const experimentalGen = asRecord(asRecord(ctx.experimental)["generate"])
+        const deprecatedGen = asRecord(ctx.generate)
+        const genOwner = typeof experimentalGen["text"] === "function"
+          ? experimentalGen
+          : typeof deprecatedGen["text"] === "function"
+            ? deprecatedGen
+            : undefined
+        if (genOwner) {
+          const rawText = (genOwner["text"] as (input: { prompt: string }) => Promise<unknown>).bind(genOwner)
+          // Dual-shape entry: (prompt: string) for semantic reflect, and
+          // ({prompt}) request objects from the semantic dream producer.
+          services.set("generate-text", async (input: string | { prompt: string }) => {
+            const prompt = typeof input === "string" ? input : input.prompt
+            const result = await rawText({ prompt })
+            if (typeof result === "string") return result
+            return (result as { data: { text: string } }).data.text
+          })
+        }
+      } catch { /* host generate unavailable: no "generate-text" service registered */ }
+      const composerDeps: ComposerDeps = {
+        client: clientFromV2(ctx),
+        directory,
+        worktree: directory,
+        options: deps.options ?? asRecord(ctx.options),
+        durableConfig: deps.durableConfig ?? {},
+        env: process.env,
+        services,
+      }
+      const composed = await composeFeatures(deps.registry, composerDeps)
+      const tools = composed.hooks.tool ?? {}
+      const toolNames = Object.keys(tools)
+      // Tool slots collected once, in registration order. tool.definition has
+      // no V2 runtime hook, so it is baked into the registered descriptions
+      // BEFORE the transform below (the editor callback itself is sync):
+      // each handler runs per tool with ({toolID}, {description}), best-effort.
+      const toolBeforeHandlers = handlersForSlot(composed.registrations, "tool.before")
+      const toolAfterHandlers = handlersForSlot(composed.registrations, "tool.after")
+      const toolDefinitionHandlers = handlersForSlot(composed.registrations, "tool.definition")
+      const toolDescriptions = new Map<string, string>()
+      for (const name of toolNames) {
+        const tool = tools[name]!
+        let description = typeof tool.description === "string" ? tool.description : ""
+        if (toolDefinitionHandlers.length > 0) {
+          const outputDef: Record<string, unknown> = { description }
+          for (const handler of toolDefinitionHandlers) {
+            try {
+              await handler({ toolID: name }, outputDef)
+            } catch { /* one definition handler failing must not block the rest */ }
+          }
+          if (typeof outputDef["description"] === "string") description = outputDef["description"]
+        }
+        toolDescriptions.set(name, description)
+      }
+      await ctx.tool.transform((editor) => {
+        editor.namespace({ name: "omo_port", description: "OMO features (monolithic microlith plugin)" })
+        for (const name of toolNames) {
+          const tool = tools[name]!
+          editor.add({
+            name,
+            description: toolDescriptions.get(name) ?? tool.description,
+            input: jsonSchemaForArgs(asRecord(tool.args)),
+            async execute(input: unknown, tctx: V2ToolContext) {
+              const result = await tool.execute(asRecord(input), {
+                sessionID: tctx.sessionID,
+                agent: tctx.agent,
+                messageID: tctx.messageID,
+                async ask() { throw new Error("ask not available via V2 adapter") },
+                abort() { tctx.signal?.throwIfAborted?.() },
+              })
+              const text = typeof result === "string" ? result : JSON.stringify(result)
+              return { content: [{ type: "text" as const, text }] }
+            },
+          })
+        }
+      })
+      // Agents + commands from composed registrations (best-effort per editor).
+      // Counts are taken from the registrations BEFORE touching host editors,
+      // so an editor that rejects still reports the intended surface honestly.
+      const agentDefs: Array<[string, Record<string, unknown>]> = []
+      const commandDefs: Array<[string, Record<string, unknown>]> = []
+      const commandTemplates = new Map<string, string>()
+      for (const reg of composed.registrations.values()) {
+        for (const [n, d] of Object.entries(asRecord(reg.agents))) agentDefs.push([n, asRecord(d)])
+        for (const [n, d] of Object.entries(asRecord(reg.commands))) {
+          const def = asRecord(d)
+          commandDefs.push([n, def])
+          if (typeof def["template"] === "string" && !commandTemplates.has(n)) commandTemplates.set(n, def["template"])
+        }
+      }
+      const agentCount = agentDefs.length
+      const commandCount = commandDefs.length
+      try {
+        if (ctx.agent && typeof ctx.agent.transform === "function") {
+          await ctx.agent.transform((editor) => {
+            for (const [name, def] of agentDefs) {
+              editor.update(name, (agent) => {
+                if (typeof def["description"] === "string") agent["description"] = def["description"]
+                if (typeof def["mode"] === "string") agent["mode"] = def["mode"]
+              })
+            }
+          })
+        }
+      } catch { /* agent editor unavailable on this host build */ }
+      try {
+        if (ctx.command && typeof ctx.command.transform === "function") {
+          await ctx.command.transform((editor) => {
+            for (const [name, def] of commandDefs) {
+              const fallbackTemplate = typeof def["template"] === "string" ? def["template"] : ""
+              editor.add({
+                name,
+                description: typeof def["template"] === "string" ? def["template"] : undefined,
+                // Real command body: template (looked up in the composed
+                // registrations by name) + user prompt text, dispatched as a
+                // session prompt. Direct dispatch (not PromptGate): a command
+                // invocation is the user turn itself, not a synthetic injection.
+                // ctx.session.command is only the fallback
+                // when prompt is absent or throws, so dispatch cannot loop
+                // back into this execute through a registered command.
+                async execute(rawInput: unknown) {
+                  const input = asRecord(rawInput)
+                  const sessionID = typeof input["sessionID"] === "string" ? input["sessionID"] : ""
+                  const template = commandTemplates.get(name) ?? fallbackTemplate
+                  const userText = extractCommandUserText(input)
+                  const combined = template && userText ? `${template}\n\n${userText}` : template || userText
+                  if (!sessionID || combined.length === 0) return
+                  const parts = [{ type: "text", text: combined }]
+                  const delivery = input["delivery"]
+                  const session = asRecord(ctx.session)
+                  try {
+                    if (typeof session["prompt"] === "function") {
+                      await (session["prompt"] as (a: Record<string, unknown>) => Promise<unknown> | unknown)({
+                        sessionID,
+                        prompt: { text: combined },
+                        text: combined,
+                        parts,
+                        ...(delivery !== undefined ? { delivery } : {}),
+                      })
+                      return
+                    }
+                  } catch { /* fall through to ctx.session.command */ }
+                  try {
+                    const commandFn = session["command"]
+                    if (typeof commandFn === "function") {
+                      await (commandFn as (a: Record<string, unknown>) => Promise<unknown> | unknown)({
+                        sessionID,
+                        command: name,
+                        prompt: userText,
+                        text: combined,
+                        parts,
+                        ...(delivery !== undefined ? { delivery } : {}),
+                      })
+                    }
+                  } catch { /* command dispatch is best-effort */ }
+                },
+              })
+            }
+          })
+        }
+      } catch { /* command editor unavailable on this host build */ }
+      // Provider/auth editors (contributions registration-time surface):
+      // provider defs carried on registrations go through ctx.provider /
+      // ctx.auth editors when those editors exist on the host ctx.
+      const providerDefs: Array<[string, Record<string, unknown>]> = []
+      for (const reg of composed.registrations.values()) {
+        const regRec = reg as unknown as Record<string, unknown>
+        for (const key of ["providers", "provider"]) {
+          for (const [n, d] of Object.entries(asRecord(regRec[key]))) {
+            const rec = asRecord(d)
+            if (Object.keys(rec).length > 0) providerDefs.push([n, rec])
+          }
+        }
+      }
+      await tryRegisterProviderDefs(ctx.provider, providerDefs, "provider")
+      await tryRegisterProviderDefs(ctx.auth ?? (ctx as Record<string, unknown>)["credential"], providerDefs, "auth")
+      // ---- V2 session hook bridge (best-effort; see header for semantics) ----
+      const hookDisposers: Array<() => void | Promise<void>> = []
+      const bridgedHookNames: string[] = []
+      const sessionHook = ctx.session?.hook
+      const registerBridgedHook = async (
+        name: V2SessionHookName,
+        cb: (input: Record<string, unknown>) => Promise<void>,
+      ): Promise<void> => {
+        if (typeof sessionHook !== "function") return
+        try {
+          const reg = await sessionHook(name, cb)
+          bridgedHookNames.push(name)
+          const dispose = reg && typeof reg === "object" ? (reg as V2SessionHookRegistration).dispose : undefined
+          if (typeof dispose === "function") {
+            hookDisposers.push(async () => { await dispose.call(reg as V2SessionHookRegistration) })
+          }
+        } catch { /* hook registration unavailable on this host build */ }
+      }
+
+      const promptHandlers = handlersForSlot(composed.registrations, "prompt.admission")
+      if (promptHandlers.length > 0) {
+        await registerBridgedHook("prompt", async (input) => {
+          const sessionID = typeof input["sessionID"] === "string" ? input["sessionID"] : ""
+          const promptRec = asRecord(input["prompt"])
+          const originalText = typeof promptRec["text"] === "string" ? promptRec["text"] : ""
+          const parts: unknown[] = [{ type: "text", text: originalText }]
+          const outputV1: Record<string, unknown> = { message: { role: "user", parts }, parts }
+          const inputV1: Record<string, unknown> = { sessionID }
+          if (typeof input["messageID"] === "string") inputV1["messageID"] = input["messageID"]
+          if (typeof input["agent"] === "string") inputV1["agent"] = input["agent"]
+          for (const handler of promptHandlers) {
+            try {
+              const before = [textsOfParts(promptPartsOf(outputV1))]
+              await handler(inputV1, outputV1)
+              for (const delta of appendedDeltaTexts(before, [promptPartsOf(outputV1)])) {
+                const current = typeof promptRec["text"] === "string" ? promptRec["text"] : ""
+                promptRec["text"] = current.length === 0 ? delta : current.endsWith("\n") ? `${current}${delta}` : `${current}\n${delta}`
+              }
+            } catch { /* one handler failing must not block the remaining handlers */ }
+          }
+        })
+      }
+
+      const contextHandlers = handlersForSlot(composed.registrations, "request.context.messages")
+      const systemHandlers = handlersForSlot(composed.registrations, "request.context.system")
+      const paramsHandlers = handlersForSlot(composed.registrations, "request.context.params")
+      if (contextHandlers.length > 0 || systemHandlers.length > 0 || paramsHandlers.length > 0) {
+        await registerBridgedHook("context", async (input) => {
+          const rawMessages = Array.isArray(input["messages"]) ? (input["messages"] as unknown[]) : []
+          const outputV1: Record<string, unknown> = {
+            messages: rawMessages.map((m) => ({ parts: v1PartsForMessage(m) })),
+          }
+          const partsNow = (): unknown[][] => {
+            const ms = outputV1["messages"]
+            return Array.isArray(ms) ? ms.map((m) => { const p = asRecord(m)["parts"]; return Array.isArray(p) ? p : [] }) : []
+          }
+          for (const handler of contextHandlers) {
+            try {
+              const before = partsNow().map(textsOfParts)
+              await handler(input, outputV1)
+              const deltas = appendedDeltaTexts(before, partsNow())
+              if (deltas.length > 0) {
+                try {
+                  const sys = input["system"]
+                  if (Array.isArray(sys)) {
+                    for (const t of deltas) (sys as unknown[]).push({ type: "text", text: t })
+                  } else {
+                    input["system"] = deltas.map((t) => ({ type: "text", text: t }))
+                  }
+                } catch { /* system part shape is host-defined; a read-only system drops the append */ }
+              }
+            } catch { /* one handler failing must not block the remaining handlers */ }
+          }
+          // request.context.system handlers (rules-injector): seeded from the
+          // current input.system texts (including any messages-slot appends
+          // above); newly appended strings fold back as text parts.
+          if (systemHandlers.length > 0) {
+            const seededTexts: string[] = []
+            const rawSeeded = input["system"]
+            if (Array.isArray(rawSeeded)) {
+              for (const p of rawSeeded) {
+                const t = partText(p)
+                if (t) seededTexts.push(t)
+              }
+            }
+            let sysStrings: unknown[] = [...seededTexts]
+            const outputSys: Record<string, unknown> = { system: sysStrings }
+            for (const handler of systemHandlers) {
+              try {
+                const beforeTexts = sysStrings
+                  .map((p) => (typeof p === "string" ? p : partText(p)))
+                  .filter((t): t is string => typeof t === "string" && t.length > 0)
+                await handler(input, outputSys)
+                const currentRaw = outputSys["system"]
+                const current: unknown[] = Array.isArray(currentRaw) ? currentRaw : []
+                sysStrings = current
+                outputSys["system"] = current
+                const appended = appendedSystemStrings(beforeTexts, current)
+                if (appended.length > 0) {
+                  try {
+                    const sys = input["system"]
+                    if (Array.isArray(sys)) {
+                      for (const t of appended) (sys as unknown[]).push({ type: "text", text: t })
+                    } else {
+                      input["system"] = appended.map((t) => ({ type: "text", text: t }))
+                    }
+                  } catch { /* system part shape is host-defined; a read-only system drops the append */ }
+                }
+              } catch { /* one handler failing must not block the remaining handlers */ }
+            }
+          }
+          // request.context.params handlers: seeded with a shallow copy of
+          // input.options; mutations merge back into the original record.
+          if (paramsHandlers.length > 0) {
+            const optionsTarget = isRecordValue(input["options"]) ? (input["options"] as Record<string, unknown>) : undefined
+            const outputParams: Record<string, unknown> = { options: optionsTarget ? { ...optionsTarget } : {} }
+            for (const handler of paramsHandlers) {
+              try {
+                await handler(input, outputParams)
+                const mutated = isRecordValue(outputParams["options"]) ? outputParams["options"] : {}
+                if (optionsTarget) {
+                  mergeRecordBack(optionsTarget, mutated)
+                } else {
+                  try { input["options"] = { ...mutated } } catch { /* host input record is read-only */ }
+                }
+              } catch { /* one handler failing must not block the remaining handlers */ }
+            }
+          }
+        })
+      }
+
+      const compactionHandlers = handlersForSlot(composed.registrations, "session.compacting")
+      if (compactionHandlers.length > 0) {
+        await registerBridgedHook("compaction", async (input) => {
+          for (const handler of compactionHandlers) {
+            try {
+              await handler(input, { context: [] })
+            } catch { /* one handler failing must not block the remaining handlers */ }
+          }
+        })
+      }
+
+      // ---- V2 tool hook bridge (best-effort registration; see header) ----
+      // ONE host registration per slot regardless of handler count; the
+      // slot name (not the V2 hook name) is what the announce count lists.
+      const toolHookFn = ctx.tool?.hook
+      const registerToolHook = async (
+        slotName: string,
+        name: V2ToolHookName,
+        cb: (input: Record<string, unknown>, ...rest: unknown[]) => Promise<void>,
+      ): Promise<void> => {
+        if (typeof toolHookFn !== "function") return
+        try {
+          const reg = await toolHookFn(name, cb)
+          bridgedHookNames.push(slotName)
+          const dispose = reg && typeof reg === "object" ? (reg as V2ToolHookRegistration).dispose : undefined
+          if (typeof dispose === "function") {
+            hookDisposers.push(async () => { await dispose.call(reg as V2ToolHookRegistration) })
+          }
+        } catch { /* hook registration unavailable on this host build */ }
+      }
+
+      const toolInputV1 = (input: Record<string, unknown>, argsRec: Record<string, unknown>): Record<string, unknown> => {
+        const inputV1: Record<string, unknown> = {
+          tool: typeof input["tool"] === "string" ? input["tool"] : "",
+          sessionID: typeof input["sessionID"] === "string" ? input["sessionID"] : "",
+          agent: typeof input["agent"] === "string" ? input["agent"] : undefined,
+          args: argsRec,
+        }
+        if (typeof input["messageID"] === "string") inputV1["messageID"] = input["messageID"]
+        if (typeof input["id"] === "string") {
+          inputV1["id"] = input["id"]
+          inputV1["callID"] = input["id"]
+        }
+        return inputV1
+      }
+
+      if (toolBeforeHandlers.length > 0) {
+        await registerToolHook("tool.before", "execute.before", async (input) => {
+          const argsRec = asRecord(input["input"] ?? input["args"])
+          const inputV1 = toolInputV1(input, argsRec)
+          const outputV1: Record<string, unknown> = { args: argsRec }
+          for (const handler of toolBeforeHandlers) {
+            // NOT caught: a guard throw blocks the tool call and stops the
+            // chain, so later handlers never run for a blocked call.
+            await handler(inputV1, outputV1)
+            const currentArgs = outputV1["args"]
+            if (currentArgs !== undefined && currentArgs !== argsRec) {
+              try { input["input"] = currentArgs } catch { /* host input record is read-only */ }
+              inputV1["args"] = currentArgs
+            }
+          }
+        })
+      }
+
+      if (toolAfterHandlers.length > 0) {
+        await registerToolHook("tool.after", "execute.after", async (input, ...rest) => {
+          const argsRec = asRecord(input["input"] ?? input["args"])
+          const second = rest[0]
+          const secondResult = second && typeof second === "object" && !Array.isArray(second) && "output" in (second as Record<string, unknown>)
+            ? (second as Record<string, unknown>)["output"]
+            : second
+          const result = input["output"] ?? input["result"] ?? input["content"] ?? secondResult
+          const inputV1 = toolInputV1(input, argsRec)
+          const outputV1: Record<string, unknown> = { output: result, args: argsRec }
+          if ("status" in input) outputV1["status"] = input["status"]
+          if ("error" in input) outputV1["error"] = input["error"]
+          for (const handler of toolAfterHandlers) {
+            try {
+              await handler(inputV1, outputV1)
+            } catch { /* best-effort: one handler failing must not block the rest */ }
+          }
+        })
+      }
+
+      // ---- V2 event bridge (ctx.event.subscribe, background iteration) ----
+      const eventHandlers = handlersForSlot(composed.registrations, "event")
+      if (eventHandlers.length > 0) {
+        const eventDomain = asRecord(ctx.event ?? (ctx as Record<string, unknown>)["events"])
+        const subscribeFn = eventDomain["subscribe"]
+        if (typeof subscribeFn === "function") {
+          const controller = new AbortController()
+          let iteratorRef: AsyncIterator<unknown> | undefined
+          const forwardEvent = async (raw: unknown): Promise<void> => {
+            const inner = asRecord(asRecord(raw)["event"])
+            const eventPayload: unknown = typeof inner["type"] === "string" || "properties" in inner ? inner : raw
+            for (const handler of eventHandlers) {
+              try {
+                await handler({ event: eventPayload }, {})
+              } catch { /* one handler failing must not block the rest */ }
+            }
+          }
+          try {
+            const iterable = await (subscribeFn as (a: { signal: AbortSignal }) => unknown).call(eventDomain, { signal: controller.signal })
+            if (iterable && typeof iterable === "object") {
+              bridgedHookNames.push("event")
+              const iterableRec = iterable as Record<symbol, unknown>
+              // Background loop: never awaited in setup. Errors are contained
+              // inside; teardown relies on abort() plus iterator return.
+              void (async (): Promise<void> => {
+                try {
+                  const asyncIterFn = iterableRec[Symbol.asyncIterator]
+                  if (typeof asyncIterFn === "function") {
+                    const iterator = (asyncIterFn as (this: unknown) => AsyncIterator<unknown>).call(iterable)
+                    iteratorRef = iterator
+                    for (;;) {
+                      if (controller.signal.aborted) break
+                      const step = await iterator.next()
+                      if (step.done) break
+                      await forwardEvent(step.value)
+                    }
+                  } else if (typeof iterableRec[Symbol.iterator] === "function") {
+                    for (const value of iterable as Iterable<unknown>) {
+                      if (controller.signal.aborted) break
+                      await forwardEvent(value)
+                    }
+                  }
+                } catch { /* subscription errors are contained */ }
+              })()
+            }
+          } catch { /* event subscription unavailable on this host build */ }
+          hookDisposers.push(async () => {
+            try { controller.abort() } catch { /* abort already fired */ }
+            try { await iteratorRef?.return?.() } catch { /* iterator already settled */ }
+            // The background loop is deliberately not awaited here: an
+            // iterable that ignores the signal must not hang cleanup.
+          })
+        }
+      }
+
+      // ---- V2 http.request bridge (request.headers slot) ----
+      const headerHandlers = handlersForSlot(composed.registrations, "request.headers")
+      if (headerHandlers.length > 0) {
+        await registerBridgedHook("http.request", async (input) => {
+          const rawHeaders = input["headers"]
+          const plainTarget: Record<string, unknown> | undefined =
+            isRecordValue(rawHeaders) && !isHeadersLike(rawHeaders) ? rawHeaders : undefined
+          let headersTarget: unknown = plainTarget ?? rawHeaders
+          if (headersTarget === undefined || headersTarget === null) {
+            const req = input["request"]
+            if (req && typeof req === "object") headersTarget = asRecord(req)["headers"]
+          }
+          const seeded = headersToPlain(headersTarget) ?? {}
+          const outputH: Record<string, unknown> = { headers: { ...seeded } }
+          for (const handler of headerHandlers) {
+            try {
+              await handler(input, outputH)
+            } catch { /* one handler failing must not block the remaining handlers */ }
+            const mutated = headersToPlain(outputH["headers"])
+            if (!mutated) continue
+            try {
+              if (isRecordValue(headersTarget)) {
+                mergeHeadersBack(headersTarget, mutated)
+              } else {
+                try { input["headers"] = { ...mutated } } catch { /* host input record is read-only */ }
+              }
+            } catch {
+              // Last resort for an immutable carrier: rebuild the Request
+              // with the mutated headers when the host record allows it.
+              try {
+                const req = input["request"]
+                if (req && typeof req === "object" && typeof (req as Record<string, unknown>)["url"] === "string" && typeof Request !== "undefined") {
+                  input["request"] = new Request(req as Request, { headers: mutated })
+                }
+              } catch { /* headers carrier is read-only; drop the merge */ }
+            }
+          }
+        })
+      }
+
+      // Skills via V2 skill editor (Skill.Info {id,name,description,path,content}).
+      // Counted from the registration up front: host transform callbacks may
+      // run after setup returns, so counting inside the callback reads 0.
+      const skillEntriesPre = asRecord(composed.registrations.get("skills-runtime")?.skills)
+      let skillCount = Object.values(skillEntriesPre).filter((raw) => typeof asRecord(raw)["body"] === "string" && (asRecord(raw)["body"] as string).length > 0).length
+      try {
+        if (ctx.skill && typeof ctx.skill.transform === "function") {
+          const skillReg = composed.registrations.get("skills-runtime")
+          const entries = asRecord(skillReg?.skills)
+          await ctx.skill.transform((editor) => {
+            for (const [name, raw] of Object.entries(entries)) {
+              const def = asRecord(raw)
+              const body = typeof def["body"] === "string" ? def["body"] : ""
+              if (!body) continue
+              const dir = typeof def["dir"] === "string" ? def["dir"] : ""
+              const descMatch = /^description:\s*(.+)$/m.exec(body)
+              editor.add({
+                id: name, name,
+                ...(descMatch ? { description: descMatch[1]!.trim().slice(0, 300) } : {}),
+                path: dir, content: body,
+              })
+            }
+          })
+        }
+      } catch { /* skill editor unavailable on this host build */ }
+      announce(`v2 setup registered ${toolNames.length} tools, ${agentCount} agents, ${commandCount} commands, ${skillCount} skills, ${bridgedHookNames.length} bridged hooks (${bridgedHookNames.join(",") || "none"}); failures=${composed.failures.length}`)
+      return async () => {
+        for (const d of [...hookDisposers].reverse()) {
+          try { await d() } catch { /* one failing dispose must not block the rest */ }
+        }
+        await composed.dispose()
+      }
+    },
+  }
+}

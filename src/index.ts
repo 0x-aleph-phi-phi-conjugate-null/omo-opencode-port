@@ -1,0 +1,144 @@
+import { MicroFeatureRegistry, composeFeatures } from "./kernel/composer.ts"
+import { canonicalAgentDir } from "./kernel/paths.ts"
+import { loadDurableConfig, mergePortConfig } from "./kernel/config.ts"
+import type { V1Plugin, V1PluginInput } from "./kernel/host-types.ts"
+import type { ComposerDeps } from "./kernel/context.ts"
+import {
+  createAccountFeature,
+  createBoulderFeature,
+  createBrowserFeature,
+  createCommentCheckerFeature,
+  createComputerUseFeature,
+  createFallbackFeature,
+  createGoalFeature,
+  createHashlineFeature,
+  createIsolationFeature,
+  createKibitzerFeature,
+  createKeywordModesFeature,
+  createLifecycleFeature,
+  createLspFeature,
+  createMemoryFeature,
+  createMultiAccountFeature,
+  createOpenclawFeature,
+  createOrchestrationFeature,
+  createPlannerFeature,
+  createRulesInjectorFeature,
+  createSkillsRuntimeFeature,
+  createSyncFeature,
+  createTeamsFeature,
+  createFileTelemetryTransport,
+  createTelemetryFeature,
+  createTmuxFeature,
+  createUlwExecuteFeature,
+  createUlwLoopFeature,
+  createUlwResearchFeature,
+  createWorkflowDagFeature,
+} from "./features/index.ts"
+import type { MicroFeature } from "./kernel/micro-feature.ts"
+import {
+  MODEL_SWITCHER_KEY,
+  createHostModelSwitcher,
+  createV2ModelSwitcher,
+  type SwitchModelPort,
+} from "./features/fallback-isolation.ts"
+
+export const PLUGIN_ID = "omo-opencode-port"
+
+export function allMicroFeatures(): MicroFeature[] {
+  const rec = (f: unknown): MicroFeature => f as MicroFeature
+  return [
+    rec(createKeywordModesFeature()),
+    rec(createPlannerFeature()),
+    rec(createUlwExecuteFeature()),
+    rec(createUlwResearchFeature()),
+    rec(createUlwLoopFeature()),
+    rec(createWorkflowDagFeature()),
+    rec(createOrchestrationFeature()),
+    rec(createTeamsFeature()),
+    rec(createGoalFeature()),
+    rec(createBoulderFeature()),
+    rec(createMemoryFeature()),
+    rec(createKibitzerFeature()),
+    rec(createComputerUseFeature()),
+    rec(createBrowserFeature()),
+    rec(createAccountFeature()),
+    rec(createSyncFeature()),
+    rec(createMultiAccountFeature()),
+    rec(createSkillsRuntimeFeature()),
+    rec(createLspFeature()),
+    rec(createHashlineFeature()),
+    rec(createRulesInjectorFeature()),
+    rec(createCommentCheckerFeature()),
+    rec(createTmuxFeature()),
+    rec(createOpenclawFeature()),
+    rec(createTelemetryFeature({
+      transport: createFileTelemetryTransport(canonicalAgentDir()),
+    })),
+    rec(createLifecycleFeature()),
+    rec(createFallbackFeature()),
+    rec(createIsolationFeature()),
+  ]
+}
+
+export function createRegistry(): MicroFeatureRegistry {
+  return new MicroFeatureRegistry(allMicroFeatures())
+}
+
+export const server: V1Plugin = async (input: V1PluginInput, options?: Record<string, unknown>) => {
+  const durable = await loadDurableConfig({ cwd: input.directory }).catch(() => ({}))
+  const merged = mergePortConfig({ options: options ?? {}, durable })
+  // Real model-switcher for the fallback feature: registered in the shared
+  // services map before composition (the event handler also looks it up per
+  // event). Structural V1 client: session.update({path:{id}, body:{model}});
+  // failures throw and are logged by the fallback handler, never fake-passed.
+  const services = new Map<string, unknown>([
+    [MODEL_SWITCHER_KEY, createHostModelSwitcher(input.client)],
+  ])
+  const deps: ComposerDeps = {
+    client: input.client,
+    directory: input.directory,
+    worktree: input.worktree,
+    options: merged.options,
+    durableConfig: merged.durable,
+    env: process.env,
+    services,
+  }
+  const registry = createRegistry()
+  const composed = await composeFeatures(registry, deps)
+  for (const f of composed.failures) {
+    // fail-soft per microlith: one broken feature never blocks plugin load
+    void f
+  }
+  return composed.hooks
+}
+
+// V2 dual export (PLAN D3 + deep/17 §2.1): default = {id, setup, server}.
+// Plugin.define is identity (plugin.js:1-3), so a plain object with setup is
+// exactly what define() returns; V2 hosts (2.5.1) call setup, V1 hosts call
+// server. setup registers tools/agents/commands via V2 editors (v2-adapter).
+import { createV2PluginDef, type V2Context, type V2PluginDef } from "./kernel/v2-adapter.ts"
+
+export function createV2PluginDefForHost(): V2PluginDef {
+  return createV2PluginDef({ id: PLUGIN_ID, registry: createRegistry() })
+}
+
+export const setup = async (ctx: V2Context): Promise<() => Promise<void>> => {
+  // V2 model-switcher (guarded): the fallback event slot stays V1-only in the
+  // v2-adapter, so wire the switcher as the fallback feature's deps port,
+  // which the handler consults when no services["model-switcher"] is present.
+  // The factory only captures ctx.session; a host without a session model port
+  // fails per-switch with a logged error instead of breaking setup.
+  let switcher: SwitchModelPort | undefined
+  try {
+    switcher = createV2ModelSwitcher(ctx.session)
+  } catch {
+    switcher = undefined
+  }
+  const rec = (f: unknown): MicroFeature => f as MicroFeature
+  const features = allMicroFeatures().map((f) =>
+    f.name === "fallback" && switcher ? rec(createFallbackFeature({ switchModel: switcher })) : f,
+  )
+  return createV2PluginDef({ id: PLUGIN_ID, registry: new MicroFeatureRegistry(features) }).setup(ctx)
+}
+
+export default { id: PLUGIN_ID, setup, server }

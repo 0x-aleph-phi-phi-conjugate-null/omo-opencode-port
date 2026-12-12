@@ -1,0 +1,147 @@
+import type { HostConfig, V1Hooks } from "./host-types.ts"
+import type { MicroFeature, Registration } from "./micro-feature.ts"
+import { createFeatureContext, type ComposerDeps } from "./context.ts"
+
+export class MicroFeatureRegistry {
+  private readonly features: MicroFeature[] = []
+
+  constructor(features: MicroFeature[] = []) {
+    for (const f of features) this.register(f)
+  }
+
+  register(feature: MicroFeature): void {
+    if (this.features.some((f) => f.name === feature.name)) return
+    this.features.push(feature)
+  }
+
+  names(): string[] {
+    return this.features.map((f) => f.name)
+  }
+
+  // Topo-sort by requires/provides; verified each call (ARCH §4), cycles throw.
+  ordered(): MicroFeature[] {
+    const byName = new Map(this.features.map((f) => [f.name, f]))
+    const provider = new Map<string, string>()
+    for (const f of this.features) for (const p of f.provides ?? []) provider.set(p, f.name)
+    const state = new Map<string, "visiting" | "done">()
+    const out: MicroFeature[] = []
+    const visit = (f: MicroFeature, stack: string[]): void => {
+      const s = state.get(f.name)
+      if (s === "done") return
+      if (s === "visiting") throw new Error(`micro-feature cycle: ${[...stack, f.name].join(" -> ")}`)
+      state.set(f.name, "visiting")
+      for (const req of f.requires ?? []) {
+        const owner = provider.get(req) ?? (byName.has(req) ? req : undefined)
+        if (owner) visit(byName.get(owner)!, [...stack, f.name])
+      }
+      state.set(f.name, "done")
+      out.push(f)
+    }
+    for (const f of this.features) visit(f, [])
+    return out
+  }
+
+  census(): { features: string[]; tools: string[]; agents: string[]; commands: string[]; mcps: string[]; skills: string[] } {
+    const tools: string[] = [], agents: string[] = [], commands: string[] = [], mcps: string[] = [], skills: string[] = []
+    for (const f of this.features) {
+      tools.push(...(f.claims?.tools ?? []))
+      agents.push(...(f.claims?.agents ?? []))
+      commands.push(...(f.claims?.commands ?? []))
+      mcps.push(...(f.claims?.mcps ?? []))
+      skills.push(...(f.claims?.skills ?? []))
+    }
+    return { features: this.names(), tools, agents, commands, mcps, skills }
+  }
+}
+
+export interface ComposeResult {
+  hooks: V1Hooks
+  registrations: Map<string, Registration>
+  failures: Array<{ feature: string; error: string }>
+  dispose: () => Promise<void>
+}
+
+export async function composeFeatures(
+  registry: MicroFeatureRegistry,
+  deps: ComposerDeps,
+): Promise<ComposeResult> {
+  const ctx = createFeatureContext(deps)
+  const registrations = new Map<string, Registration>()
+  const failures: ComposeResult["failures"] = []
+  const hooks: V1Hooks = {}
+  const disposers: Array<() => void | Promise<void>> = []
+
+  const applyConfig = async (cfg: HostConfig): Promise<void> => {
+    const reg = registrations.get("skills-runtime")
+    const skills = (reg?.skills ?? {}) as Record<string, unknown>
+    const mcp = (registrations.get("lsp")?.mcps ?? {}) as Record<string, unknown>
+    if (Object.keys(skills).length > 0 && cfg.agent && typeof cfg.agent === "object") {
+      Object.assign(cfg.agent, skills)
+    }
+    if (Object.keys(mcp).length > 0) {
+      cfg.mcp = { ...(cfg.mcp ?? {}), ...mcp }
+    }
+  }
+  hooks.config = applyConfig
+
+  for (const feature of registry.ordered()) {
+    if (deps.disabledFeatures?.has(feature.name)) continue
+    if (deps.options?.["features"] && typeof deps.options["features"] === "object") {
+      const flags = deps.options["features"] as Record<string, unknown>
+      // explicit allowlist only when boolean false means disabled
+      if (flags[feature.name] === false) continue
+    }
+    try {
+      const reg = await feature.init(ctx.forFeature(feature))
+      registrations.set(feature.name, reg)
+      if (reg.dispose) disposers.push(reg.dispose)
+      if (reg.tools) {
+        hooks.tool = { ...(hooks.tool ?? {}), ...(reg.tools as Record<string, import("./host-types.ts").V1ToolDefinition>) }
+      }
+      for (const h of reg.hooks ?? []) {
+        const key = slotToV1Hook(h.slot)
+        if (!key) continue
+        const prev = hooks[key] as ((...a: never[]) => unknown) | undefined
+        hooks[key] = (async (...args: never[]) => {
+          if (h.mode === "guard" && prev) await prev(...(args as never[]))
+          const r = await h.handler(...args)
+          if (h.mode === "open" && prev) await prev(...(args as never[]))
+          return r
+        }) as never
+      }
+    } catch (err) {
+      failures.push({ feature: feature.name, error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+  // Drain deferStartupWork queued during init, now that every feature has
+  // registered. Failures are logged inside runDeferred, never thrown.
+  await ctx.runDeferred()
+
+  const dispose = async (): Promise<void> => {
+    for (const d of [...disposers].reverse()) {
+      try { await d() } catch { /* guarded dispose chain: one failure never blocks others */ }
+    }
+  }
+  hooks.dispose = dispose
+  return { hooks, registrations, failures, dispose }
+}
+
+export function slotToV1Hook(slot: string): string | undefined {
+  const map: Record<string, string> = {
+    "prompt.admission": "chat.message",
+    "request.context.messages": "experimental.chat.messages.transform",
+    "request.context.system": "experimental.chat.system.transform",
+    "request.context.params": "chat.params",
+    "request.headers": "chat.headers",
+    "tool.before": "tool.execute.before",
+    "tool.after": "tool.execute.after",
+    "tool.definition": "tool.definition",
+    "command.before": "command.execute.before",
+    event: "event",
+    "session.compacting": "experimental.session.compacting",
+    "compaction.autocontinue": "experimental.compaction.autocontinue",
+    contributions: "config",
+    lifecycle: "dispose",
+  }
+  return map[slot]
+}
