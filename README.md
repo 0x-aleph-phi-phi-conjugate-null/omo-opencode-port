@@ -9,7 +9,7 @@ You type `ulw` and the agent stops acting like an intern. You type `mass-ulw` an
 You need Bun and OpenCode (tested on 2.5.1; the v1 server path needs 1.18.29 or newer).
 
 ```bash
-git clone https://github.com/omsrisrieternalradhakrsna/omo-opencode-port.git
+git clone https://github.com/0x-aleph-phi-phi-conjugate-null/omo-opencode-port.git
 cd omo-opencode-port
 bun install
 bun build src/index.ts --outdir dist --target bun
