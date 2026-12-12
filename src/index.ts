@@ -86,7 +86,11 @@ export function createRegistry(): MicroFeatureRegistry {
 
 export const server: V1Plugin = async (input: V1PluginInput, options?: Record<string, unknown>) => {
   const durable = await loadDurableConfig({ cwd: input.directory }).catch(() => ({}))
-  const merged = mergePortConfig({ options: options ?? {}, durable })
+  const durableOpencode = (durable as Record<string, unknown>)["opencode"]
+  const durableOptions = durableOpencode && typeof durableOpencode === "object" && !Array.isArray(durableOpencode)
+    ? (durableOpencode as Record<string, unknown>)
+    : {}
+  const merged = mergePortConfig({ options: { ...durableOptions, ...(options ?? {}) }, durable })
   // Real model-switcher for the fallback feature: registered in the shared
   // services map before composition (the event handler also looks it up per
   // event). Structural V1 client: session.update({path:{id}, body:{model}});

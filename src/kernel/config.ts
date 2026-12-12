@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 // Config: plugin options = floor (never protected keys). Durable config via
 // omo-config-core loadOmoConfig({harness:"opencode"}). Protected keys are
 // collected ONLY from user-scope layers (ARCH §6 / PLAN D4).
@@ -154,5 +157,73 @@ export async function loadDurableConfig(opts: {
     diagnose("shape", `loadOmoConfig returned a non-object config (${typeof config})`)
     return {}
   }
-  return config as Record<string, unknown>
+  const resolved = config as Record<string, unknown>
+  // Resolved view drops the freeform [opencode] block (and schema-defaults some
+  // feature keys to {}); merge the user's raw [opencode] block under resolved,
+  // letting the block win wherever resolved only carries an empty default.
+  const block = opencodeBlockFromUserConfig(opts.home ?? homedir())
+  const merged: Record<string, unknown> = { ...block, ...resolved, opencode: block }
+  for (const [key, value] of Object.entries(block)) {
+    const current = merged[key]
+    if (current === undefined || (typeof current === "object" && current !== null && !Array.isArray(current) && Object.keys(current).length === 0)) {
+      merged[key] = value
+    }
+  }
+  return merged
+}
+
+// The resolved omo-config view drops the freeform [opencode] block. Feature
+// flags for drop-in installs (teams.enabled, kibitzer:true, ...) live there,
+// so read the user file's [opencode] block directly (comment-safe parse) and
+// merge it under the resolved keys (resolved keys win).
+export function parseJsoncObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(stripJsoncComments(text).replace(/,\s*([}\]])/g, "$1"))
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function stripJsoncComments(text: string): string {
+  let out = ""
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    const next = text[i + 1] ?? ""
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === "\\") escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; out += ch; continue }
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i++
+      out += "\n"
+      continue
+    }
+    if (ch === "/" && next === "*") {
+      i += 2
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++
+      i++
+      out += " "
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+export function opencodeBlockFromUserConfig(homeDir: string): Record<string, unknown> {
+  for (const name of ["omo.jsonc", "omo.json"]) {
+    const path = join(homeDir, ".omo", name)
+    if (!existsSync(path)) continue
+    const parsed = parseJsoncObject(readFileSync(path, "utf8"))
+    const block = parsed?.["opencode"]
+    if (block && typeof block === "object" && !Array.isArray(block)) return block as Record<string, unknown>
+  }
+  return {}
 }

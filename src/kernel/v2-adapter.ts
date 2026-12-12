@@ -100,6 +100,7 @@
 // model.request, http.response, retry, experimental.ws.*,
 // experimental.idle) have no microlith slot consumer and are not bridged.
 import { composeFeatures, type MicroFeatureRegistry } from "./composer.ts"
+import { loadDurableConfig } from "./config.ts"
 import type { HostClient } from "./host-types.ts"
 import type { ComposerDeps } from "./context.ts"
 
