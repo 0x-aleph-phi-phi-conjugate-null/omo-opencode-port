@@ -162,7 +162,7 @@ export async function loadDurableConfig(opts: {
   // feature keys to {}); merge the user's raw [opencode] block under resolved,
   // letting the block win wherever resolved only carries an empty default.
   const block = opencodeBlockFromUserConfig(opts.home ?? homedir())
-  const merged: Record<string, unknown> = { ...block, ...resolved, opencode: block }
+  const merged: Record<string, unknown> = { ...block, ...resolved, ...(Object.keys(block).length > 0 ? { opencode: block } : {}) }
   for (const [key, value] of Object.entries(block)) {
     const current = merged[key]
     if (current === undefined || (typeof current === "object" && current !== null && !Array.isArray(current) && Object.keys(current).length === 0)) {

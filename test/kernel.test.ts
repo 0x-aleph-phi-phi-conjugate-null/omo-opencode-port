@@ -156,6 +156,7 @@ describe("config protected keys", () => {
     const diagnostics: DurableConfigDiagnostic[] = []
     const config = await loadDurableConfig({
       cwd: "/tmp",
+      home: "/tmp/omo-port-test-no-user-config",
       diagnostics,
       importConfigCore: async () => ({ loadOmoConfig: () => ({ config: { telemetry: { enabled: false } } }) }),
     })
