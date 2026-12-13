@@ -277,7 +277,7 @@ describe("tui glow registration (fake api)", () => {
       expect(layerFactory).toBeDefined()
       const layer = layerFactory!()
       const commands = layer["commands"] as Array<Record<string, unknown>>
-      expect(commands[0]?.["id"]).toBe("omo.open-page")
+      expect(commands.find((c) => c["id"] === "omo.open-page")).toBeDefined()
 
       handle.observePromptText("hyperplan this plan")
       expect(handle.promptGlow()).toMatchObject({ mode: "hyperplan", color: "#ff3860", label: "HYPERPLAN" })
@@ -313,5 +313,21 @@ describe("sidebar close + glow title", () => {
     expect(sidebarTitleFor(spec, null)).toBe("Weekly deploys")
     expect(sidebarTitleFor(spec, { mode: "ultrawork", label: "ULTRAWORK", color: "#ff7a1a" })).toBe("Weekly deploys [ULTRAWORK]")
     expect(sidebarTitleFor(null, null)).toBe("OMO page")
+  })
+})
+
+describe("KeyMirror (while-typing glow feed)", () => {
+  test("#given typed chars #when mirror pushed #then glow detects keyword and backspace clears it", async () => {
+    const { KeyMirror } = await import("../src/tui/glow.ts")
+    const m = new KeyMirror()
+    for (const ch of "ulw") m.push(ch)
+    expect(m.text()).toBe("ulw")
+    expect(m.glow()?.label).toBe("ULTRAWORK")
+    m.backspace(); m.backspace(); m.backspace()
+    expect(m.glow()).toBeNull()
+    for (const ch of "mass-ulw") m.push(ch)
+    expect(m.glow()?.label).toBe("MASS-ULW")
+    m.clear()
+    expect(m.text()).toBe("")
   })
 })

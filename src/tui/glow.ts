@@ -253,3 +253,35 @@ export function promptTextFromSlotProps(props: unknown): string {
     return ""
   }
 }
+
+/** Characters whose keystrokes the mirror tracks (keywords are lowercase/space/hyphen only). */
+export const GLOW_KEY_CHARS: readonly string[] = [
+  "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+  "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+  " ", "-",
+]
+
+/** Keystroke mirror for while-typing glow: the host exposes no draft-read
+ * surface on 2.5.1, so fallthrough keymap bindings feed this buffer and the
+ * shared tracker derives the glow from its tail. Heuristic by design (cursor
+ * edits/paste can drift it) — glow is a visual hint, never correctness. */
+export class KeyMirror {
+  private buf = ""
+  constructor(private readonly maxLength = 512) {}
+  push(ch: string): void {
+    if (ch.length === 0) return
+    this.buf = (this.buf + ch).slice(-this.maxLength)
+  }
+  backspace(): void {
+    this.buf = this.buf.slice(0, -1)
+  }
+  clear(): void {
+    this.buf = ""
+  }
+  text(): string {
+    return this.buf
+  }
+  glow(): KeywordGlow | null {
+    return detectKeywordGlow(this.buf)
+  }
+}

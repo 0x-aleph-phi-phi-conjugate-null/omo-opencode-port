@@ -343,9 +343,9 @@ describe("v2 documented API registration", () => {
       expect(layerFactory).toBeDefined()
       const layer = layerFactory!()
       const commands = layer["commands"] as Array<Record<string, unknown>>
-      expect(commands[0]?.["id"]).toBe("omo.open-page")
-      expect(commands[0]?.["palette"]).toBe(true)
-      ;(commands[0]?.["run"] as () => void)()
+      expect(commands.find((c) => c["id"] === "omo.open-page")).toBeDefined()
+      expect(commands.find((c) => c["id"] === "omo.open-page")?.["palette"]).toBe(true)
+      ;(commands.find((c) => c["id"] === "omo.open-page")?.["run"] as () => void)()
       expect(panelOpened).toBe("omo.page")
       if (typeof cleanup === "function") cleanup()
     } finally {

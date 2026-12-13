@@ -12,6 +12,8 @@ import {
 } from "./artifact-store.ts"
 import { AppBottomStatus, PageRoute, PromptGlow, SidebarPage } from "./components.tsx"
 import {
+  GLOW_KEY_CHARS,
+  KeyMirror,
   detectKeywordGlow,
   promptTextFromRef,
   promptTextFromSlotProps,
@@ -644,6 +646,7 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
     },
     dispose(): void { handle.close() },
   }
+  const keyMirror = new KeyMirror()
   const openPage = (): void => {
     try {
       const opened = ctx.ui?.panel?.open?.(TUI_PANEL_NAME)
@@ -651,6 +654,30 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
     } catch {
       try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
     }
+  }
+  const glowForSession = (sessionID: string): KeywordGlow | null => {
+    if (!sessionID) return null
+    try {
+      const data = (ctx as unknown as Record<string, unknown>)["data"]
+      const sessions = isRecord(data) ? data["session"] : undefined
+      const messages = isRecord(sessions) && isRecord(sessions["message"]) && typeof sessions["message"]["list"] === "function"
+        ? (sessions["message"]["list"] as (id: string) => unknown)(sessionID)
+        : undefined
+      if (!Array.isArray(messages)) return null
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i]
+        if (!isRecord(msg)) continue
+        const role = typeof msg["role"] === "string" ? msg["role"] : isRecord(msg["info"]) && typeof msg["info"]["role"] === "string" ? msg["info"]["role"] : ""
+        const parts = Array.isArray(msg["parts"]) ? msg["parts"] : []
+        const text = parts.map((part) => (isRecord(part) && typeof part["text"] === "string" ? part["text"] : "")).join("\n")
+        if (role === "user" && text) {
+          const glow = detectKeywordGlow(text)
+          if (glow) { try { glowTracker.observeText(text) } catch { /* tracker guarded */ } }
+          return glow
+        }
+      }
+    } catch { return null }
+    return null
   }
   const closedSessions = new Set<string>()
   let lastSidebarSessionID = ""
@@ -665,24 +692,7 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
         // subscription, so the badge keys off the latest user message text
         // (reactive via data.session.message.list). While-typing glow has no
         // host surface on 2.5.1 — documented limitation, never faked.
-        let glow: KeywordGlow | null = null
-        try {
-          const data = (ctx as unknown as Record<string, unknown>)["data"]
-          const sessions = isRecord(data) ? data["session"] : undefined
-          const messages = isRecord(sessions) && isRecord(sessions["message"]) && typeof sessions["message"]["list"] === "function" && sessionID
-            ? (sessions["message"]["list"] as (id: string) => unknown)(sessionID)
-            : undefined
-          if (Array.isArray(messages)) {
-            for (let i = messages.length - 1; i >= 0; i--) {
-              const msg = messages[i]
-              if (!isRecord(msg)) continue
-              const role = typeof msg["role"] === "string" ? msg["role"] : isRecord(msg["info"]) && typeof msg["info"]["role"] === "string" ? msg["info"]["role"] : ""
-              const parts = Array.isArray(msg["parts"]) ? msg["parts"] : []
-              const text = parts.map((part) => (isRecord(part) && typeof part["text"] === "string" ? part["text"] : "")).join("\n")
-              if (role === "user" && text) { glow = detectKeywordGlow(text); break }
-            }
-          }
-        } catch { glow = null }
+        const glow = glowForSession(sessionID)
         return (
           <SidebarPage
             spec={getLatest()}
@@ -698,9 +708,29 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
   } catch { /* slot unavailable */ }
   try {
     ctx.ui?.slot?.({
+      append: "session.composer.top",
+      render: (_input: unknown) => {
+        const glow = glowTracker.get()
+        if (!glow) return <Show when={false}><text> </text></Show>
+        return <text fg={glow.color}>{`▶ ${glow.label} active`}</text>
+      },
+    })
+  } catch { /* composer slot unavailable */ }
+  try {
+    ctx.ui?.slot?.({
       append: "home.footer.status",
       render: (_input: unknown) => <AppBottomStatus title={getLatest()?.title ?? null} glow={glowTracker.get()} />,
     })
+  try {
+    ctx.ui?.slot?.({
+      append: "prompt.footer.status",
+      render: (input: unknown) => {
+        const sessionID = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
+        const glow = glowForSession(sessionID || lastSidebarSessionID) ?? glowTracker.get()
+        return <AppBottomStatus title={getLatest()?.title ?? null} glow={glow} />
+      },
+    })
+  } catch { /* slot unavailable */ }
   } catch { /* slot unavailable */ }
   try {
     ctx.ui?.slot?.({
@@ -734,6 +764,36 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
       mode: "global",
       priority: 10,
       commands: [
+        ...GLOW_KEY_CHARS.map((ch) => ({
+          id: `omo.key.${ch === " " ? "space" : ch}`,
+          bind: ch === " " ? "space" : ch,
+          fallthrough: true,
+          preventDefault: false,
+          run: () => {
+            keyMirror.push(ch)
+            glowTracker.observeText(keyMirror.text())
+          },
+        })),
+        {
+          id: "omo.key.backspace",
+          bind: "backspace",
+          fallthrough: true,
+          preventDefault: false,
+          run: () => {
+            keyMirror.backspace()
+            glowTracker.observeText(keyMirror.text())
+          },
+        },
+        {
+          id: "omo.key.enter",
+          bind: "enter",
+          fallthrough: true,
+          preventDefault: false,
+          run: () => {
+            keyMirror.clear()
+            glowTracker.observeText("")
+          },
+        },
         {
           id: TUI_COMMAND_VALUE,
           title: TUI_COMMAND_TITLE,
