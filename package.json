@@ -10,6 +10,9 @@
     },
     "./cli": {
       "import": "./src/cli/main.ts"
+    },
+    "./tui": {
+      "import": "./src/tui/index.tsx"
     }
   },
   "bin": {
@@ -23,10 +26,13 @@
   },
   "dependencies": {
     "@oh-my-opencode/account-core": "workspace:*",
+    "@oh-my-opencode/device-service-core": "workspace:*",
     "@oh-my-opencode/isolation-core": "workspace:*",
     "@oh-my-opencode/memory-core": "workspace:*",
     "@oh-my-opencode/omo-config-core": "workspace:*",
-    "@oh-my-opencode/senpi-desktop-service": "workspace:*"
+    "@oh-my-opencode/senpi-desktop-service": "workspace:*",
+    "@opentui/core": "^0.9.17",
+    "@opentui/solid": "^0.9.17"
   },
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.18.29",

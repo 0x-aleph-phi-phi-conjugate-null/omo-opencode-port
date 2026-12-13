@@ -21,7 +21,7 @@ describe("setup + doctor round-trips (sandbox, injected deps)", () => {
 
   test("#given excluded surface in census #when doctor #then exit 1 (RED control for exclusions-absent)", () => {
     const r = runCli(["doctor"], {
-      doctorDeps: { configValid: true, skillsStaged: true, engineAvailable: true, credentialStoreAvailable: true, censusNames: ["browser_bridge"] },
+      doctorDeps: { configValid: true, skillsStaged: true, engineAvailable: true, credentialStoreAvailable: true, censusNames: ["omo_browser_bridge"] },
     })
     expect(r.code).toBe(1)
     expect(r.lines.join("\n")).toContain("exclusions-absent")

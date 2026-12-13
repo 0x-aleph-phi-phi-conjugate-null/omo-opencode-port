@@ -1,8 +1,14 @@
 #!/usr/bin/env bun
+import { existsSync } from "node:fs"
 import { createInterface } from "node:readline/promises"
 import { join } from "node:path"
 import { canonicalAgentDir } from "../kernel/paths.ts"
-import { pullNoteSync, pushNoteSync, readE2eeStatus } from "../features/sync-e2ee.ts"
+import { daemonSocketPath } from "../features/device-bootstrap.ts"
+import { ensureDeviceKeys, pullNoteSync, pushNoteSync, readE2eeStatus } from "../features/sync-e2ee.ts"
+import { findDevice, loadRegistry, upsertDevice } from "../daemon/registry.ts"
+import { pendingCount } from "../daemon/queue.ts"
+import { wakeDevice, type WakeDeviceOptions, type WakeResult, type WakeRunner, type WakeVia } from "../daemon/wake.ts"
+import { startDeviceDaemon } from "../daemon/server.ts"
 import {
   computeDefaultDoctorDeps,
   runDoctor,
@@ -17,6 +23,7 @@ import {
   SYNC_PHRASE_PROMPT,
   SYNC_SUBCOMMANDS,
   SYNC_TTY_REFUSAL,
+  deviceKeyFingerprintFor,
   hasSecretCliArg,
   runSyncCeremony,
   type SyncReadLine,
@@ -26,6 +33,25 @@ import {
 // Companion CLI for the lifecycle microlith. Pure entry: runCli(argv, deps)
 // returns { code, lines }; the import.meta.main guard at the bottom is the
 // only place that writes to stdout or exits.
+
+export interface DaemonServeOptions {
+  agentDir: string
+  port?: number
+  status?: boolean
+}
+
+export interface DaemonServeResult {
+  baseUrl: string
+  port: number
+  socketPath?: string
+  close?: () => Promise<void> | void
+}
+
+export interface DaemonServeOutcome extends CliResult {
+  close?: DaemonServeResult["close"]
+}
+
+export type DaemonWakeFn = (opts: WakeDeviceOptions) => WakeResult | Promise<WakeResult>
 
 export interface CliDeps {
   isTTY?: boolean
@@ -53,6 +79,14 @@ export interface CliDeps {
   syncDeviceID?: string
   syncSpaceId?: string
   syncNotePath?: string
+  daemonAgentDir?: string
+  daemonServe?: (opts: DaemonServeOptions) => Promise<DaemonServeResult> | DaemonServeResult
+  daemonWakeFn?: DaemonWakeFn
+  wakeFn?: DaemonWakeFn
+  daemonWakeRunner?: WakeRunner
+  wakeRunner?: WakeRunner
+  daemonWakeUnit?: string
+  daemonDeviceID?: string
 }
 
 export interface CliResult {
@@ -62,9 +96,12 @@ export interface CliResult {
 
 const CURRENT_VERSION = "0.1.0"
 const TTY_REFUSAL = SYNC_TTY_REFUSAL
+export const DAEMON_WAKE_UNIT = "omo-port-session-host.service" as const
+export const DAEMON_SUBCOMMANDS = ["serve", "devices", "pair", "wake", "status"] as const
+export type DaemonSubcommand = (typeof DAEMON_SUBCOMMANDS)[number]
 const USAGE: string[] = [
   "usage: omo-port <command> [options]",
-  "commands: doctor [--json] | setup [--dry-run] | update [--apply] | account status | sync enable|approve|recover|ownership|status|push|pull | thread list",
+  "commands: doctor [--json] | setup [--dry-run] | update [--apply] | account status | sync enable|approve|recover|ownership|status|push|pull | daemon serve|devices|pair|wake|status | thread list",
 ]
 
 function normalizeArgv(argv: string[]): string[] {
@@ -109,6 +146,263 @@ function resolveSyncAgentDir(deps: CliDeps, flags: ReadonlyMap<string, string>):
     deps.syncStateDir ??
     (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir())
   )
+}
+
+function resolveDaemonAgentDir(deps: CliDeps, flags: ReadonlyMap<string, string>): string {
+  return (
+    flagValue(flags, "agent-dir") ??
+    deps.daemonAgentDir ??
+    deps.syncAgentDir ??
+    deps.syncStateDir ??
+    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir())
+  )
+}
+
+function errorLine(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  const oneLine = raw.replace(/\s+/g, " ").trim().slice(0, 200)
+  return oneLine === "" ? "unknown error" : oneLine
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  )
+}
+
+function parseDaemonPort(flags: ReadonlyMap<string, string>): number | undefined {
+  const raw = flagValue(flags, "port")
+  if (raw === undefined) return undefined
+  const port = Number(raw)
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("port must be an integer in 0..65535")
+  }
+  return port
+}
+
+function formatDaemonServeLines(result: DaemonServeResult, agentDir: string, status: boolean): string[] {
+  return [
+    "daemon serve: listening",
+    `daemon baseUrl: ${result.baseUrl}`,
+    `daemon port: ${result.port}`,
+    `daemon agentDir: ${agentDir}`,
+    `daemon socket: ${result.socketPath ?? daemonSocketPath(agentDir)}`,
+    ...(status ? ["daemon serve status: requested"] : []),
+  ]
+}
+
+function daemonServePendingLines(agentDir: string, port: number | undefined, status: boolean): string[] {
+  return [
+    "daemon serve: starting",
+    ...(port !== undefined ? [`daemon port: ${port}`] : []),
+    `daemon agentDir: ${agentDir}`,
+    `daemon socket: ${daemonSocketPath(agentDir)}`,
+    ...(status ? ["daemon serve status: requested"] : []),
+  ]
+}
+
+async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServeResult> {
+  const handle = await startDeviceDaemon({
+    agentDir: opts.agentDir,
+    ...(opts.port !== undefined ? { port: opts.port } : {}),
+  })
+  return {
+    baseUrl: handle.baseUrl,
+    port: handle.port,
+    socketPath: handle.socketPath ?? daemonSocketPath(opts.agentDir),
+    close: handle.close,
+  }
+}
+
+/**
+ * Async serve path used by the real main guard (and tests with a fake
+ * daemonServe). runCli stays sync: its serve branch only starts an injected
+ * hook without awaiting it; this helper awaits the hook, formats the
+ * baseUrl/socket lines, and hands back close() for signal shutdown.
+ */
+export async function runDaemonServeCli(deps: CliDeps, argsAfterServe: readonly string[]): Promise<DaemonServeOutcome> {
+  if (hasSecretCliArg(argsAfterServe)) return { code: 1, lines: [CLI_SECRET_REFUSAL] }
+  const { flags } = parseTransferArgs(argsAfterServe)
+  const agentDir = resolveDaemonAgentDir(deps, flags)
+  const status = argsAfterServe.includes("--status")
+  let port: number | undefined
+  try {
+    port = parseDaemonPort(flags)
+  } catch (error) {
+    return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
+  }
+  const serveFn = deps.daemonServe ?? defaultDaemonServe
+  try {
+    const result = await serveFn({ agentDir, port, status })
+    return { code: 0, lines: formatDaemonServeLines(result, agentDir, status), close: result.close }
+  } catch (error) {
+    return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
+  }
+}
+
+function runDaemonServe(argsAfterServe: readonly string[], deps: CliDeps): CliResult {
+  const { flags } = parseTransferArgs(argsAfterServe)
+  const agentDir = resolveDaemonAgentDir(deps, flags)
+  const status = argsAfterServe.includes("--status")
+  let port: number | undefined
+  try {
+    port = parseDaemonPort(flags)
+  } catch (error) {
+    return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
+  }
+  if (!deps.daemonServe) {
+    // Pure runCli never binds a real server; the main guard serves for real.
+    return { code: 0, lines: daemonServePendingLines(agentDir, port, status) }
+  }
+  try {
+    const maybe = deps.daemonServe({ agentDir, port, status })
+    if (isThenable(maybe)) {
+      // Fire-and-forget in the sync path; runDaemonServeCli awaits for real.
+      void Promise.resolve(maybe).then(
+        () => {},
+        () => {},
+      )
+      return { code: 0, lines: daemonServePendingLines(agentDir, port, status) }
+    }
+    return { code: 0, lines: formatDaemonServeLines(maybe, agentDir, status) }
+  } catch (error) {
+    return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
+  }
+}
+
+function runDaemonDevices(deps: CliDeps, flags: ReadonlyMap<string, string>): CliResult {
+  const agentDir = resolveDaemonAgentDir(deps, flags)
+  try {
+    const devices = loadRegistry(agentDir)
+    if (devices.length === 0) return { code: 0, lines: ["no devices enrolled"] }
+    return {
+      code: 0,
+      lines: devices.map(
+        (device) =>
+          `deviceID: ${device.deviceID} name: ${device.name ?? "-"} host: ${device.host ?? "-"} lastSeen: ${device.lastSeenAt ?? device.enrolledAt}`,
+      ),
+    }
+  } catch (error) {
+    return { code: 1, lines: [`daemon devices: refused; ${errorLine(error)}`] }
+  }
+}
+
+function runDaemonStatus(deps: CliDeps, flags: ReadonlyMap<string, string>): CliResult {
+  const agentDir = resolveDaemonAgentDir(deps, flags)
+  const socketPath = daemonSocketPath(agentDir)
+  try {
+    const devices = loadRegistry(agentDir).length
+    const queued = pendingCount(agentDir)
+    const present = existsSync(socketPath)
+    return {
+      code: 0,
+      lines: [
+        `daemonPresent: ${present}`,
+        `daemon socket: ${socketPath}`,
+        `daemon devices: ${devices}`,
+        `daemon queue pending: ${queued}`,
+      ],
+    }
+  } catch (error) {
+    return { code: 1, lines: [`daemon status: refused; ${errorLine(error)}`] }
+  }
+}
+
+function runDaemonPair(argsAfterPair: readonly string[], deps: CliDeps, isTTY: boolean): CliResult {
+  if (!isTTY) return { code: 1, lines: [SYNC_TTY_REFUSAL] }
+  const { positional, flags } = parseTransferArgs(argsAfterPair)
+  const agentDir = resolveDaemonAgentDir(deps, flags)
+  const deviceID = flagValue(flags, "device", "device-id") ?? deps.daemonDeviceID ?? positional
+  const name = flagValue(flags, "name")
+  const host = flagValue(flags, "host")
+  try {
+    const stored = ensureDeviceKeys(agentDir, deviceID)
+    const fingerprint = deviceKeyFingerprintFor(stored)
+    const now = new Date().toISOString()
+    upsertDevice(agentDir, {
+      deviceID: stored.deviceID,
+      enrolledAt: now,
+      pubkey: fingerprint,
+      lastSeenAt: now,
+      ...(name !== undefined ? { name } : {}),
+      ...(host !== undefined ? { host } : {}),
+    })
+    return {
+      code: 0,
+      lines: [
+        "daemon pair: paired",
+        `deviceID: ${stored.deviceID}`,
+        `device key fingerprint (enrollment pin; transport encryption via sync push/pull): ${fingerprint}`,
+        ...(name !== undefined ? [`daemon pair name: ${name}`] : []),
+        ...(host !== undefined ? [`daemon pair host: ${host}`] : []),
+      ],
+    }
+  } catch (error) {
+    return { code: 1, lines: [`daemon pair: refused; ${errorLine(error)}`] }
+  }
+}
+
+function runDaemonWake(argsAfterWake: readonly string[], deps: CliDeps, isTTY: boolean): CliResult {
+  if (!isTTY) return { code: 1, lines: [SYNC_TTY_REFUSAL] }
+  const { positional, flags } = parseTransferArgs(argsAfterWake)
+  const target = flagValue(flags, "target") ?? positional
+  if (target === undefined || target === "") {
+    return { code: 1, lines: ["daemon wake: refused; deviceID or host required"] }
+  }
+  const agentDir = resolveDaemonAgentDir(deps, flags)
+  const requestedVia = flagValue(flags, "via")
+  if (requestedVia !== undefined && requestedVia !== "systemd" && requestedVia !== "ssh" && requestedVia !== "wol") {
+    return { code: 1, lines: ["daemon wake: refused; via must be systemd, ssh, or wol"] }
+  }
+  let deviceID: string | undefined
+  let deviceHost: string | undefined
+  try {
+    const devices = loadRegistry(agentDir)
+    const device = findDevice(agentDir, target) ?? devices.find((entry) => entry.host === target)
+    deviceID = device?.deviceID
+    deviceHost = device?.host
+  } catch (error) {
+    return { code: 1, lines: [`daemon wake: refused; ${errorLine(error)}`] }
+  }
+  const unit = flagValue(flags, "unit") ?? deps.daemonWakeUnit ?? DAEMON_WAKE_UNIT
+  const via: WakeVia = (requestedVia as WakeVia | undefined) ?? (deviceHost !== undefined ? "ssh" : deviceID !== undefined ? "systemd" : "ssh")
+  const mac = flagValue(flags, "mac")
+  const wakeOpts: WakeDeviceOptions = {
+    via,
+    unit,
+    ...(via === "ssh" ? { host: deviceHost ?? target } : {}),
+    ...(via === "wol" && mac !== undefined ? { mac } : {}),
+  }
+  const deviceLines = [
+    ...(deviceID !== undefined ? [`deviceID: ${deviceID}`] : []),
+    `daemon wake target: ${target}`,
+    `daemon wake via: ${via}`,
+    `daemon wake unit: ${unit}`,
+  ]
+  try {
+    const wakeFn = deps.daemonWakeFn ?? deps.wakeFn
+    const maybe = wakeFn
+      ? wakeFn(wakeOpts)
+      : wakeDevice({ ...wakeOpts, runner: deps.daemonWakeRunner ?? deps.wakeRunner })
+    if (isThenable(maybe)) {
+      // Async wake (real wakeDevice / fake runner): the runner side effect
+      // starts synchronously; the sync CLI reports dispatch, the async
+      // result detail is not available without awaiting.
+      void Promise.resolve(maybe).then(
+        () => {},
+        () => {},
+      )
+      return { code: 0, lines: ["daemon wake: dispatched", ...deviceLines] }
+    }
+    return {
+      code: maybe.ok ? 0 : 1,
+      lines: [`daemon wake: ${maybe.ok ? "woken" : "refused"}`, ...deviceLines, `daemon wake detail: ${maybe.detail}`],
+    }
+  } catch (error) {
+    return { code: 1, lines: [`daemon wake: refused; ${errorLine(error)}`] }
+  }
 }
 
 interface TransferArgs {
@@ -267,6 +561,20 @@ export function runCli(argv: string[], deps: CliDeps = {}): CliResult {
     return ceremony
   }
 
+  if (command === "daemon") {
+    if (hasSecretCliArg(rest)) return { code: 1, lines: [CLI_SECRET_REFUSAL] }
+    const sub = rest[0]
+    if (sub === undefined || !(DAEMON_SUBCOMMANDS as readonly string[]).includes(sub)) {
+      return { code: 1, lines: [`unknown daemon subcommand: ${sub ?? ""}`, ...USAGE] }
+    }
+    const argsAfterSub = rest.slice(1)
+    if (sub === "serve") return runDaemonServe(argsAfterSub, deps)
+    if (sub === "devices") return runDaemonDevices(deps, parseTransferArgs(argsAfterSub).flags)
+    if (sub === "status") return runDaemonStatus(deps, parseTransferArgs(argsAfterSub).flags)
+    if (sub === "pair") return runDaemonPair(argsAfterSub, deps, isTTY)
+    return runDaemonWake(argsAfterSub, deps, isTTY)
+  }
+
   if (command === "thread") {
     if (rest[0] !== "list") return { code: 1, lines: [`unknown thread subcommand: ${rest[0] ?? ""}`, ...USAGE] }
     return { code: 0, lines: ["upstream sessions via opencode session list"] }
@@ -280,6 +588,21 @@ if (import.meta.main) {
     const argv = process.argv.slice(2)
     const isTTY = process.stdin.isTTY ?? false
     const normalized = normalizeArgv(argv)
+    if (normalized[0] === "daemon" && normalized[1] === "serve") {
+      const outcome = await runDaemonServeCli({ isTTY }, normalized.slice(2))
+      for (const line of outcome.lines) console.log(line)
+      if (outcome.code !== 0) process.exit(outcome.code)
+      await new Promise<void>((resolvePromise) => {
+        process.once("SIGINT", () => resolvePromise())
+        process.once("SIGTERM", () => resolvePromise())
+      })
+      try {
+        await outcome.close?.()
+      } catch {
+        // Shutdown is best effort; the process is exiting either way.
+      }
+      process.exit(0)
+    }
     const sub = normalized[1]
     const wantsPhrasePrompt =
       isTTY &&

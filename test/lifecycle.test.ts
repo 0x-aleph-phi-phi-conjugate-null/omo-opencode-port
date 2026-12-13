@@ -58,10 +58,10 @@ describe("lifecycle doctor", () => {
     expect(report.ok).toBe(true)
   })
 
-  it("#given a census containing browser_bridge #when runDoctor runs #then exclusions-absent fails", () => {
-    const report = runDoctor({ ...passingDeps, censusNames: ["grep", "browser_bridge_search"] })
+  it("#given a census containing a legacy excluded name #when runDoctor runs #then exclusions-absent fails", () => {
+    const report = runDoctor({ ...passingDeps, censusNames: ["grep", "omo_browser_bridge_search"] })
     expect(checkById(report, "exclusions-absent").status).toBe("fail")
-    expect(checkById(report, "exclusions-absent").detail).toContain("browser_bridge_search")
+    expect(checkById(report, "exclusions-absent").detail).toContain("omo_browser_bridge_search")
     expect(report.ok).toBe(false)
   })
 })

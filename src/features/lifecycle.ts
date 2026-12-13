@@ -24,7 +24,7 @@ export interface DoctorDeps {
 export interface DoctorCheckResult { id: string; status: DoctorCheckStatus; detail: string }
 export interface DoctorCheck { id: string; run(deps: DoctorDeps): DoctorCheckResult }
 export interface DoctorReport { checks: DoctorCheckResult[]; ok: boolean }
-export const EXCLUDED_NAME_PATTERN = /desktop_toolkit|browser_bridge|relay|bunshin|remote_attach|tui-/
+export const EXCLUDED_NAME_PATTERN = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote|^monitor($|_)|btw-side|btw_side|^btw$/
 
 function checkResult(id: string, passed: boolean, passDetail: string, failDetail: string): DoctorCheckResult {
   return passed ? { id, status: "pass", detail: passDetail } : { id, status: "fail", detail: failDetail }

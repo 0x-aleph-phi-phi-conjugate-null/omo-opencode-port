@@ -16,6 +16,13 @@ import {
   createKibitzerFeature,
   createKeywordModesFeature,
   createLifecycleFeature,
+  createDeviceRelayProtocolFeature,
+  createDeviceBootstrapFeature,
+  createColdWakeFeature,
+  createDesktopToolkitFeature,
+  createBrowserBridgeFeature,
+  createRelayFeature,
+  createRemoteSessionsFeature,
   createLspFeature,
   createMemoryFeature,
   createMultiAccountFeature,
@@ -77,6 +84,13 @@ export function allMicroFeatures(): MicroFeature[] {
     rec(createLifecycleFeature()),
     rec(createFallbackFeature()),
     rec(createIsolationFeature()),
+    rec(createDeviceRelayProtocolFeature()),
+    rec(createDeviceBootstrapFeature()),
+    rec(createColdWakeFeature()),
+    rec(createDesktopToolkitFeature()),
+    rec(createBrowserBridgeFeature()),
+    rec(createRelayFeature()),
+    rec(createRemoteSessionsFeature()),
   ]
 }
 

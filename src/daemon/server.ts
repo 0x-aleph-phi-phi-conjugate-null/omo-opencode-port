@@ -1,0 +1,141 @@
+import { loadRegistry } from "./registry.ts"
+import { ackDelivery, enqueueDelivery, listDeliveries, pendingCount } from "./queue.ts"
+
+export interface StartDeviceDaemonOptions {
+  agentDir: string
+  port?: number
+  host?: string
+  allowLan?: boolean
+}
+
+export interface DeviceDaemonHandle {
+  baseUrl: string
+  port: number
+  close(): Promise<void>
+  socketPath?: string
+}
+
+const MAX_BODY_BYTES = 1_048_576
+
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase()
+  return normalized === "localhost" || normalized === "::1" || normalized === "[::1]" || normalized.startsWith("127.")
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return Response.json(body, { status })
+}
+
+function errorResponse(message: string, status: number): Response {
+  return jsonResponse({ error: message }, status)
+}
+
+function errorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : "internal error"
+  const oneLine = raw.replace(/\s+/g, " ").trim().slice(0, 200)
+  return oneLine === "" ? "internal error" : oneLine
+}
+
+function displayHost(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+}
+
+async function handleRequest(req: Request, agentDir: string): Promise<Response> {
+  const url = new URL(req.url)
+  const path = url.pathname.length > 1 && url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname
+  const method = req.method.toUpperCase()
+
+  if (path === "/status") {
+    if (method !== "GET") return errorResponse("method not allowed", 405)
+    return jsonResponse({ ok: true, devices: loadRegistry(agentDir).length, queued: pendingCount(agentDir) })
+  }
+
+  if (path === "/devices") {
+    if (method !== "GET") return errorResponse("method not allowed", 405)
+    return jsonResponse(loadRegistry(agentDir))
+  }
+
+  if (path === "/deliveries") {
+    if (method === "GET") {
+      const deviceID = url.searchParams.get("deviceID") ?? url.searchParams.get("deviceId") ?? undefined
+      return jsonResponse(listDeliveries(agentDir, deviceID === "" ? undefined : deviceID))
+    }
+    if (method === "POST") {
+      const text = await req.text()
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return errorResponse("body too large", 413)
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(text) as unknown
+      } catch {
+        return errorResponse("invalid JSON body", 400)
+      }
+      if (!isRecord(parsed)) return errorResponse("body must be an object with envelope", 400)
+      const envelope = parsed["envelope"]
+      if (!isRecord(envelope)) return errorResponse("envelope must be an object", 400)
+      const id = enqueueDelivery(agentDir, envelope)
+      return jsonResponse({ id }, 201)
+    }
+    return errorResponse("method not allowed", 405)
+  }
+
+  const ackMatch = /^\/deliveries\/([^/]+)\/ack$/.exec(path)
+  if (ackMatch) {
+    if (method !== "POST") return errorResponse("method not allowed", 405)
+    let id = ackMatch[1] ?? ""
+    try {
+      id = decodeURIComponent(id)
+    } catch {
+      return errorResponse("delivery not found", 404)
+    }
+    if (!ackDelivery(agentDir, id)) return errorResponse("delivery not found", 404)
+    return jsonResponse({ ok: true, id: id.endsWith(".json") ? id.slice(0, -".json".length) : id })
+  }
+
+  return errorResponse("not found", 404)
+}
+
+/**
+ * Starts the companion-daemon HTTP JSON API on loopback by default.
+ * A non-loopback host requires allowLan:true; port 0 picks an ephemeral port.
+ * All responses are JSON; errors are {error: string} with no stack.
+ */
+export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise<DeviceDaemonHandle> {
+  if (typeof opts.agentDir !== "string" || opts.agentDir === "") {
+    throw new Error("agentDir required")
+  }
+  const host = opts.host ?? "127.0.0.1"
+  if (!isLoopbackHost(host) && opts.allowLan !== true) {
+    throw new Error(`refusing to bind non-loopback host ${host} without allowLan:true`)
+  }
+  const port = opts.port ?? 0
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("port must be an integer in 0..65535")
+  }
+  const agentDir = opts.agentDir
+  const server = Bun.serve({
+    hostname: host,
+    port,
+    async fetch(req: Request): Promise<Response> {
+      try {
+        return await handleRequest(req, agentDir)
+      } catch (error) {
+        return errorResponse(errorMessage(error), 500)
+      }
+    },
+  })
+  const actualPort = server.port ?? port
+  let closed = false
+  return {
+    baseUrl: `http://${displayHost(host)}:${actualPort}`,
+    port: actualPort,
+    async close(): Promise<void> {
+      if (closed) return
+      closed = true
+      await server.stop(true)
+    },
+  }
+}

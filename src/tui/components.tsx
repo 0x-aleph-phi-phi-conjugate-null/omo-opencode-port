@@ -1,0 +1,77 @@
+/** @jsxImportSource @opentui/solid */
+import type { PageSpec } from "./artifact-store.ts"
+import { specToTextLines } from "./artifact-store.ts"
+
+// Thin Solid wrappers over the pure text helpers in artifact-store.ts.
+// Slot/host props are ignored here: the entry passes the latest spec in
+// explicitly, so these components stay renderable in isolation.
+
+export interface SidebarPageProps {
+  spec?: PageSpec | null
+}
+
+export function SidebarPage(props: SidebarPageProps) {
+  const spec = props.spec ?? null
+  if (!spec) {
+    return (
+      <box title="OMO page" flexDirection="column">
+        <text>No page yet</text>
+      </box>
+    )
+  }
+  const lines = specToTextLines(spec)
+  return (
+    <box title={spec.title} flexDirection="column">
+      {lines.map((line) => (
+        <text>{line}</text>
+      ))}
+      <text>OMO: open page for full view</text>
+    </box>
+  )
+}
+
+export interface AppBottomStatusProps {
+  title?: string | null
+  spec?: PageSpec | null
+}
+
+export function AppBottomStatus(props: AppBottomStatusProps) {
+  const title = props.title ?? props.spec?.title ?? null
+  return <text>{title ? `OMO page: ${title}` : "OMO pages: none"}</text>
+}
+
+export interface PageRouteProps {
+  spec?: PageSpec | null
+  imagePath?: string | null
+}
+
+export function PageRoute(props: PageRouteProps) {
+  const spec = props.spec ?? null
+  const imagePath = props.imagePath ?? spec?.imagePath ?? null
+  const title = spec?.title ?? "OMO page"
+  if (imagePath) {
+    return (
+      <box title={title} flexDirection="column">
+        <image source={imagePath} />
+        <text>OMO page</text>
+      </box>
+    )
+  }
+  if (!spec) {
+    return (
+      <box title="OMO page" flexDirection="column">
+        <text>No page yet</text>
+      </box>
+    )
+  }
+  const lines = specToTextLines(spec)
+  return (
+    <box title={title} flexDirection="column">
+      {lines.map((line) => (
+        <text>{line}</text>
+      ))}
+      {spec.htmlPath ? <text>{spec.htmlPath}</text> : null}
+      <text>Text view: open the HTML file in a browser for the full page</text>
+    </box>
+  )
+}
