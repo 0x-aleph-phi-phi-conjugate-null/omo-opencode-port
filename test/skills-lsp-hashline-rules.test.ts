@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import type { FeatureContext, Registration } from "../src/kernel/micro-feature.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
 import {
@@ -24,6 +25,7 @@ import {
   extractTagId,
   parseTaggedLine,
   probeLspToolsMcp,
+  resolveLspMcpCommand,
   tagLine,
   tagLines,
   validateEdit,
@@ -241,14 +243,17 @@ describe("lsp microlith", () => {
     const feature = createLspFeature()
     expect(feature.claims).toEqual({ tools: ["lsp_status"], mcps: ["lsp"] })
     const registration = await feature.init(makeCtx())
-    expect(registration.mcps).toEqual({ lsp: { type: "local", command: ["bunx", "@oh-my-opencode/lsp-tools-mcp"] } })
     const expectedPath = resolve(join(import.meta.dir, "..", "..", "lsp-tools-mcp"))
+    const expectedEntry = join(expectedPath, "dist", "cli.js")
+    expect(registration.mcps).toEqual({ lsp: { type: "local", command: ["bun", "run", expectedEntry] } })
+    expect(resolveLspMcpCommand(import.meta.url)).toEqual(["bun", "run", expectedEntry])
     const expectedProbe = probeLspToolsMcp()
     expect(expectedProbe.path).toBe(expectedPath)
     const result = await toolOf(registration, "lsp_status").execute({}) as {
       transport: string; server: string; available: boolean; path: string; distPath: string
-      packagePresent: boolean; distPresent: boolean; reason?: string
+      packagePresent: boolean; distPresent: boolean; command: string[]; reason?: string
     }
+    expect(result.command).toEqual(["bun", "run", expectedEntry])
     expect(result.transport).toBe("mcp")
     expect(result.server).toBe("lsp")
     expect(result.path).toBe(expectedPath)
@@ -285,6 +290,59 @@ describe("lsp microlith", () => {
     } finally {
       await rm(built, { recursive: true, force: true })
       await rm(empty, { recursive: true, force: true })
+    }
+  })
+
+  test("#given env entry present in fake tree #when resolving #then env wins, env miss falls through to sibling", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omo-port-lsp-resolver-env-"))
+    try {
+      const pkgEntry = join(root, "packages", "lsp-tools-mcp", "dist", "cli.js")
+      const envEntry = join(root, "custom", "entry.js")
+      const present = new Set([pkgEntry, envEntry])
+      const existsFn = (path: string) => present.has(path)
+      const bundleUrl = pathToFileURL(join(root, "packages", "omo-opencode-port", "dist", "index.js")).href
+      expect(resolveLspMcpCommand(bundleUrl, existsFn, { OMO_LSP_MCP_ENTRY: envEntry })).toEqual(["bun", "run", envEntry])
+      expect(resolveLspMcpCommand(bundleUrl, existsFn, { OMO_LSP_MCP_ENTRY: join(root, "missing.js") })).toEqual(["bun", "run", pkgEntry])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("#given fake bundle and src trees #when resolving #then sibling dist/cli.js found in both layouts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omo-port-lsp-resolver-layout-"))
+    try {
+      const pkgEntry = join(root, "packages", "lsp-tools-mcp", "dist", "cli.js")
+      const existsFn = (path: string) => path === pkgEntry
+      const bundleUrl = pathToFileURL(join(root, "packages", "omo-opencode-port", "dist", "index.js")).href
+      const srcUrl = pathToFileURL(join(root, "packages", "omo-opencode-port", "src", "features", "lsp-hashline.ts")).href
+      expect(resolveLspMcpCommand(bundleUrl, existsFn, {})).toEqual(["bun", "run", pkgEntry])
+      expect(resolveLspMcpCommand(srcUrl, existsFn, {})).toEqual(["bun", "run", pkgEntry])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("#given nothing exists on disk #when resolving #then fallback is the real published bunx name", () => {
+    const command = resolveLspMcpCommand(pathToFileURL(join(tmpdir(), "no-such-port", "src", "features", "lsp-hashline.ts")).href, () => false, {})
+    expect(command).toEqual(["bunx", "@code-yeongyu/lsp-tools-mcp"])
+    expect(command.join(" ")).not.toContain("@oh-my-opencode/lsp-tools-mcp")
+  })
+
+  test("#given tmp package with dist/cli.js stub #when feature inits and lsp_status runs #then bun run command targets the stub entry", async () => {
+    const pkg = await mkdtemp(join(tmpdir(), "omo-port-lsp-cli-"))
+    try {
+      await mkdir(join(pkg, "dist"), { recursive: true })
+      await writeFile(join(pkg, "package.json"), "{}\n")
+      await writeFile(join(pkg, "dist", "cli.js"), "export {}\n")
+      const registration = await createLspFeature({ lspToolsMcpDir: pkg }).init(makeCtx())
+      const entry = join(pkg, "dist", "cli.js")
+      expect(registration.mcps).toEqual({ lsp: { type: "local", command: ["bun", "run", entry] } })
+      const result = await toolOf(registration, "lsp_status").execute({}) as { available: boolean; entry?: string; command: string[] }
+      expect(result.available).toBe(true)
+      expect(result.entry).toBe(entry)
+      expect(result.command).toEqual(["bun", "run", entry])
+    } finally {
+      await rm(pkg, { recursive: true, force: true })
     }
   })
 })

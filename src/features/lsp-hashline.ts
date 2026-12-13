@@ -1,4 +1,4 @@
-import { readdirSync, statSync, type Dirent } from "node:fs"
+import { existsSync, readdirSync, statSync, type Dirent } from "node:fs"
 import { readFile, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -102,6 +102,10 @@ export function lspToolsMcpCandidates(options: LspProbeOptions = {}): string[] {
   if (explicit) return [absolutize(explicit)]
   const candidates: string[] = []
   candidates.push(resolve(moduleDir, "../../../lsp-tools-mcp"))
+  // Bundle layout: this module is bundled into dist/index.js, so the sibling
+  // package sits one level closer than from src/features. Both candidates
+  // stay in the list; existence checks pick whichever layout is on disk.
+  candidates.push(resolve(moduleDir, "../../lsp-tools-mcp"))
   for (const base of [options.baseDir, cwd]) {
     if (!base) continue
     for (const ancestor of ancestorDirs(base)) {
@@ -132,6 +136,72 @@ export function probeLspToolsMcp(options: LspProbeOptions = {}): LspToolsMcpProb
   }
 }
 
+export type LspMcpExistsFn = (path: string) => boolean
+
+export const LSP_MCP_ENTRY_FILENAME = "cli.js"
+export const LSP_MCP_PACKAGE_NAME = "@code-yeongyu/lsp-tools-mcp"
+
+function lspResolverModuleDir(importMetaUrl: string): string {
+  try {
+    return dirname(fileURLToPath(importMetaUrl))
+  } catch {
+    return dirname(importMetaUrl.replace(/^file:\/\//, ""))
+  }
+}
+
+/**
+ * Resolves the stdio command that runs the lsp MCP server.
+ * Order: (a) the OMO_LSP_MCP_ENTRY env file path when it exists, (b) an
+ * explicitly probed package dir, (c) package dirs derived from
+ * importMetaUrl for both layouts (bundle: module in dist/, sibling at
+ * ../../lsp-tools-mcp; src: module in src/features/, sibling at
+ * ../../../lsp-tools-mcp) plus the lspToolsMcpCandidates walk. A found
+ * package yields ["bun", "run", <pkg>/dist/cli.js] (bun runs the ESM
+ * node-target entry fine). When nothing exists on disk, the documented
+ * fallback is ["bunx", "@code-yeongyu/lsp-tools-mcp"], the real published
+ * scope; the former @oh-my-opencode/lsp-tools-mcp name never existed and
+ * the registry answers 404 for it.
+ */
+export function resolveLspMcpCommand(
+  importMetaUrl: string,
+  existsFn: LspMcpExistsFn = existsSync,
+  env: Record<string, string | undefined> = process.env,
+  options: LspProbeOptions = {},
+): string[] {
+  const exists = (candidate: string): boolean => {
+    try {
+      return existsFn(candidate)
+    } catch {
+      return false
+    }
+  }
+  const envEntryRaw = env["OMO_LSP_MCP_ENTRY"]
+  if (typeof envEntryRaw === "string" && envEntryRaw.trim() !== "") {
+    const envEntry = isAbsolute(envEntryRaw)
+      ? resolve(envEntryRaw)
+      : resolve(options.cwd ?? process.cwd(), envEntryRaw)
+    if (exists(envEntry)) return ["bun", "run", envEntry]
+  }
+  const explicitDir = explicitLspDir(options)
+  if (explicitDir !== undefined && explicitDir !== "") {
+    const cwd = options.cwd ?? process.cwd()
+    const explicitPkgDir = isAbsolute(explicitDir) ? resolve(explicitDir) : resolve(cwd, explicitDir)
+    const explicitEntry = join(explicitPkgDir, "dist", LSP_MCP_ENTRY_FILENAME)
+    if (exists(explicitEntry)) return ["bun", "run", explicitEntry]
+  }
+  const resolverModuleDir = lspResolverModuleDir(importMetaUrl)
+  const pkgDirs = [
+    resolve(resolverModuleDir, "../../lsp-tools-mcp"),
+    resolve(resolverModuleDir, "../../../lsp-tools-mcp"),
+    ...lspToolsMcpCandidates(options),
+  ]
+  for (const pkgDir of [...new Set(pkgDirs)]) {
+    const entry = join(pkgDir, "dist", LSP_MCP_ENTRY_FILENAME)
+    if (exists(entry)) return ["bun", "run", entry]
+  }
+  return ["bunx", LSP_MCP_PACKAGE_NAME]
+}
+
 export function createLspFeature(options: LspFeatureOptions = {}): MicroFeature {
   return defineFeature({
     name: "lsp",
@@ -140,9 +210,13 @@ export function createLspFeature(options: LspFeatureOptions = {}): MicroFeature 
     claims: { tools: ["lsp_status"], mcps: ["lsp"] },
     init(ctx?: FeatureDirsLike) {
       const ctxBaseDir = options.baseDir ?? ctx?.paths?.projectDir ?? ctx?.location?.directory
+      const command = resolveLspMcpCommand(import.meta.url, existsSync, process.env, {
+        lspToolsMcpDir: options.lspToolsMcpDir,
+        baseDir: ctxBaseDir,
+      })
       return {
         mcps: {
-          lsp: { type: "local", command: ["bunx", "@oh-my-opencode/lsp-tools-mcp"] },
+          lsp: { type: "local", command },
         },
         tools: {
           lsp_status: {
@@ -157,6 +231,10 @@ export function createLspFeature(options: LspFeatureOptions = {}): MicroFeature 
                 lspToolsMcpDir: argDir ?? options.lspToolsMcpDir,
                 baseDir: ctxBaseDir,
               })
+              const probeCommand = resolveLspMcpCommand(import.meta.url, existsSync, process.env, {
+                lspToolsMcpDir: probe.path,
+                baseDir: ctxBaseDir,
+              })
               return {
                 transport: "mcp",
                 server: "lsp",
@@ -166,7 +244,7 @@ export function createLspFeature(options: LspFeatureOptions = {}): MicroFeature 
                 ...(probe.entry !== undefined ? { entry: probe.entry } : {}),
                 packagePresent: probe.packagePresent,
                 distPresent: probe.distPresent,
-                command: ["bunx", "@oh-my-opencode/lsp-tools-mcp"],
+                command: probeCommand,
                 ...(probe.available
                   ? {}
                   : {
