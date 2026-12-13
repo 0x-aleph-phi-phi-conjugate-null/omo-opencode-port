@@ -1,6 +1,5 @@
 /** @jsxImportSource @opentui/solid */
 import { Show, createSignal } from "solid-js"
-import type { JSX } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
 import { canonicalAgentDir } from "../kernel/paths.ts"
 import {
@@ -10,15 +9,8 @@ import {
   watchPageArtifacts,
   type PageSpec,
 } from "./artifact-store.ts"
-import { AppBottomStatus, PageRoute, PromptGlow, SidebarPage } from "./components.tsx"
-import {
-  GLOW_KEY_CHARS,
-  KeyMirror,
-  detectKeywordGlow,
-  promptTextFromRef,
-  promptTextFromSlotProps,
-  type KeywordGlow,
-} from "./glow.ts"
+import { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
+import { createGlowTracker, detectKeywordGlow, glowBadgeFor, type KeywordGlow } from "./glow.ts"
 
 export {
   chartToTextLines,
@@ -31,24 +23,8 @@ export {
   tableToTextLines,
   watchPageArtifacts,
 } from "./artifact-store.ts"
-export { AppBottomStatus, PageRoute, PromptGlow, SidebarPage } from "./components.tsx"
+export { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
 export type { PageChartSpec, PageSpec, PageTableSpec } from "./artifact-store.ts"
-export {
-  DEFAULT_GLOW_BORDER_COLOR,
-  GLOW_COLORS,
-  GLOW_LABELS,
-  GLOW_PRIORITY,
-  detectGlowModes,
-  detectKeywordGlow,
-  glowBadgeFor,
-  glowBorderFor,
-  glowBoxPropsFor,
-  glowBoxPropsForGlow,
-  glowForMode,
-  promptTextFromRef,
-  promptTextFromSlotProps,
-} from "./glow.ts"
-export type { GlowBoxProps, GlowMode, KeywordGlow } from "./glow.ts"
 
 // Structural (minimal) view of the host TuiPluginApi. Only the surfaces this
 // widget uses are declared, every one is accessed through optional chaining
@@ -110,10 +86,6 @@ export interface TuiWidgetHandle {
   pagesDir: string
   latest(): PageSpec | null
   specs(): PageSpec[]
-  /** Current keyword glow for the prompt draft, or null for plain text. */
-  promptGlow(): KeywordGlow | null
-  /** Feed a prompt-draft observation into the glow tracker (poll-free). */
-  observePromptText(text: string): void
   close(): void
   dispose(): void
 }
@@ -126,211 +98,6 @@ export const TUI_PANEL_NAME = "omo.page"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-// --- Keyword prompt glow ----------------------------------------------------
-// The host exposes no prompt-text change subscription: TuiPromptRef is a
-// plain `{ focused, current, set, reset, blur, focus, submit }` object
-// (@opencode-ai/plugin tui.d.ts:141-149, draft at current.input :128-129)
-// and TuiPromptProps has no onChange. Glow updates are therefore poll-free
-// and event-driven only: (1) when we render the host Prompt ourselves we
-// wrap its ref callback (capture + forward) and its onSubmit (forward, then
-// clear); (2) whenever the host re-invokes the session_prompt slot renderer
-// we re-read any draft carried on the slot props or the captured ref. When
-// the host instead mounts its own prompt as slot children we cannot wrap
-// its ref/onSubmit — the glow then refreshes only on slot re-render.
-
-interface GlowTracker {
-  get(): KeywordGlow | null
-  getText(): string
-  observeText(text: unknown): void
-  observeSlotProps(props: unknown): void
-  observePromptRef(ref: unknown): void
-  refreshFromCapturedRef(): void
-  clear(): void
-  dispose(): void
-  wrapRef(hostRef: unknown): (ref: unknown) => void
-  wrapSubmit(hostOnSubmit: unknown): () => void
-}
-
-function createGlowTracker(): GlowTracker {
-  let disposed = false
-  let textValue = ""
-  let capturedRef: unknown
-  let signalGet: (() => string) | undefined
-  let signalSet: ((text: string) => void) | undefined
-  try {
-    const [get, set] = createSignal<string>("")
-    signalGet = get
-    signalSet = (text) => {
-      set(text)
-    }
-  } catch {
-    signalGet = undefined
-    signalSet = undefined
-  }
-  const setText = (text: string): void => {
-    textValue = text
-    try {
-      signalSet?.(text)
-    } catch {
-      // Plain-value fallback still serves non-reactive renderers.
-    }
-  }
-  const tracker: GlowTracker = {
-    get(): KeywordGlow | null {
-      try {
-        if (signalGet) return detectKeywordGlow(signalGet())
-      } catch {
-        // Fall through to the plain value below.
-      }
-      return detectKeywordGlow(textValue)
-    },
-    getText(): string {
-      try {
-        if (signalGet) return signalGet()
-      } catch {
-        // Fall through to the plain value below.
-      }
-      return textValue
-    },
-    observeText(text: unknown): void {
-      if (disposed || typeof text !== "string") return
-      setText(text)
-    },
-    observeSlotProps(props: unknown): void {
-      if (disposed || !isRecord(props)) return
-      const hasShape =
-        "text" in props || "input" in props || "prompt" in props || "current" in props
-      const text = promptTextFromSlotProps(props)
-      if (text.length > 0) setText(text)
-      else if (hasShape) setText(text)
-    },
-    observePromptRef(ref: unknown): void {
-      if (disposed) return
-      if (ref !== undefined && ref !== null) capturedRef = ref
-      else capturedRef = undefined
-      try {
-        setText(promptTextFromRef(ref))
-      } catch {
-        // Unreadable ref shape: keep the last known draft.
-      }
-    },
-    refreshFromCapturedRef(): void {
-      if (disposed || capturedRef === undefined) return
-      try {
-        setText(promptTextFromRef(capturedRef))
-      } catch {
-        // Unreadable ref shape: keep the last known draft.
-      }
-    },
-    clear(): void {
-      capturedRef = undefined
-      setText("")
-    },
-    dispose(): void {
-      disposed = true
-      capturedRef = undefined
-      setText("")
-    },
-    wrapRef(hostRef: unknown): (ref: unknown) => void {
-      return (ref: unknown) => {
-        try {
-          tracker.observePromptRef(ref)
-        } catch {
-          // Capture is best-effort; forwarding below uses the real ref.
-        }
-        try {
-          if (typeof hostRef === "function") (hostRef as (value: unknown) => void)(ref)
-        } catch {
-          // Host ref forwarding is best-effort.
-        }
-      }
-    },
-    wrapSubmit(hostOnSubmit: unknown): () => void {
-      return () => {
-        try {
-          if (typeof hostOnSubmit === "function") (hostOnSubmit as () => void)()
-        } catch {
-          // Host submit forwarding is best-effort; glow still clears below.
-        }
-        try {
-          tracker.clear()
-        } catch {
-          // Clearing is best-effort.
-        }
-      }
-    },
-  }
-  return tracker
-}
-
-type HostPromptComponent = (props: Record<string, unknown>) => JSX.Element
-
-function resolveHostPromptComponent(value: unknown): HostPromptComponent | undefined {
-  try {
-    return typeof value === "function" ? (value as HostPromptComponent) : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function hostPromptFromContext(ctx: unknown): HostPromptComponent | undefined {
-  try {
-    if (!isRecord(ctx)) return undefined
-    const fromUi = resolveHostPromptComponent(isRecord(ctx["ui"]) ? ctx["ui"]["Prompt"] : undefined)
-    if (fromUi) return fromUi
-    return resolveHostPromptComponent(ctx["Prompt"])
-  } catch {
-    return undefined
-  }
-}
-
-function hasSlotDraftShape(props: Record<string, unknown>): boolean {
-  return "text" in props || "input" in props || "prompt" in props || "current" in props
-}
-
-function renderSessionPromptGlow(
-  ctx: unknown,
-  propsInput: unknown,
-  tracker: GlowTracker,
-  hostPrompt: HostPromptComponent | undefined,
-): unknown {
-  try {
-    const props = isRecord(propsInput) ? propsInput : {}
-    tracker.observeSlotProps(props)
-    if (!hasSlotDraftShape(props)) tracker.refreshFromCapturedRef()
-    const glow = tracker.get()
-    const children: unknown = props["children"]
-    if (children !== undefined && children !== null) {
-      return <PromptGlow glow={glow}>{children as JSX.Element}</PromptGlow>
-    }
-    const HostPrompt = hostPrompt ?? hostPromptFromContext(ctx)
-    if (HostPrompt) {
-      const promptProps: Record<string, unknown> = { ...props }
-      delete promptProps["children"]
-      delete promptProps["session_id"]
-      delete promptProps["on_submit"]
-      if (typeof props["session_id"] === "string") promptProps["sessionID"] = props["session_id"]
-      else if (typeof props["sessionID"] === "string") promptProps["sessionID"] = props["sessionID"]
-      if (typeof props["visible"] === "boolean") promptProps["visible"] = props["visible"]
-      if (typeof props["disabled"] === "boolean") promptProps["disabled"] = props["disabled"]
-      promptProps["onSubmit"] = tracker.wrapSubmit(props["on_submit"] ?? props["onSubmit"])
-      promptProps["ref"] = tracker.wrapRef(props["ref"])
-      return (
-        <PromptGlow glow={glow}>
-          <HostPrompt {...promptProps} />
-        </PromptGlow>
-      )
-    }
-    return <PromptGlow glow={glow} text={tracker.getText()} />
-  } catch {
-    try {
-      return <PromptGlow glow={tracker.get()} text={tracker.getText()} />
-    } catch {
-      return null
-    }
-  }
 }
 
 export function resolvePagesDir(options?: RegisterTuiWidgetOptions): string {
@@ -424,31 +191,16 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
     watcher = undefined
   }
 
-  const glowTracker = createGlowTracker()
-  let hostPrompt: HostPromptComponent | undefined
-  try {
-    hostPrompt = resolveHostPromptComponent(isRecord(api.ui) ? api.ui["Prompt"] : undefined)
-  } catch {
-    hostPrompt = undefined
-  }
+
 
   let closed = false
   const handle: TuiWidgetHandle = {
     pagesDir,
     latest: () => getLatest(),
     specs: () => [...currentSpecs],
-    promptGlow: () => glowTracker.get(),
-    observePromptText: (text: string) => {
-      glowTracker.observeText(text)
-    },
     close(): void {
       if (closed) return
       closed = true
-      try {
-        glowTracker.dispose()
-      } catch {
-        // Glow tracker already disposed.
-      }
       try {
         watcher?.close()
       } catch {
@@ -467,10 +219,8 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
         slots: {
           sidebar_content: (_ctx?: unknown, _props?: unknown) => <SidebarPage spec={getLatest()} />,
           app_bottom: (_ctx?: unknown, _props?: unknown) => (
-            <AppBottomStatus title={getLatest()?.title ?? null} glow={glowTracker.get()} />
+            <AppBottomStatus title={getLatest()?.title ?? null} />
           ),
-          session_prompt: (slotCtx?: unknown, slotProps?: unknown) =>
-            renderSessionPromptGlow(slotCtx, slotProps, glowTracker, hostPrompt),
         },
       })
     }
@@ -623,38 +373,7 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
   } catch {
     watcher = undefined
   }
-  const glowTracker = createGlowTracker()
-  let hostPromptV2: HostPromptComponent | undefined
-  try {
-    hostPromptV2 = resolveHostPromptComponent(isRecord(ctx.ui) ? ctx.ui["Prompt"] : undefined)
-  } catch {
-    hostPromptV2 = undefined
-  }
-  let closed = false
-  const handle: TuiWidgetHandle = {
-    pagesDir,
-    latest: () => getLatest(),
-    specs: () => [...currentSpecs],
-    promptGlow: () => glowTracker.get(),
-    observePromptText: (text: string) => { glowTracker.observeText(text) },
-    close(): void {
-      if (closed) return
-      closed = true
-      try { glowTracker.dispose() } catch { /* already disposed */ }
-      try { watcher?.close() } catch { /* already closed */ }
-      watcher = undefined
-    },
-    dispose(): void { handle.close() },
-  }
-  const keyMirror = new KeyMirror()
-  const openPage = (): void => {
-    try {
-      const opened = ctx.ui?.panel?.open?.(TUI_PANEL_NAME)
-      if (!opened) ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} })
-    } catch {
-      try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
-    }
-  }
+const glowTracker = createGlowTracker()
   const glowForSession = (sessionID: string): KeywordGlow | null => {
     if (!sessionID) return null
     try {
@@ -667,17 +386,42 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
       for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i]
         if (!isRecord(msg)) continue
-        const role = typeof msg["role"] === "string" ? msg["role"] : isRecord(msg["info"]) && typeof msg["info"]["role"] === "string" ? msg["info"]["role"] : ""
+        const role = typeof msg["role"] === "string" ? msg["role"] : typeof msg["type"] === "string" ? msg["type"] : isRecord(msg["info"]) && typeof msg["info"]["role"] === "string" ? msg["info"]["role"] : ""
         const parts = Array.isArray(msg["parts"]) ? msg["parts"] : []
-        const text = parts.map((part) => (isRecord(part) && typeof part["text"] === "string" ? part["text"] : "")).join("\n")
+        const text = typeof msg["text"] === "string" && msg["text"].length > 0
+          ? msg["text"]
+          : parts.map((part) => (isRecord(part) && typeof part["text"] === "string" ? part["text"] : "")).join("\n")
         if (role === "user" && text) {
           const glow = detectKeywordGlow(text)
-          if (glow) { try { glowTracker.observeText(text) } catch { /* tracker guarded */ } }
+          if (glow) { try { glowTracker.observeText(text) } catch { /* guarded */ } }
           return glow
         }
       }
     } catch { return null }
     return null
+  }
+
+  let closed = false
+  const handle: TuiWidgetHandle = {
+    pagesDir,
+    latest: () => getLatest(),
+    specs: () => [...currentSpecs],
+    close(): void {
+      if (closed) return
+      closed = true
+      try { glowTracker.dispose() } catch { /* already disposed */ }
+      try { watcher?.close() } catch { /* already closed */ }
+      watcher = undefined
+    },
+    dispose(): void { handle.close() },
+  }
+  const openPage = (): void => {
+    try {
+      const opened = ctx.ui?.panel?.open?.(TUI_PANEL_NAME)
+      if (!opened) ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} })
+    } catch {
+      try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
+    }
   }
   const closedSessions = new Set<string>()
   let lastSidebarSessionID = ""
@@ -688,15 +432,10 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
         const sessionID = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : ""
         if (sessionID) lastSidebarSessionID = sessionID
         if (sessionID && closedSessions.has(sessionID)) return <Show when={false}><SidebarPage spec={null} /></Show>
-        // Post-submit glow: v2 has no session_prompt slot and exposes no draft
-        // subscription, so the badge keys off the latest user message text
-        // (reactive via data.session.message.list). While-typing glow has no
-        // host surface on 2.5.1 — documented limitation, never faked.
-        const glow = glowForSession(sessionID)
         return (
           <SidebarPage
             spec={getLatest()}
-            glow={glow}
+            glow={glowForSession(sessionID)}
             onClose={() => {
               const target = lastSidebarSessionID || sessionID
               if (target) closedSessions.add(target)
@@ -708,36 +447,30 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
   } catch { /* slot unavailable */ }
   try {
     ctx.ui?.slot?.({
-      append: "session.composer.top",
-      render: (_input: unknown) => {
-        const glow = glowTracker.get()
-        if (!glow) return <Show when={false}><text> </text></Show>
-        return <text fg={glow.color}>{`▶ ${glow.label} active`}</text>
-      },
-    })
-  } catch { /* composer slot unavailable */ }
-  try {
-    ctx.ui?.slot?.({
       append: "home.footer.status",
-      render: (_input: unknown) => <AppBottomStatus title={getLatest()?.title ?? null} glow={glowTracker.get()} />,
+      render: (_input: unknown) => <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(lastSidebarSessionID) ?? glowTracker.get()} />,
     })
   try {
     ctx.ui?.slot?.({
       append: "prompt.footer.status",
       render: (input: unknown) => {
-        const sessionID = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
-        const glow = glowForSession(sessionID || lastSidebarSessionID) ?? glowTracker.get()
-        return <AppBottomStatus title={getLatest()?.title ?? null} glow={glow} />
+        const sid = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
+        return <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(sid) ?? glowTracker.get()} />
       },
     })
   } catch { /* slot unavailable */ }
   } catch { /* slot unavailable */ }
   try {
     ctx.ui?.slot?.({
-      append: "session_prompt",
-      render: (input: unknown) => renderSessionPromptGlow(undefined, input, glowTracker, hostPromptV2),
+      append: "session.composer.top",
+      render: (input: unknown) => {
+        const sid = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
+        const glow = glowForSession(sid) ?? glowTracker.get()
+        if (!glow) return <Show when={false}><text> </text></Show>
+        return <text fg={glow.color}>{`▶ ${glowBadgeFor(glow.label)} active`}</text>
+      },
     })
-  } catch { /* slot unavailable */ }
+  } catch { /* composer slot unavailable */ }
   try {
     ctx.ui?.slot?.({
       append: "session.panel",
@@ -764,36 +497,6 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
       mode: "global",
       priority: 10,
       commands: [
-        ...GLOW_KEY_CHARS.map((ch) => ({
-          id: `omo.key.${ch === " " ? "space" : ch}`,
-          bind: ch === " " ? "space" : ch,
-          fallthrough: true,
-          preventDefault: false,
-          run: () => {
-            keyMirror.push(ch)
-            glowTracker.observeText(keyMirror.text())
-          },
-        })),
-        {
-          id: "omo.key.backspace",
-          bind: "backspace",
-          fallthrough: true,
-          preventDefault: false,
-          run: () => {
-            keyMirror.backspace()
-            glowTracker.observeText(keyMirror.text())
-          },
-        },
-        {
-          id: "omo.key.enter",
-          bind: "enter",
-          fallthrough: true,
-          preventDefault: false,
-          run: () => {
-            keyMirror.clear()
-            glowTracker.observeText("")
-          },
-        },
         {
           id: TUI_COMMAND_VALUE,
           title: TUI_COMMAND_TITLE,
