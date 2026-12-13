@@ -503,14 +503,27 @@ export function createV2PluginDef(deps: {
           })
         }
       } catch { /* host generate unavailable: no "generate-text" service registered */ }
+      const durableConfig = deps.durableConfig ?? (await loadDurableConfig({ cwd: directory }).catch(() => ({})))
+      const opencodeBlock = asRecord((durableConfig as Record<string, unknown>)["opencode"])
       const composerDeps: ComposerDeps = {
         client: clientFromV2(ctx),
         directory,
         worktree: directory,
-        options: deps.options ?? asRecord(ctx.options),
-        durableConfig: deps.durableConfig ?? {},
+        // Plugin options win; durable [opencode] block fills feature flags
+        // (teams/kibitzer switches) for drop-in installs that receive none.
+        options: { ...opencodeBlock, ...(deps.options ?? asRecord(ctx.options)) },
+        durableConfig,
         env: process.env,
         services,
+        // Feature logs (keyword/gate failures included) must never vanish:
+        // route them to stderr so silent skips cannot recur undetected.
+        logger: (msg, meta) => {
+          try {
+            process.stderr.write(`[omo-port] ${msg}${meta ? ` ${JSON.stringify(meta)}` : ""}\n`)
+          } catch {
+            // stderr unavailable
+          }
+        },
       }
       const composed = await composeFeatures(deps.registry, composerDeps)
       const tools = composed.hooks.tool ?? {}
