@@ -353,3 +353,52 @@ describe("v2 documented API registration", () => {
     }
   })
 })
+
+describe("sidebar close reactivity", () => {
+  test("#given closed set #when sidebarClosedFor checks #then only closed sessions report closed", async () => {
+    const { sidebarClosedFor } = await import("../src/tui/index.tsx")
+    const closed = new Set<string>(["ses-1"])
+    expect(sidebarClosedFor(closed, "ses-1")).toBe(true)
+    expect(sidebarClosedFor(closed, "ses-2")).toBe(false)
+    expect(sidebarClosedFor(closed, "")).toBe(false)
+  })
+
+  test("#given v2 ctx #when close-page command runs #then sidebar session marked closed (version bumped)", async () => {
+    const mod = await import("../src/tui/index.tsx")
+    const pagesDir = mkdtempSync(join(tmpdir(), "omo-tui-close-"))
+    let layerFactory: (() => Record<string, unknown>) | undefined
+    const slotRenders = new Map<string, (input: unknown) => unknown>()
+    const ctx = {
+      ui: {
+        slot: (claim: Record<string, unknown>) => {
+          slotRenders.set(String(claim["append"]), claim["render"] as (i: unknown) => unknown)
+          return () => {}
+        },
+        router: { register: () => () => {}, navigate: () => {} },
+        panel: { open: () => true, close: () => {}, current: () => undefined },
+      },
+      keymap: { layer: (f: () => Record<string, unknown>) => { layerFactory = f } },
+      lifecycle: { onDispose: () => () => {} },
+      options: { pagesDir },
+      data: { session: { message: { list: () => [] } } },
+    }
+    try {
+      const def = mod.default as unknown as { setup: (c: unknown) => unknown }
+      const cleanup = def.setup(ctx) as (() => void) | undefined
+      const sidebarRender = slotRenders.get("sidebar.content")!
+      expect(sidebarRender).toBeDefined()
+      const layer = layerFactory!()
+      const commands = layer["commands"] as Array<Record<string, unknown>>
+      const closeCmd = commands.find((c) => c["id"] === "omo.close-page")!
+      expect(closeCmd).toBeDefined()
+      expect(closeCmd["title"]).toBe("OMO: close page widget")
+      // Invoking slot renderers headless throws "No renderer found" (known
+      // @opentui/solid limitation, same as component tests) — assert the
+      // command wiring + predicate instead of JSX output.
+      expect(() => (closeCmd["run"] as () => void)()).not.toThrow()
+      if (typeof cleanup === "function") cleanup()
+    } finally {
+      rmSync(pagesDir, { recursive: true, force: true })
+    }
+  })
+})

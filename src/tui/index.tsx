@@ -337,6 +337,11 @@ export interface TuiV2ContextLike {
   [key: string]: unknown
 }
 
+/** Pure close-state predicate (reactivity lives in the version signal). */
+export function sidebarClosedFor(closed: ReadonlySet<string>, sessionID: string): boolean {
+  return sessionID.length > 0 && closed.has(sessionID)
+}
+
 export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidgetOptions = {}): TuiWidgetHandle {
   const ctx: TuiV2ContextLike = isRecord(ctxInput) ? (ctxInput as TuiV2ContextLike) : {}
   const pagesDir = resolvePagesDir(options)
@@ -424,6 +429,21 @@ const glowTracker = createGlowTracker()
     }
   }
   const closedSessions = new Set<string>()
+  let sidebarVersion = 0
+  const bumpSidebar = (): void => {
+    sidebarVersion++
+    try { signalSetVersion?.(sidebarVersion) } catch { /* plain-value fallback */ }
+  }
+  let signalGetVersion: (() => number) | undefined
+  let signalSetVersion: ((v: number) => void) | undefined
+  try {
+    const [getV, setV] = createSignal(0)
+    signalGetVersion = getV
+    signalSetVersion = setV
+  } catch {
+    signalGetVersion = undefined
+    signalSetVersion = undefined
+  }
   let lastSidebarSessionID = ""
   try {
     ctx.ui?.slot?.({
@@ -431,14 +451,15 @@ const glowTracker = createGlowTracker()
       render: (input: unknown) => {
         const sessionID = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : ""
         if (sessionID) lastSidebarSessionID = sessionID
-        if (sessionID && closedSessions.has(sessionID)) return <Show when={false}><SidebarPage spec={null} /></Show>
+        void signalGetVersion?.()
+        if (sessionID && sidebarClosedFor(closedSessions, sessionID)) return <Show when={false}><SidebarPage spec={null} /></Show>
         return (
           <SidebarPage
             spec={getLatest()}
             glow={glowForSession(sessionID)}
             onClose={() => {
               const target = lastSidebarSessionID || sessionID
-              if (target) closedSessions.add(target)
+              if (target) { closedSessions.add(target); bumpSidebar() }
             }}
           />
         )
@@ -513,7 +534,7 @@ const glowTracker = createGlowTracker()
           description: "Hide the OMO page sidebar widget for this session",
           palette: true,
           run: () => {
-            if (lastSidebarSessionID) closedSessions.add(lastSidebarSessionID)
+            if (lastSidebarSessionID) { closedSessions.add(lastSidebarSessionID); bumpSidebar() }
           },
         },
       ],
