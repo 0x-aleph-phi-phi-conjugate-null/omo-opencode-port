@@ -84,18 +84,18 @@ describe("keyword-modes detector", () => {
 
 describe("keyword-modes feature", () => {
   describe("#given a chat.message handler and user text parts #when the messages arrive #then modes inject through the PromptGate port", () => {
-    test("#given ultrawork text #when chat.message runs #then the loaded ultrawork prompt is injected once with a dedupe marker", async () => {
+    test("#given ultrawork text #when chat.message runs #then the loaded ultrawork prompt is appended to the admitted prompt parts once (dedupe marker)", async () => {
       // given
       const injector = fakeInjector()
       const handler = await chatHandler(injector)
+      const parts = [{ type: "text", text: "please use ultrawork mode" }]
       // when
-      await handler({ sessionID: "s1" }, { message: { role: "user", parts: [{ type: "text", text: "please use ultrawork mode" }] } })
-      // then
-      expect(injector.calls).toHaveLength(1)
-      expect(injector.calls[0]?.sessionID).toBe("s1")
-      expect(injector.calls[0]?.marker).toBe("keyword-ultrawork")
-      expect(injector.calls[0]?.source).toBe("keyword-modes")
-      expect(injector.calls[0]?.text).toBe(loadUltraworkPrompt())
+      await handler({ sessionID: "s1" }, { message: { role: "user", parts } })
+      // then admission-time delivery mutates parts (gate dispatch during
+      // admission is silently dropped by the host — proven live), gate unused
+      expect(injector.calls).toHaveLength(0)
+      expect(parts).toHaveLength(2)
+      expect(parts[1]?.text).toBe(loadUltraworkPrompt())
     })
 
     test("#given quoted text #when chat.message runs #then nothing is injected", async () => {
@@ -118,17 +118,20 @@ describe("keyword-modes feature", () => {
       expect(injector.calls).toHaveLength(0)
     })
 
-    test("#given the real PromptGate #when the same keyword arrives twice #then the marker dedupes to one dispatch", async () => {
+    test("#given a PromptGate available #when the same keyword arrives twice #then parts-append dedupes to one (gate never dispatched)", async () => {
       // given
       const host = createFakeHost()
       const gate = new PromptGate(host, { postDispatchHoldMs: 0 })
       const handler = await chatHandler(gate)
-      const message = { message: { role: "user", parts: [{ type: "text", text: "use ultrawork" }] } }
+      const parts = [{ type: "text", text: "use ultrawork" }]
+      const message = { message: { role: "user", parts } }
       // when
       await handler({ sessionID: "s1" }, message)
       await handler({ sessionID: "s1" }, message)
       // then
-      expect(host.prompts).toHaveLength(1)
+      expect(host.prompts).toHaveLength(0)
+      expect(parts).toHaveLength(2)
+      expect(parts[1]?.text).toBe(loadUltraworkPrompt())
     })
 
     test("#given a throwing ultrawork loader #when chat.message runs #then nothing is injected, the error is logged, and other modes still arm", async () => {
@@ -140,9 +143,12 @@ describe("keyword-modes feature", () => {
       }).init(fakeCtx(injector, logs))
       const handler = handlerFrom(registration, "prompt.admission")
       // when
-      await handler({ sessionID: "s1" }, { message: { role: "user", parts: [{ type: "text", text: "please use ultrawork and search" }] } })
-      // then
-      expect(injector.calls.map((c) => c.marker)).toEqual(["keyword-search"])
+      const parts = [{ type: "text", text: "please use ultrawork and search" }]
+      await handler({ sessionID: "s1" }, { message: { role: "user", parts } })
+      // then ultrawork arms nothing (loader threw), search appends to parts
+      expect(injector.calls).toHaveLength(0)
+      expect(parts).toHaveLength(2)
+      expect(parts[1]?.text).toContain("[search-mode]")
       expect(logs).toContainEqual(["keyword-modes: ultrawork prompt loader failed; ultrawork mode not armed", { error: "ultrawork prompt missing" }])
     })
 

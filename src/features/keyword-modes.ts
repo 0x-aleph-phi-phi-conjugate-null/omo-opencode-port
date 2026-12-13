@@ -83,6 +83,7 @@ function extractUserTexts(args: unknown[]): { sessionID: string; texts: string[]
   const texts: string[] = []
   for (const part of rawParts) {
     if (!isRecord(part)) continue
+    if (part["synthetic"] === true) continue
     const text = stringValue(part, "text")
     const type = stringValue(part, "type")
     if (text && (!type || type === "text")) texts.push(text)
@@ -101,6 +102,24 @@ function valueByKeys(record: Record<string, unknown>, keys: string[]): string | 
   }
   return undefined
 }
+// Mutable admitted-prompt parts array, in both host shapes:
+// V1 chat.message output.message.parts (bridge also aliases output.parts to
+// the same array), falling back to input-side parts when present.
+function mutablePromptParts(args: unknown[]): Array<Record<string, unknown>> | undefined {
+  const input = isRecord(args[0]) ? args[0] : {}
+  const output = isRecord(args[1]) ? args[1] : {}
+  const candidates: unknown[] = [
+    isRecord(output["message"]) ? output["message"]["parts"] : undefined,
+    output["parts"],
+    isRecord(input["message"]) ? input["message"]["parts"] : undefined,
+    input["parts"],
+  ]
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate as Array<Record<string, unknown>>
+  }
+  return undefined
+}
+
 function firstValue(records: Record<string, unknown>[], keys: string[]): string | undefined {
   for (const record of records) {
     const value = valueByKeys(record, keys)
@@ -120,6 +139,7 @@ export function createKeywordModesFeature(deps: KeywordModesDeps = {}): MicroFea
     claims: { tools: [] },
     init(ctx) {
       let cachedUltrawork: string | undefined
+      const armedMarkers = new Set<string>()
       // Loader failure (missing staged/repo assets): log and do not arm the
       // mode. Nothing is injected and the failure is not cached, so a later
       // trigger can succeed once assets are staged.
@@ -149,6 +169,31 @@ export function createKeywordModesFeature(deps: KeywordModesDeps = {}): MicroFea
               for (const mode of [...new Set(texts.flatMap((text) => detectKeywords(text)))]) {
                 const text = mode === "ultrawork" ? resolveUltrawork() : MODE_PROMPTS[mode]
                 if (!text) continue
+                // Admission-time delivery must MUTATE the admitted prompt: a
+                // gate dispatch (session.prompt) issued during admission is
+                // silently dropped by the host (proven in sandbox + live
+                // sessions: dispatch logs success, no message is stored).
+                // V1: appended part rides chat.message output. V2: the bridge
+                // folds appended parts into prompt.text. Gate remains the
+                // fallback only when no mutable parts array exists.
+                const markerKey = `keyword:${sessionID}:${mode}`
+                let already = armedMarkers.has(markerKey)
+                if (!already && ctx.storage) {
+                  try { already = (await ctx.storage.get(markerKey)) === true } catch { already = false }
+                }
+                if (already) {
+                  ctx.log(`keyword-modes: ${mode} already armed for session, skipping`, { sessionID, mode })
+                  continue
+                }
+                armedMarkers.add(markerKey)
+                try { await ctx.storage?.set(markerKey, true) } catch { /* closure marker above still dedupes */ }
+                const parts = mutablePromptParts(args)
+                if (parts) {
+                  if (process.env.OMO_PORT_DEBUG === "1") process.stderr.write(`[omo-hook] keyword ${mode} appended to prompt parts session=${sessionID} len=${text.length}\n`)
+                  parts.push({ type: "text", text, synthetic: true })
+                  ctx.log(`keyword-modes: ${mode} appended to admitted prompt`, { sessionID, mode })
+                  continue
+                }
                 try {
                   const result = await ctx.injector.inject({ sessionID, role: "system", text, marker: `keyword-${mode}`, source: "keyword-modes" })
                   ctx.log(`keyword-modes: ${mode} injection ${result.status}`, { sessionID, mode, status: result.status })

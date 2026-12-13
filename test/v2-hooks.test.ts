@@ -131,7 +131,7 @@ describe("V2 session hook bridge", () => {
     else process.env.OMO_PORT_KIBITZER = savedEnv
   })
 
-  test("#given keyword + context features #when setup runs #then prompt/context/compaction hooks register and a prompt hook ultrawork turn dispatches through the gate to ctx.session.prompt", async () => {
+  test("#given keyword + context features #when setup runs #then prompt/context/compaction hooks register and a prompt hook ultrawork turn folds the directive into prompt.text", async () => {
     // given
     const queue = new KibitzerQueue()
     const fake = fakeCtx()
@@ -151,15 +151,12 @@ describe("V2 session hook bridge", () => {
       delivery: "prompt",
     }
     await fake.hooks.get("prompt")!(promptInput)
-    // then (gate dispatch via client adapter promptAsync -> ctx.session.prompt; no part fold for keyword handler)
-    expect(fake.gatePrompts).toHaveLength(1)
-    const gate = fake.gatePrompts[0]!
-    expect(gate["sessionID"]).toBe("ses-ultrawork-1")
-    expect(gate["noReply"]).toBe(true)
-    const parts = gate["parts"] as Array<Record<string, unknown>>
-    expect(parts[0]?.["text"]).toBe(loadUltraworkPrompt())
-    expect(gate["system"]).toBe(loadUltraworkPrompt())
-    expect((promptInput["prompt"] as Record<string, unknown>)["text"]).toBe("please ultrawork this")
+    // then admission-time delivery folds the appended directive part into
+    // prompt.text (gate session.prompt during admission is dropped by host)
+    expect(fake.gatePrompts).toHaveLength(0)
+    const folded = String((promptInput["prompt"] as Record<string, unknown>)["text"])
+    expect(folded.startsWith("please ultrawork this")).toBe(true)
+    expect(folded).toContain(loadUltraworkPrompt())
     // when cleanup runs
     await cleanup()
     // then (hook disposers chained in reverse registration order)
