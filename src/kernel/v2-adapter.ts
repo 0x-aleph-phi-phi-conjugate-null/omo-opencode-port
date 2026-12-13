@@ -85,12 +85,18 @@
 //   prompt is absent or throws). The dispatch carries the combined text as
 //   prompt{text}, text, and a text part, so either host prompt shape reads it.
 // - slot "contributions": there is no runtime config hook on V2, so its
-//   runtime half stays V1-only. Its registration-time effects ride the
-//   editors: agents/tools from registrations go through the agent/tool
-//   transforms above, and provider defs found on registrations
-//   (providers/provider records) are registered through ctx.provider /
-//   ctx.auth editors when those editors exist on the host ctx (add/update
-//   probed defensively, per-def guarded).
+//   runtime half stays V1-only (composer applyConfig writes both the flat
+//   V1 cfg.mcp.<name> shape and the nested cfg.mcp.servers.<name> shape).
+//   Its registration-time effects ride the editors: agents/tools from
+//   registrations go through the agent/tool transforms above, provider
+//   defs found on registrations (providers/provider records) are
+//   registered through ctx.provider / ctx.auth editors when those editors
+//   exist on the host ctx (add/update probed defensively, per-def
+//   guarded), and mcp defs found on registrations (mcps records, later
+//   features win) are registered through the ctx.mcp editor
+//   (set/update probed defensively, per-def guarded) — without that, the
+//   doriterm/lsp servers never reach a V2 host at all, since setup never
+//   invokes the V1 config hook.
 //
 // Slots with no V2 runtime surface stay V1-only and still compose into
 // composed.hooks on the V1 server path: command.before,
@@ -167,6 +173,18 @@ export interface V2ProviderEditor {
   [key: string]: unknown
 }
 
+// ctx.mcp editor (@opencode/plugin 2.5.1 promise/mcp.d.ts MCPEditor):
+// set(name, config) registers a Mcp.ServerConfig; update(name, fn) mutates
+// an existing one. list/get/remove are not used by the adapter.
+export interface V2McpEditor {
+  set?(name: string, config: Record<string, unknown>): void
+  update?(name: string, fn: (config: Record<string, unknown>) => void): void
+  list?(): unknown
+  get?(name: string): unknown
+  remove?(name: string): void
+  [key: string]: unknown
+}
+
 export interface V2Context {
   location?: Record<string, unknown>
   options?: Record<string, unknown>
@@ -208,6 +226,10 @@ export interface V2Context {
   }
   auth?: {
     transform?(cb: (editor: Record<string, unknown>) => void): Promise<unknown>
+    [key: string]: unknown
+  }
+  mcp?: {
+    transform?(cb: (editor: V2McpEditor) => void): Promise<unknown>
     [key: string]: unknown
   }
   [key: string]: unknown
@@ -361,6 +383,40 @@ async function tryRegisterProviderDefs(
       }
     })
   } catch { /* provider/auth editor unavailable on this host build */ }
+}
+
+// Best-effort registration of mcp defs through the host mcp editor
+// (ctx.mcp.transform when present; @opencode/plugin 2.5.1 MCPEditor).
+// Entry records pass through as-is (same objects the V1 config hook
+// writes); set is preferred, update is the fallback probe. Every def is
+// guarded, so an editor that rejects a def never breaks setup.
+async function tryRegisterMcpDefs(
+  domain: unknown,
+  defs: Array<[string, Record<string, unknown>]>,
+): Promise<void> {
+  if (defs.length === 0) return
+  const transform = asRecord(domain)["transform"]
+  if (typeof transform !== "function") return
+  try {
+    await (transform as (cb: (editor: unknown) => void) => Promise<unknown>)((rawEditor) => {
+      const editor = asRecord(rawEditor)
+      for (const [name, def] of defs) {
+        try {
+          const setFn = editor["set"]
+          if (typeof setFn === "function") {
+            ;(setFn as (n: string, c: Record<string, unknown>) => void).call(rawEditor, name, def)
+            continue
+          }
+          const updateFn = editor["update"]
+          if (typeof updateFn === "function") {
+            ;(updateFn as (n: string, fn: (t: Record<string, unknown>) => void) => void).call(rawEditor, name, (target) => {
+              Object.assign(asRecord(target), def)
+            })
+          }
+        } catch { /* one mcp def failing must not block the rest */ }
+      }
+    })
+  } catch { /* mcp editor unavailable on this host build */ }
 }
 
 type SlotHandlerFn = (input: Record<string, unknown>, output: Record<string, unknown>) => unknown
@@ -856,6 +912,20 @@ export function createV2PluginDef(deps: {
       }
       await tryRegisterProviderDefs(ctx.provider, providerDefs, "provider")
       await tryRegisterProviderDefs(ctx.auth ?? (ctx as Record<string, unknown>)["credential"], providerDefs, "auth")
+      // MCP defs from registrations (contributions registration-time
+      // surface): merged in registration order, later features win, then
+      // registered through ctx.mcp.transform. Counted from the merged
+      // registrations before touching the host editor, like agents above.
+      const mcpDefMap = new Map<string, Record<string, unknown>>()
+      for (const reg of composed.registrations.values()) {
+        for (const [n, d] of Object.entries(asRecord(reg.mcps))) {
+          const rec = asRecord(d)
+          if (Object.keys(rec).length > 0) mcpDefMap.set(n, rec)
+        }
+      }
+      const mcpDefs: Array<[string, Record<string, unknown>]> = [...mcpDefMap.entries()]
+      const mcpCount = mcpDefs.length
+      await tryRegisterMcpDefs(ctx.mcp, mcpDefs)
       // ---- V2 session hook bridge (best-effort; see header for semantics) ----
       const hookDisposers: Array<() => void | Promise<void>> = []
       const bridgedHookNames: string[] = []
@@ -1192,7 +1262,7 @@ export function createV2PluginDef(deps: {
           })
         }
       } catch { /* skill editor unavailable on this host build */ }
-      announce(`v2 setup registered ${toolNames.length} tools, ${agentCount} agents, ${commandCount} commands, ${skillCount} skills, ${bridgedHookNames.length} bridged hooks (${bridgedHookNames.join(",") || "none"}); failures=${composed.failures.length}`)
+      announce(`v2 setup registered ${toolNames.length} tools, ${agentCount} agents, ${commandCount} commands, ${mcpCount} mcps, ${skillCount} skills, ${bridgedHookNames.length} bridged hooks (${bridgedHookNames.join(",") || "none"}); failures=${composed.failures.length}`)
       return async () => {
         for (const d of [...hookDisposers].reverse()) {
           try { await d() } catch { /* one failing dispose must not block the rest */ }

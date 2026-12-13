@@ -3,15 +3,18 @@
 // There is no device-service relay daemon in this port: each configured remote
 // is just a server URL (typically a loopback URL reached through an SSH tunnel
 // the operator owns; `sshTunnel` config is declarative data echoed in status,
-// this feature never spawns ssh). Operations map to the server HTTP surface:
-//   GET  /session?roots=false            list (array or {data:[]} tolerated)
-//   POST /session {title}                create
-//   POST /session/:id/message {parts}    prompt (fallback: /session/:id/prompt
-//                                        with the same {parts} body on 404;
-//                                        the working path is cached per baseUrl)
-//   POST /session/:id/abort              interrupt
-//   GET  /session/:id/message            poll last assistant message finish
-//                                        for wait-idle (bounded, injectable sleep)
+// this feature never spawns ssh). Operations map to the server HTTP surface.
+// The measured opencode v2.5.1 serve shapes are primary and legacy v1 shapes
+// are the fallback on 404/405 (v1-only servers), with the working prompt
+// shape cached per baseUrl:
+//   GET  /api/session                    list (v1 fallback: /session?roots=false)
+//   POST /api/session {title}            create -> {data:{id}} (fallback POST /session)
+//   POST /api/session/:id/prompt {text}  prompt (v1 fallbacks in order:
+//                                        /session/:id/message {parts}, then
+//                                        /session/:id/prompt {parts})
+//   POST /api/session/:id/interrupt      interrupt (fallback /session/:id/abort)
+//   GET  /api/session/:id/message        poll newest assistant message finish
+//                                        for wait-idle (fallback /session/:id/message)
 //
 // `device-relay-protocol` and `device-bootstrap` are SOFT requirements: the
 // relay ceremonies (bootstrap/enable/topics/endpoints) have no native
@@ -78,7 +81,9 @@ export interface HttpRemoteSessionsOptions {
   timeoutMs?: number
 }
 
-type PromptPath = "message" | "prompt"
+type PromptPath = "v2prompt" | "message" | "prompt"
+
+const PROMPT_PATH_ORDER: readonly PromptPath[] = ["v2prompt", "message", "prompt"]
 type FetchFn = typeof fetch
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -131,6 +136,11 @@ function normalizeSession(raw: unknown): RemoteSessionInfo | undefined {
 
 function extractMessageID(data: unknown): string | undefined {
   if (!isRecord(data)) return undefined
+  const nestedData = data["data"]
+  if (isRecord(nestedData)) {
+    const fromData = extractMessageID(nestedData)
+    if (fromData) return fromData
+  }
   const direct = stringField(data, "messageID") ?? stringField(data, "id")
   if (direct) return direct
   const info = data["info"]
@@ -157,21 +167,34 @@ function messageRecords(data: unknown): unknown[] | undefined {
   return undefined
 }
 
-/** True when the last assistant message carries a finish marker; undefined when there is none yet. */
+/**
+ * True when the newest assistant message carries a finish marker; undefined
+ * when there is none yet. v1 lists are chronological (assistant marked by
+ * `role`), v2 lists are newest-first (assistant marked by `type`), so the
+ * newest assistant is picked by `time.created` when present, with array
+ * order as the tiebreak for timestamp-less fixtures.
+ */
 function lastAssistantFinished(messages: readonly unknown[]): boolean | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
+  let newest: { finished: boolean; created: number } | undefined
+  for (let i = 0; i < messages.length; i++) {
     const raw = messages[i]
     if (!isRecord(raw)) continue
     const info = isRecord(raw["info"]) ? (raw["info"] as Record<string, unknown>) : raw
-    const role = stringField(info, "role") ?? stringField(raw, "role")
+    const role =
+      stringField(info, "role") ?? stringField(raw, "role") ?? stringField(info, "type") ?? stringField(raw, "type")
     if (role !== "assistant") continue
-    if (stringField(info, "finish") || stringField(raw, "finish")) return true
     const time = isRecord(info["time"]) ? info["time"] : isRecord(raw["time"]) ? raw["time"] : undefined
-    if (time && typeof time["completed"] === "number") return true
-    if (typeof info["completedAt"] === "number" || typeof raw["completedAt"] === "number") return true
-    return false
+    const finished = Boolean(
+      stringField(info, "finish") ||
+        stringField(raw, "finish") ||
+        (time && typeof time["completed"] === "number") ||
+        typeof info["completedAt"] === "number" ||
+        typeof raw["completedAt"] === "number",
+    )
+    const created = (time && typeof time["created"] === "number" ? time["created"] : undefined) ?? Number.NEGATIVE_INFINITY
+    if (newest === undefined || created >= newest.created) newest = { finished, created }
   }
-  return undefined
+  return newest?.finished
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 1000
@@ -222,15 +245,33 @@ export class HttpRemoteSessions implements RemoteSessionsPort {
   }
 
   async list(baseUrl: string, headers?: Record<string, string>): Promise<RemoteSessionInfo[]> {
+    const parse = (path: string, status: number, data: unknown): RemoteSessionInfo[] => {
+      const records = messageRecords(data)
+      if (!records) throw new RemoteError(`remote GET ${path} returned an unreadable response`, status)
+      return records.map((record) => normalizeSession(record)).filter((s): s is RemoteSessionInfo => s !== undefined)
+    }
+    try {
+      const { status, data } = await this.request("GET", baseUrl, "/api/session", undefined, headers)
+      return parse("/api/session", status, data)
+    } catch (err) {
+      if (!(err instanceof RemoteError) || (err.status !== 404 && err.status !== 405)) throw err
+    }
     const path = "/session?roots=false"
     const { status, data } = await this.request("GET", baseUrl, path, undefined, headers)
-    const records = messageRecords(data)
-    if (!records) throw new RemoteError(`remote GET ${path} returned an unreadable response`, status)
-    return records.map((record) => normalizeSession(record)).filter((s): s is RemoteSessionInfo => s !== undefined)
+    return parse(path, status, data)
   }
 
   async create(baseUrl: string, input: { title?: string }, headers?: Record<string, string>): Promise<RemoteSessionInfo> {
-    const { status, data } = await this.request("POST", baseUrl, "/session", input.title !== undefined ? { title: input.title } : {}, headers)
+    const body = input.title !== undefined ? { title: input.title } : {}
+    try {
+      const { status, data } = await this.request("POST", baseUrl, "/api/session", body, headers)
+      const session = normalizeSession(data)
+      if (!session) throw new RemoteError("remote POST /api/session returned an unreadable response", status)
+      return session
+    } catch (err) {
+      if (!(err instanceof RemoteError) || (err.status !== 404 && err.status !== 405)) throw err
+    }
+    const { status, data } = await this.request("POST", baseUrl, "/session", body, headers)
     const session = normalizeSession(data)
     if (!session) throw new RemoteError("remote POST /session returned an unreadable response", status)
     return session
@@ -239,18 +280,24 @@ export class HttpRemoteSessions implements RemoteSessionsPort {
   async prompt(baseUrl: string, sessionID: string, text: string, headers?: Record<string, string>): Promise<RemotePromptResult> {
     const id = encodeURIComponent(sessionID)
     const preferred = this.promptPaths.get(baseUrl)
-    const candidates: PromptPath[] = preferred ? [preferred, preferred === "message" ? "prompt" : "message"] : ["message", "prompt"]
+    const candidates: PromptPath[] = preferred
+      ? [preferred, ...PROMPT_PATH_ORDER.filter((candidate) => candidate !== preferred)]
+      : [...PROMPT_PATH_ORDER]
     let lastError: unknown
     for (const candidate of candidates) {
-      const path = `/session/${id}/${candidate}`
+      const path =
+        candidate === "v2prompt" ? `/api/session/${id}/prompt` : `/session/${id}/${candidate}`
+      const body = candidate === "v2prompt" ? { text } : { parts: [{ type: "text", text }] }
       try {
-        const { data } = await this.request("POST", baseUrl, path, { parts: [{ type: "text", text }] }, headers)
+        const { data } = await this.request("POST", baseUrl, path, body, headers)
         this.promptPaths.set(baseUrl, candidate)
         const messageID = extractMessageID(data)
         return { queued: true, ...(messageID ? { messageID } : {}) }
       } catch (err) {
         lastError = err
-        if (!(err instanceof RemoteError) || err.status !== 404) throw err
+        // 404/405 mean this generation's route does not exist on the server
+        // (measured: v1 paths answer 405 on v2 serve); try the next shape.
+        if (!(err instanceof RemoteError) || (err.status !== 404 && err.status !== 405)) throw err
       }
     }
     throw lastError instanceof Error ? lastError : new RemoteError("remote prompt failed", 404)
@@ -259,10 +306,23 @@ export class HttpRemoteSessions implements RemoteSessionsPort {
   async waitIdle(baseUrl: string, sessionID: string, timeoutMs?: number, headers?: Record<string, string>): Promise<RemoteWaitIdleResult> {
     const timeout =
       timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : this.defaultTimeoutMs
-    const path = `/session/${encodeURIComponent(sessionID)}/message`
+    const id = encodeURIComponent(sessionID)
+    const path = `/api/session/${id}/message`
+    const fallbackPath = `/session/${id}/message`
     let waited = 0
     for (;;) {
-      const { status, data } = await this.request("GET", baseUrl, path, undefined, headers)
+      let status: number
+      let data: unknown
+      try {
+        const res = await this.request("GET", baseUrl, path, undefined, headers)
+        status = res.status
+        data = res.data
+      } catch (err) {
+        if (!(err instanceof RemoteError) || (err.status !== 404 && err.status !== 405)) throw err
+        const res = await this.request("GET", baseUrl, fallbackPath, undefined, headers)
+        status = res.status
+        data = res.data
+      }
       const records = messageRecords(data)
       if (!records) throw new RemoteError(`remote GET ${path} returned an unreadable response`, status)
       if (lastAssistantFinished(records) === true) return { idle: true }
@@ -275,13 +335,23 @@ export class HttpRemoteSessions implements RemoteSessionsPort {
   }
 
   async interrupt(baseUrl: string, sessionID: string, headers?: Record<string, string>): Promise<RemoteInterruptResult> {
-    const { data } = await this.request("POST", baseUrl, `/session/${encodeURIComponent(sessionID)}/abort`, undefined, headers)
-    if (data === false) return { aborted: false }
-    if (isRecord(data)) {
-      const aborted = data["aborted"] ?? data["interrupted"] ?? data["result"]
-      if (typeof aborted === "boolean") return { aborted }
+    const id = encodeURIComponent(sessionID)
+    const parse = (data: unknown): RemoteInterruptResult => {
+      if (data === false) return { aborted: false }
+      if (isRecord(data)) {
+        const aborted = data["aborted"] ?? data["interrupted"] ?? data["result"]
+        if (typeof aborted === "boolean") return { aborted }
+      }
+      return { aborted: true }
     }
-    return { aborted: true }
+    try {
+      const { data } = await this.request("POST", baseUrl, `/api/session/${id}/interrupt`, undefined, headers)
+      return parse(data)
+    } catch (err) {
+      if (!(err instanceof RemoteError) || (err.status !== 404 && err.status !== 405)) throw err
+    }
+    const { data } = await this.request("POST", baseUrl, `/session/${id}/abort`, undefined, headers)
+    return parse(data)
   }
 }
 

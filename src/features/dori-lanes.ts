@@ -41,6 +41,7 @@ import { join } from "node:path"
 import type { V1ToolDefinition } from "../kernel/host-types.ts"
 import { DoriSdkError } from "../kernel/dori-helpers.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
+import { loadPromptDir } from "../prompts/ultrawork-prompts.ts"
 import {
   appendCheckpoint,
   appendReport,
@@ -81,6 +82,20 @@ export interface GitRunResult {
 
 export type GitRunner = (argv: string[], opts: { cwd: string }) => GitRunResult | Promise<GitRunResult>
 
+/** Inline prompt fallbacks, used when no asset or injected prompt is present.
+ * The text matches the agent descriptions exactly, so the fallback keeps the
+ * pre-asset registration shape apart from the added prompt field. */
+export const DORI_LEAD_PROMPT_FALLBACK =
+  "Dori lead agent. Owns the lane board: starts lanes with placement-gated briefs, reads lane_status, drives ready/done gates, and keeps the backlog moving."
+export const DORI_REVIEWER_PROMPT_FALLBACK =
+  "Dori reviewer agent. Read-only verdict role: inspects lane evidence and reports, never starts or mutates lanes."
+
+export interface DoriLanePromptOverrides {
+  lead?: string
+  review?: string
+  laneFooter?: string
+}
+
 export interface DoriLanesDeps {
   gitRunner?: GitRunner
   now?: () => number
@@ -90,6 +105,11 @@ export interface DoriLanesDeps {
   lessonsPort?: unknown
   guardFn?: unknown
   doneVerifier?: unknown
+  /** Assets root for loadPromptDir (the `assets` dir holding `prompts/`).
+   * Omitted means the root resolved from the prompts loader module. */
+  promptsRoot?: string
+  /** Prompt text overrides; wins over loaded assets. Used by tests/fakes. */
+  prompts?: DoriLanePromptOverrides
 }
 
 type AnyFn = (this: unknown, ...args: unknown[]) => unknown
@@ -258,6 +278,19 @@ export function createDoriLanesFeature(deps: DoriLanesDeps = {}): MicroFeature {
       const cwdOf = (argCwd?: string): string => argCwd ?? deps.cwd ?? ctx.paths?.projectDir ?? ctx.location?.directory ?? process.cwd()
       const serviceOf = (key: string): unknown => ctx.services?.get(key)
 
+      // Prompt sourcing: injected overrides win, then the staged
+      // assets/prompts/dori files (lead, review, lane-footer; duty and nudge
+      // load too but have no consumer in this feature yet), then the inline
+      // fallbacks. A missing assets root is tolerant and keeps fallbacks.
+      const loadedPrompts = loadPromptDir(
+        "dori",
+        deps.promptsRoot !== undefined ? { assetsRoot: deps.promptsRoot } : {},
+      )
+      const leadPrompt = deps.prompts?.lead ?? loadedPrompts["lead"] ?? DORI_LEAD_PROMPT_FALLBACK
+      const reviewPrompt = deps.prompts?.review ?? loadedPrompts["review"] ?? DORI_REVIEWER_PROMPT_FALLBACK
+      const laneFooterAsset = deps.prompts?.laneFooter ?? loadedPrompts["lane-footer"]
+      const laneFooterTemplate = laneFooterAsset !== undefined ? laneFooterAsset.trimEnd() : undefined
+
       const registerServices = (): void => {
         if (ctx.services === undefined || typeof ctx.services.set !== "function") return
         ctx.services.set(LANE_REGISTRY_SERVICE_KEY, {
@@ -417,14 +450,18 @@ export function createDoriLanesFeature(deps: DoriLanesDeps = {}): MicroFeature {
 
       // --- brief composition ---------------------------------------------------
 
-      const laneFooter = (key: string): string =>
-        [
+      const laneFooter = (key: string): string => {
+        if (laneFooterTemplate !== undefined) {
+          return laneFooterTemplate.split("<key>").join(key).split("%KEY%").join(key)
+        }
+        return [
           "---",
           "Lane operating notes (added by dori-lanes):",
           `- Report progress with lane_report { key: "${key}", text: "..." } at milestones and whenever you are blocked or waiting on someone.`,
           `- Record each finished step once with lane_checkpoint { key: "${key}", stepId: "<step>" } so completed work survives a restart.`,
           `- When the work is complete, call lane_ready { key: "${key}", evidence: ["<what proves it>"] } with concrete evidence, answer any review, then call lane_done.`,
         ].join("\n")
+      }
 
       const lessonsSection = (global: string[], repo: string[]): string => {
         if (global.length === 0 && repo.length === 0) return ""
@@ -991,13 +1028,13 @@ export function createDoriLanesFeature(deps: DoriLanesDeps = {}): MicroFeature {
         tools,
         agents: {
           "dori-lead": {
-            description:
-              "Dori lead agent. Owns the lane board: starts lanes with placement-gated briefs, reads lane_status, drives ready/done gates, and keeps the backlog moving.",
+            description: DORI_LEAD_PROMPT_FALLBACK,
+            prompt: leadPrompt,
             mode: "all",
           },
           "dori-reviewer": {
-            description:
-              "Dori reviewer agent. Read-only verdict role: inspects lane evidence and reports, never starts or mutates lanes.",
+            description: DORI_REVIEWER_PROMPT_FALLBACK,
+            prompt: reviewPrompt,
             mode: "subagent",
           },
         },

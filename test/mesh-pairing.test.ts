@@ -10,6 +10,7 @@ import {
   createMeshPairingFeature,
   formatFingerprint,
   MESH_HOST_BINARY,
+  MESH_HOST_VERSION_ARGS,
   MESH_PAIR_GUIDANCE,
   MESH_PAIR_REFUSAL,
   MESH_PAIRING_TOOLS,
@@ -154,6 +155,11 @@ describe("mesh pair and revoke refusals", () => {
 })
 
 describe("mesh_status host probe", () => {
+  test("#given the measured doriface-host 0.1.54 grammar #when the probe version args are inspected #then they are the --version flag (stdout doriface-host 0.1.54, exit 0), not a version subcommand", () => {
+    // given / when / then
+    expect(MESH_HOST_VERSION_ARGS).toEqual(["--version"])
+  })
+
   test("#given an absent doriface-host probe #when mesh_status runs non-TTY #then it is ok with degraded:true naming the missing binary, not an error", async () => {
     // given
     const agentDir = makeTempDir("omo-mesh-")

@@ -1,6 +1,8 @@
 // given / when / then
 import { describe, expect, test } from "bun:test"
 import { clientFromV2, createV2PluginDef, type V2Context } from "../src/kernel/v2-adapter.ts"
+import { MicroFeatureRegistry } from "../src/kernel/composer.ts"
+import { defineFeature } from "../src/kernel/micro-feature.ts"
 import { createRegistry } from "../src/index.ts"
 import pluginDefault from "../src/index.ts"
 
@@ -67,6 +69,99 @@ describe("V2 adapter", () => {
     expect(d["id"]).toBe("omo-opencode-port")
     expect(typeof d["setup"]).toBe("function")
     expect(typeof d["server"]).toBe("function")
+  })
+
+  test("#given features registering doriterm+lsp mcps and a host ctx.mcp editor #when setup #then editor.set receives both entries (later feature wins collisions)", async () => {
+    // given
+    const doritermEntry = {
+      type: "local",
+      command: ["bun", "run", "/pkg/dist/doriterm-server.js"],
+      tools: { doriterm_term: { description: "terminal ops" } },
+    }
+    const lspEntry = { type: "local", command: ["bunx", "@oh-my-opencode/lsp-tools-mcp"] }
+    const overrideEntry = { type: "local", command: ["bun", "run", "/override.js"] }
+    const first = defineFeature<Record<string, unknown>>({
+      name: "first-mcp", apiVersion: 1,
+      init: () => ({ mcps: { doriterm: doritermEntry, lsp: lspEntry } }),
+    })
+    const second = defineFeature<Record<string, unknown>>({
+      name: "second-mcp", apiVersion: 1,
+      init: () => ({ mcps: { doriterm: overrideEntry } }),
+    })
+    const setCalls: Array<[string, unknown]> = []
+    const ctx: V2Context = {
+      location: { directory: "/tmp" },
+      options: {},
+      tool: {
+        async transform(cb) {
+          cb({ namespace() {}, add() {} })
+          return { dispose() {} }
+        },
+      },
+      mcp: {
+        async transform(cb) {
+          cb({
+            set(name, config) { setCalls.push([name, config]) },
+          })
+          return { dispose() {} }
+        },
+      },
+    }
+    const def = createV2PluginDef({
+      id: "omo-opencode-port",
+      registry: new MicroFeatureRegistry([first, second]),
+      announce: () => {},
+    })
+    // when
+    const cleanup = await def.setup(ctx)
+    // then
+    expect(setCalls.map(([name]) => name).sort()).toEqual(["doriterm", "lsp"])
+    const byName = new Map(setCalls)
+    expect(byName.get("doriterm")).toBe(overrideEntry)
+    expect(byName.get("lsp")).toBe(lspEntry)
+    await cleanup()
+  })
+
+  test("#given a host ctx.mcp editor whose set throws for one def #when setup #then setup still resolves and the remaining defs register", async () => {
+    // given
+    const badEntry = { type: "local", command: ["bun", "run", "/bad.js"] }
+    const goodEntry = { type: "local", command: ["bunx", "@oh-my-opencode/lsp-tools-mcp"] }
+    const feature = defineFeature<Record<string, unknown>>({
+      name: "mixed-mcp", apiVersion: 1,
+      init: () => ({ mcps: { doriterm: badEntry, lsp: goodEntry } }),
+    })
+    const setCalls: Array<[string, unknown]> = []
+    const ctx: V2Context = {
+      location: { directory: "/tmp" },
+      options: {},
+      tool: {
+        async transform(cb) {
+          cb({ namespace() {}, add() {} })
+          return { dispose() {} }
+        },
+      },
+      mcp: {
+        async transform(cb) {
+          cb({
+            set(name, config) {
+              if (name === "doriterm") throw new Error("editor rejects doriterm")
+              setCalls.push([name, config])
+            },
+          })
+          return { dispose() {} }
+        },
+      },
+    }
+    const def = createV2PluginDef({
+      id: "omo-opencode-port",
+      registry: new MicroFeatureRegistry([feature]),
+      announce: () => {},
+    })
+    // when
+    const cleanup = await def.setup(ctx)
+    // then
+    expect(setCalls).toEqual([["lsp", goodEntry]])
+    await cleanup()
   })
 })
 

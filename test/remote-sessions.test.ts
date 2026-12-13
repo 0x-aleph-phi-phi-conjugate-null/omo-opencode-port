@@ -144,28 +144,36 @@ async function runTool(
 }
 
 describe("HttpRemoteSessions.list", () => {
-  test("#given an array response #when list runs #then it hits GET /session?roots=false and normalizes sessions", async () => {
+  test("#given a measured v2 envelope #when list runs #then it hits GET /api/session and normalizes sessions", async () => {
     const { fetchFn, calls } = fakeFetch(() =>
-      jsonResponse([
-        { id: "ses-1", title: "One", location: { directory: "/work/a" }, time: { created: 10, updated: 20 } },
-        { id: "ses-2", directory: "/work/b", parentID: "ses-1" },
-        { nope: true },
-      ]),
+      jsonResponse({
+        data: [
+          { id: "ses-1", title: "One", location: { directory: "/work/a" }, time: { created: 10, updated: 20 } },
+          { id: "ses-2", directory: "/work/b", parentID: "ses-1" },
+          { nope: true },
+        ],
+        cursor: { previous: null, next: null },
+      }),
     )
     const client = new HttpRemoteSessions({ fetch: fetchFn })
     const sessions = await client.list(BASE)
     expect(calls).toHaveLength(1)
-    expect(pathOf(calls[0]!)).toBe("/session?roots=false")
+    expect(pathOf(calls[0]!)).toBe("/api/session")
     expect(sessions).toEqual([
       { id: "ses-1", title: "One", directory: "/work/a", created: 10, updated: 20 },
       { id: "ses-2", directory: "/work/b", parentID: "ses-1" },
     ])
   })
 
-  test("#given a {data:[]} response #when list runs #then it unwraps the data array", async () => {
-    const { fetchFn } = fakeFetch(() => jsonResponse({ data: [{ id: "ses-9", title: "Wrapped" }] }))
+  test("#given /api/session 404s #when list runs #then it falls back to GET /session?roots=false and unwraps the array", async () => {
+    const { fetchFn, calls } = fakeFetch((call) =>
+      pathOf(call) === "/api/session"
+        ? jsonResponse({ error: "no route" }, 404)
+        : jsonResponse([{ id: "ses-9", title: "Wrapped" }]),
+    )
     const sessions = await new HttpRemoteSessions({ fetch: fetchFn }).list(`${BASE}/`)
     expect(sessions).toEqual([{ id: "ses-9", title: "Wrapped" }])
+    expect(calls.map((c) => pathOf(c))).toEqual(["/api/session", "/session?roots=false"])
   })
 
   test("#given a 500 response #when list runs #then it throws RemoteError with status and no header values", async () => {
@@ -180,51 +188,63 @@ describe("HttpRemoteSessions.list", () => {
     expect(caught).toBeInstanceOf(RemoteError)
     expect((caught as RemoteError).status).toBe(500)
     expect((caught as Error).message).not.toContain("SUPER-SECRET-TOKEN")
-    expect((caught as Error).message).toContain("/session?roots=false")
+    expect((caught as Error).message).toContain("/api/session")
   })
 })
 
 describe("HttpRemoteSessions.create", () => {
-  test("#given a title #when create runs #then it POSTs {title} to /session and normalizes the reply", async () => {
+  test("#given a title #when create runs #then it POSTs {title} to /api/session and normalizes the {data} reply", async () => {
     const { fetchFn, calls } = fakeFetch(() =>
-      jsonResponse({ id: "ses-new", title: "Hello", directory: "/work/a", time: { created: 1, updated: 2 } }),
+      jsonResponse({ data: { id: "ses-new", title: "Hello", location: { directory: "/work/a" }, time: { created: 1, updated: 2 } } }),
     )
     const session = await new HttpRemoteSessions({ fetch: fetchFn }).create(BASE, { title: "Hello" })
     expect(calls[0]!.method).toBe("POST")
-    expect(pathOf(calls[0]!)).toBe("/session")
+    expect(pathOf(calls[0]!)).toBe("/api/session")
     expect(calls[0]!.body).toEqual({ title: "Hello" })
     expect(session).toEqual({ id: "ses-new", title: "Hello", directory: "/work/a", created: 1, updated: 2 })
+  })
+
+  test("#given /api/session 404s #when create runs #then it falls back to POST /session", async () => {
+    const { fetchFn, calls } = fakeFetch((call) =>
+      pathOf(call) === "/api/session" ? jsonResponse({ error: "no route" }, 404) : jsonResponse({ id: "ses-legacy", title: "Hello" }),
+    )
+    const session = await new HttpRemoteSessions({ fetch: fetchFn }).create(BASE, { title: "Hello" })
+    expect(session).toEqual({ id: "ses-legacy", title: "Hello" })
+    expect(calls.map((c) => `${c.method} ${pathOf(c)}`)).toEqual(["POST /api/session", "POST /session"])
   })
 })
 
 describe("HttpRemoteSessions.prompt", () => {
-  test("#given /message works #when prompt runs #then it POSTs parts there and returns the message id", async () => {
-    const { fetchFn, calls } = fakeFetch(() => jsonResponse({ info: { id: "msg-42" } }))
+  test("#given the measured v2 prompt route works #when prompt runs #then it POSTs {text} to /api/session/:id/prompt and returns the nested message id", async () => {
+    const { fetchFn, calls } = fakeFetch(() => jsonResponse({ data: { id: "msg-42", type: "user", payload: { text: "hi there" } } }))
     const result = await new HttpRemoteSessions({ fetch: fetchFn }).prompt(BASE, "ses-1", "hi there")
-    expect(pathOf(calls[0]!)).toBe("/session/ses-1/message")
-    expect(calls[0]!.body).toEqual({ parts: [{ type: "text", text: "hi there" }] })
+    expect(pathOf(calls[0]!)).toBe("/api/session/ses-1/prompt")
+    expect(calls[0]!.body).toEqual({ text: "hi there" })
     expect(result).toEqual({ queued: true, messageID: "msg-42" })
   })
 
-  test("#given /message 404s #when prompt runs #then it falls back to /prompt and caches the working path", async () => {
+  test("#given the v2 prompt route 405s #when prompt runs #then it falls back to v1 /message parts and caches the working path", async () => {
     const { fetchFn, calls } = fakeFetch((call) =>
-      pathOf(call) === "/session/ses-1/message" ? jsonResponse({ error: "no route" }, 404) : jsonResponse({ id: "msg-7" }),
+      pathOf(call) === "/api/session/ses-1/prompt"
+        ? jsonResponse({ error: "no route" }, 405)
+        : jsonResponse({ info: { id: "msg-7" } }),
     )
     const client = new HttpRemoteSessions({ fetch: fetchFn })
     const first = await client.prompt(BASE, "ses-1", "hello")
     expect(first).toEqual({ queued: true, messageID: "msg-7" })
-    expect(calls.map((c) => pathOf(c))).toEqual(["/session/ses-1/message", "/session/ses-1/prompt"])
+    expect(calls.map((c) => pathOf(c))).toEqual(["/api/session/ses-1/prompt", "/session/ses-1/message"])
+    expect(calls[1]!.body).toEqual({ parts: [{ type: "text", text: "hello" }] })
     const second = await client.prompt(BASE, "ses-1", "again")
     expect(second.queued).toBe(true)
-    // Cached: the second prompt goes straight to /prompt.
+    // Cached: the second prompt goes straight to the working v1 path.
     expect(calls.map((c) => pathOf(c))).toEqual([
+      "/api/session/ses-1/prompt",
       "/session/ses-1/message",
-      "/session/ses-1/prompt",
-      "/session/ses-1/prompt",
+      "/session/ses-1/message",
     ])
   })
 
-  test("#given both paths 404 #when prompt runs #then it throws RemoteError with status 404", async () => {
+  test("#given every prompt path 404s #when prompt runs #then it throws RemoteError with status 404", async () => {
     const { fetchFn } = fakeFetch(() => jsonResponse({ error: "nope" }, 404))
     await expect(new HttpRemoteSessions({ fetch: fetchFn }).prompt(BASE, "ses-1", "x")).rejects.toMatchObject({
       name: "RemoteError",
@@ -234,22 +254,34 @@ describe("HttpRemoteSessions.prompt", () => {
 })
 
 describe("HttpRemoteSessions.interrupt and waitIdle", () => {
-  test("#given abort returns boolean true #when interrupt runs #then aborted is true", async () => {
-    const { fetchFn, calls } = fakeFetch(() => jsonResponse(true))
+  test("#given the v2 interrupt returns {interrupted:true} #when interrupt runs #then aborted is true via /api/session/:id/interrupt", async () => {
+    const { fetchFn, calls } = fakeFetch(() => jsonResponse({ interrupted: true }))
     const result = await new HttpRemoteSessions({ fetch: fetchFn }).interrupt(BASE, "ses-1")
-    expect(pathOf(calls[0]!)).toBe("/session/ses-1/abort")
+    expect(pathOf(calls[0]!)).toBe("/api/session/ses-1/interrupt")
     expect(calls[0]!.method).toBe("POST")
     expect(result).toEqual({ aborted: true })
   })
 
-  test("#given abort returns {interrupted:false} #when interrupt runs #then aborted is false", async () => {
+  test("#given interrupt returns {interrupted:false} #when interrupt runs #then aborted is false", async () => {
     const { fetchFn } = fakeFetch(() => jsonResponse({ interrupted: false }))
     expect(await new HttpRemoteSessions({ fetch: fetchFn }).interrupt(BASE, "ses-1")).toEqual({ aborted: false })
   })
 
-  test("#given assistant messages finish on the third poll #when waitIdle runs #then it polls with injected sleep until idle", async () => {
-    const busy = [{ info: { id: "m1", role: "assistant", time: { created: 1 } }, parts: [] }]
-    const done = [{ info: { id: "m1", role: "assistant", finish: "stop", time: { created: 1, completed: 9 } }, parts: [] }]
+  test("#given the v2 interrupt 404s #when interrupt runs #then it falls back to v1 abort", async () => {
+    const { fetchFn, calls } = fakeFetch((call) =>
+      pathOf(call) === "/api/session/ses-1/interrupt" ? jsonResponse({ error: "no route" }, 404) : jsonResponse(true),
+    )
+    const result = await new HttpRemoteSessions({ fetch: fetchFn }).interrupt(BASE, "ses-1")
+    expect(result).toEqual({ aborted: true })
+    expect(calls.map((c) => pathOf(c))).toEqual(["/api/session/ses-1/interrupt", "/session/ses-1/abort"])
+  })
+
+  test("#given v2 assistant messages finish on the third poll #when waitIdle runs #then it polls /api/session/:id/message with injected sleep until idle", async () => {
+    const busy = { data: [{ id: "m1", type: "assistant", time: { created: 1 } }], cursor: { previous: null, next: null } }
+    const done = {
+      data: [{ id: "m1", type: "assistant", finish: "stop", time: { created: 1, completed: 9 } }],
+      cursor: { previous: null, next: null },
+    }
     let polls = 0
     const { fetchFn, calls } = fakeFetch(() => {
       polls += 1
@@ -267,14 +299,14 @@ describe("HttpRemoteSessions.interrupt and waitIdle", () => {
     expect(result).toEqual({ idle: true })
     expect(polls).toBe(3)
     expect(sleeps).toEqual([10, 10])
-    expect(calls.every((c) => pathOf(c) === "/session/ses-1/message")).toBe(true)
+    expect(calls.every((c) => pathOf(c) === "/api/session/ses-1/message")).toBe(true)
   })
 
   test("#given no assistant ever finishes #when waitIdle runs #then it stops at the timeout budget, bounded", async () => {
     let polls = 0
     const { fetchFn } = fakeFetch(() => {
       polls += 1
-      return jsonResponse({ data: [{ info: { id: "m1", role: "assistant", time: { created: 1 } } }] })
+      return jsonResponse({ data: [{ id: "m1", type: "assistant", time: { created: 1 } }] })
     })
     const client = new HttpRemoteSessions({ fetch: fetchFn, pollIntervalMs: 10, sleep: async () => {} })
     const result = await client.waitIdle(BASE, "ses-1", 25)
@@ -285,10 +317,34 @@ describe("HttpRemoteSessions.interrupt and waitIdle", () => {
 
   test("#given only a finish timestamp with a zero budget #when waitIdle runs #then the first poll already reports idle", async () => {
     const { fetchFn } = fakeFetch(() =>
-      jsonResponse([{ info: { id: "m1", role: "assistant", time: { created: 1, completed: 5 } } }]),
+      jsonResponse({ data: [{ id: "m1", type: "assistant", time: { created: 1, completed: 5 } }] }),
     )
     const client = new HttpRemoteSessions({ fetch: fetchFn, sleep: async () => {} })
     expect(await client.waitIdle(BASE, "ses-1", 0)).toEqual({ idle: true })
+  })
+
+  test("#given a newest-first v2 list whose newest assistant is unfinished #when waitIdle runs #then it does not mistake the older finished assistant for idle", async () => {
+    const { fetchFn } = fakeFetch(() =>
+      jsonResponse({
+        data: [
+          { id: "m2", type: "assistant", time: { created: 20 } },
+          { id: "m1", type: "assistant", finish: "stop", time: { created: 1, completed: 5 } },
+        ],
+      }),
+    )
+    const client = new HttpRemoteSessions({ fetch: fetchFn, sleep: async () => {} })
+    expect(await client.waitIdle(BASE, "ses-1", 0)).toEqual({ idle: false })
+  })
+
+  test("#given the v2 message list 404s #when waitIdle runs #then it falls back to the v1 message list", async () => {
+    const { fetchFn, calls } = fakeFetch((call) =>
+      pathOf(call) === "/api/session/ses-1/message"
+        ? jsonResponse({ error: "no route" }, 404)
+        : jsonResponse([{ info: { id: "m1", role: "assistant", finish: "stop", time: { created: 1, completed: 9 } } }]),
+    )
+    const client = new HttpRemoteSessions({ fetch: fetchFn, sleep: async () => {} })
+    expect(await client.waitIdle(BASE, "ses-1", 0)).toEqual({ idle: true })
+    expect(calls.map((c) => pathOf(c))).toEqual(["/api/session/ses-1/message", "/session/ses-1/message"])
   })
 })
 

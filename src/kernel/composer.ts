@@ -80,6 +80,13 @@ export async function composeFeatures(
     // previous lsp-only merge; the doriterm entry from term-gateway joins
     // it declaratively (its local command is served by the host config,
     // not by an in-process entrypoint registered here).
+    // Shape: write BOTH the flat cfg.mcp.<name> entries (V1 hosts consumed
+    // that shape; original omo-opencode mcp-config-handler assigns
+    // params.config.mcp = merged flat) AND cfg.mcp.servers.<name> (host v2
+    // config Info is {timeout?, servers?} per @opencode/schema 2.5.1
+    // config/mcp.d.ts; the sandbox opencode.json mcp.servers.rea entry is
+    // what connected live). Existing cfg.mcp keys (timeout, user servers)
+    // are preserved under both shapes; plugin entries win collisions.
     const mcp: Record<string, unknown> = {}
     for (const featureReg of registrations.values()) {
       Object.assign(mcp, (featureReg.mcps ?? {}) as Record<string, unknown>)
@@ -88,7 +95,13 @@ export async function composeFeatures(
       Object.assign(cfg.agent, skills)
     }
     if (Object.keys(mcp).length > 0) {
-      cfg.mcp = { ...(cfg.mcp ?? {}), ...mcp }
+      const existing = (cfg.mcp ?? {}) as Record<string, unknown>
+      const rawServers = existing["servers"]
+      const existingServers =
+        rawServers && typeof rawServers === "object" && !Array.isArray(rawServers)
+          ? (rawServers as Record<string, unknown>)
+          : {}
+      cfg.mcp = { ...existing, ...mcp, servers: { ...existingServers, ...mcp } }
     }
   }
   hooks.config = applyConfig

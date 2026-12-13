@@ -1108,3 +1108,95 @@ export function startMessengerLoops(deps: StartMessengerLoopsDeps): MessengerLoo
 
   return handle
 }
+
+// ---------------------------------------------------------------------------
+// Daemon route (integrator wires this into src/daemon/server.ts, which keeps
+// its loopback guards; undefined means not my route and the caller falls
+// through, mirroring handleDoriDaemonRoute in dori-timers.ts)
+// ---------------------------------------------------------------------------
+
+export const MESSENGER_STATUS_PATH = "/messenger/status"
+
+export type MessengerLoopsStatusSource =
+  | MessengerLoopsStatus
+  | (() => MessengerLoopsStatus)
+  | { status(): MessengerLoopsStatus }
+
+export interface MessengerDaemonRouteContext {
+  /** Live loops handle. Its status() body carries doriRoot/dataDir/inboundPath. */
+  handle?: MessengerLoopsHandle | null
+  /** Alternative status source when no handle is threaded through. */
+  loopsStatus?: MessengerLoopsStatusSource
+}
+
+export interface MessengerDaemonRouteResult {
+  status: number
+  body: unknown
+}
+
+function normalizeMessengerRoutePath(path: string): string {
+  const withoutQuery = (typeof path === "string" ? path : "").split("?")[0] ?? ""
+  return withoutQuery.length > 1 && withoutQuery.endsWith("/") ? withoutQuery.slice(0, -1) : withoutQuery
+}
+
+function resolveLoopsStatusValue(ctx: MessengerDaemonRouteContext): MessengerLoopsStatus | undefined {
+  const handle = ctx.handle
+  if (handle !== undefined && handle !== null && typeof handle.status === "function") {
+    return handle.status()
+  }
+  const source = ctx.loopsStatus
+  if (source === undefined || source === null) return undefined
+  if (typeof source === "function") return source()
+  if (typeof source === "object" && "status" in source && typeof source.status === "function") {
+    return source.status()
+  }
+  if (typeof source === "object" && "running" in source) return source
+  return undefined
+}
+
+function absentMessengerPlatformStatus(platform: MessengerPlatform): MessengerPlatformLoopStatus {
+  return {
+    enabled: false,
+    mode: "not_configured",
+    configured: false,
+    presence: platform === "telegram" ? "unsupported" : "not_configured",
+  }
+}
+
+/**
+ * Handles GET /messenger/status. With a live handle (or loopsStatus source)
+ * the body is that status() value unchanged, including doriRoot, dataDir and
+ * inboundPath. Without one the body is the honest not-running shape matching
+ * MessengerLoopsStatus minus the paths: running false, every platform
+ * disabled/not_configured, inboundCount 0, and no doriRoot/dataDir/inboundPath
+ * keys. Known path with a non-GET method gives the server.ts 405 shape
+ * { error: "method not allowed" }; any other path returns undefined.
+ *
+ * Signature: handleMessengerDaemonRoute(path, method, ctx)
+ * Integrator wiring in server.ts handleRequest (no body parsing needed):
+ *   const routed = handleMessengerDaemonRoute(path, method, { handle: messengerLoops ?? null })
+ *   if (routed !== undefined) return jsonResponse(routed.body, routed.status)
+ */
+export function handleMessengerDaemonRoute(
+  path: string,
+  method: string,
+  ctx: MessengerDaemonRouteContext = {},
+): MessengerDaemonRouteResult | undefined {
+  if (normalizeMessengerRoutePath(path) !== MESSENGER_STATUS_PATH) return undefined
+  const normalizedMethod = typeof method === "string" ? method.toUpperCase() : ""
+  if (normalizedMethod !== "GET") return { status: 405, body: { error: "method not allowed" } }
+  try {
+    const statusValue = resolveLoopsStatusValue(ctx)
+    if (statusValue !== undefined) return { status: 200, body: statusValue }
+    const platforms = {} as Record<MessengerPlatform, MessengerPlatformLoopStatus>
+    for (const platform of MESSENGER_PLATFORMS) {
+      platforms[platform] = absentMessengerPlatformStatus(platform)
+    }
+    return { status: 200, body: { running: false, platforms, inboundCount: 0 } }
+  } catch (error) {
+    if (error instanceof DoriSdkError && error.kind === "usage") {
+      return { status: 400, body: { error: errorText(error) } }
+    }
+    return { status: 500, body: { error: errorText(error) } }
+  }
+}

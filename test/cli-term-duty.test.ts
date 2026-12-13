@@ -244,8 +244,8 @@ describe("term CLI", () => {
     expect(out).toContain("terminal id: t-known")
   })
 
-  test("#given a ledger terminal #when term remove runs #then hc remove argv fires through the runner", async () => {
-    // given
+  test("#given a ledger terminal #when term remove runs #then hc rm argv fires through the runner", async () => {
+    // given (real hc spells the verb "rm"; the old "remove" expectation encoded an inferred shape)
     const { port } = makeFakePort()
     const { runner, calls } = makeRecordingRunner({ status: 0, stdout: "", stderr: "" })
 
@@ -254,7 +254,7 @@ describe("term CLI", () => {
 
     // then
     expect(result.code).toBe(0)
-    expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["remove", "t-known"], timeoutMs: 30000 }])
+    expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["rm", "t-known"], timeoutMs: 30000 }])
     expect(result.lines.join("\n")).toContain("term remove: removed")
   })
 

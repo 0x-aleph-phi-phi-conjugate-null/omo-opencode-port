@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process"
 import { X_OK } from "node:constants"
-import { accessSync, statSync } from "node:fs"
-import { delimiter, join } from "node:path"
+import { accessSync, existsSync, statSync } from "node:fs"
+import { delimiter, dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { V1ToolDefinition } from "../kernel/host-types.ts"
 import { atomicWriteJson, DoriSdkError, readJsonSafe } from "../kernel/dori-helpers.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
@@ -78,11 +79,16 @@ export interface TermGatewayProbe {
 
 export interface TermListEntry {
   id: string
+  address?: string
   name?: string
   status?: string
   cwd?: string
   label?: string
+  labels?: Record<string, string>
   pid?: number
+  agent?: string
+  exitCode?: number
+  reason?: string
 }
 
 export interface TermListInput {
@@ -124,6 +130,7 @@ export interface TermWaitInput {
 export interface TermRefusalFields {
   error: string
   hint?: string
+  kind?: string
   missingBinary?: string
   exitStatus?: number | null
 }
@@ -147,6 +154,8 @@ export interface TermReadResult extends Partial<TermRefusalFields> {
   ok: boolean
   id?: string
   text?: string
+  complete?: boolean
+  how?: string
 }
 
 export interface TermSendResult extends Partial<TermRefusalFields> {
@@ -160,6 +169,9 @@ export interface TermWaitResult extends Partial<TermRefusalFields> {
   output?: string
   terminalStatus?: string
   exitCode?: number
+  reason?: string
+  ended?: boolean
+  terminal?: string
 }
 
 /** The service object other lanes consume via ctx.services ("terminal-runtime" / "hc-client"). */
@@ -190,6 +202,8 @@ export interface HcReadResult {
   text: string
   terminalId?: string
   status?: string
+  complete?: boolean
+  how?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -273,24 +287,49 @@ function tryParseJson(text: string): { ok: true; value: unknown } | { ok: false 
   }
 }
 
-const ID_KEYS = ["id", "terminalID", "terminalId", "terminal_id", "paneID", "paneId", "pane_id", "sessionID", "sessionId"] as const
+// Real hc 0.1.22 names the terminal key "address" (e.g. "t1") in ls, run and
+// get output; it stays first so address wins when several id spellings coexist.
+const ID_KEYS = ["address", "id", "terminalID", "terminalId", "terminal_id", "paneID", "paneId", "pane_id", "sessionID", "sessionId"] as const
+
+function normalizeLabels(raw: Record<string, unknown>): Record<string, string> | undefined {
+  const value = raw["labels"]
+  if (!isRecord(value)) return undefined
+  const labels: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string" && entry !== "") labels[key] = entry
+    else if (typeof entry === "number" && Number.isFinite(entry)) labels[key] = String(entry)
+  }
+  return Object.keys(labels).length > 0 ? labels : undefined
+}
 
 function normalizeListEntry(raw: unknown): TermListEntry | undefined {
   if (!isRecord(raw)) return undefined
   const id = trimmedField(raw, ID_KEYS)
   if (id === undefined) return undefined
+  const address = trimmedField(raw, ["address"])
   const name = trimmedField(raw, ["name", "title"])
   const status = trimmedField(raw, ["status", "state"])
   const cwd = trimmedField(raw, ["cwd", "directory", "worktree", "dir"])
-  const label = trimmedField(raw, ["label"])
+  const labels = normalizeLabels(raw)
+  const derivedLabel =
+    labels !== undefined ? Object.entries(labels).map(([key, value]) => `${key}=${value}`).join(",") : undefined
+  const label = trimmedField(raw, ["label"]) ?? derivedLabel
   const pid = numberField(raw, ["pid"])
+  const agent = trimmedField(raw, ["agent"])
+  const exitCode = numberField(raw, ["exit_code", "exitCode"])
+  const reason = trimmedField(raw, ["reason"])
   return {
     id,
+    ...(address !== undefined ? { address } : {}),
     ...(name !== undefined ? { name } : {}),
     ...(status !== undefined ? { status } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(label !== undefined ? { label } : {}),
+    ...(labels !== undefined ? { labels } : {}),
     ...(pid !== undefined ? { pid } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(reason !== undefined ? { reason } : {}),
   }
 }
 
@@ -354,10 +393,14 @@ function parseHcReadInner(input: unknown, depth: number): HcReadResult {
   if (isRecord(input)) {
     const terminalId = trimmedField(input, ID_KEYS)
     const status = trimmedField(input, ["status", "state"])
+    const complete = typeof input["complete"] === "boolean" ? input["complete"] : undefined
+    const how = trimmedField(input, ["how"])
     const base: HcReadResult = {
       text: "",
       ...(terminalId !== undefined ? { terminalId } : {}),
       ...(status !== undefined ? { status } : {}),
+      ...(complete !== undefined ? { complete } : {}),
+      ...(how !== undefined ? { how } : {}),
     }
     const direct = rawStringField(input, READ_TEXT_KEYS)
     if (direct !== undefined) return { ...base, text: direct }
@@ -375,6 +418,8 @@ function parseHcReadInner(input: unknown, depth: number): HcReadResult {
             text: inner.text,
             ...(inner.terminalId !== undefined ? { terminalId: inner.terminalId } : terminalId !== undefined ? { terminalId } : {}),
             ...(inner.status !== undefined ? { status: inner.status } : status !== undefined ? { status } : {}),
+            ...(inner.complete !== undefined ? { complete: inner.complete } : complete !== undefined ? { complete } : {}),
+            ...(inner.how !== undefined ? { how: inner.how } : how !== undefined ? { how } : {}),
           }
         }
       }
@@ -402,6 +447,8 @@ function extractRunId(stdout: string): string | undefined {
     const entries = parseHcList(parsed.value)
     if (entries[0] !== undefined) return entries[0].id
     if (isRecord(parsed.value)) {
+      const terminalValue = parsed.value["terminal"]
+      if (typeof terminalValue === "string" && terminalValue.trim() !== "") return terminalValue.trim()
       for (const key of ["terminal", "data", "result"] as const) {
         const nested = parsed.value[key]
         if (isRecord(nested) || Array.isArray(nested)) {
@@ -442,7 +489,7 @@ export function termLedgerPath(dataDir: string): string {
 
 function normalizeLedgerEntry(raw: unknown): TermLedgerEntry | undefined {
   if (!isRecord(raw)) return undefined
-  const id = trimmedField(raw, ["id", ...ID_KEYS.slice(1)])
+  const id = trimmedField(raw, ID_KEYS)
   if (id === undefined) return undefined
   const openedAt = rawStringField(raw, ["openedAt", "at", "createdAt"]) ?? ""
   const name = trimmedField(raw, ["name"])
@@ -598,7 +645,42 @@ function normalizeRun(raw: unknown): NormalizedRun {
 
 type InvokeOutcome =
   | { ok: true; stdout: string }
-  | { ok: false; error: string; hint?: string; missingBinary?: string; exitStatus?: number | null }
+  | { ok: false; error: string; hint?: string; kind?: string; missingBinary?: string; exitStatus?: number | null }
+
+export interface HcErrorShape {
+  message: string
+  hint?: string
+  kind?: string
+}
+
+/**
+ * Parses the real hc error envelope: JSON {"error":{hint,kind,message}} on
+ * stderr with exit 3 and empty stdout. Returns undefined for plain text so
+ * legacy stderr keeps the generic detail path. A first non-empty line alone
+ * is also tried, mirroring hc writing one JSON line per error.
+ */
+export function parseHcError(text: string): HcErrorShape | undefined {
+  const trimmed = text.trim()
+  if (trimmed === "") return undefined
+  const candidates = [trimmed, trimmed.split(/\r?\n/)[0] ?? ""]
+  for (const candidate of candidates) {
+    if (candidate === "") continue
+    const parsed = tryParseJson(candidate)
+    if (!parsed.ok || !isRecord(parsed.value)) continue
+    const errorValue = parsed.value["error"]
+    if (!isRecord(errorValue)) continue
+    const message = trimmedField(errorValue, ["message"])
+    if (message === undefined) continue
+    const hint = trimmedField(errorValue, ["hint"])
+    const kind = trimmedField(errorValue, ["kind"])
+    return {
+      message,
+      ...(hint !== undefined ? { hint } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+    }
+  }
+  return undefined
+}
 
 // ---------------------------------------------------------------------------
 // Port implementation
@@ -644,11 +726,23 @@ export class LocalTermGatewayPort implements TermGatewayPort {
         return { ok: false, error: `invalid ${key}: ${String(value)}`, hint: `Pass ${key} as a single token without spaces or a leading dash.` }
       }
     }
-    const outcome = await this.invoke(["ls"], { includeDetail: true })
+    // Real ls entries carry no labels, so a K=V label filter goes to hc
+    // server-side (--label is repeatable on real hc); a bare label token keeps
+    // the legacy local match against the entry label/labels fields.
+    const label = input.label
+    const labelFlag = label !== undefined && label.includes("=")
+    const outcome = await this.invoke(labelFlag ? ["ls", "--label", label] : ["ls"], { includeDetail: true })
     if (!outcome.ok) return { ok: false, ...refusalFields(outcome) }
     let terminals = parseHcList(outcome.stdout)
     if (input.name !== undefined) terminals = terminals.filter((entry) => entry.name === input.name)
-    if (input.label !== undefined) terminals = terminals.filter((entry) => entry.label === input.label)
+    if (label !== undefined && !labelFlag) {
+      terminals = terminals.filter(
+        (entry) =>
+          entry.label === label ||
+          (entry.labels !== undefined &&
+            Object.entries(entry.labels).some(([key, value]) => `${key}=${value}` === label)),
+      )
+    }
     if (input.status !== undefined) terminals = terminals.filter((entry) => entry.status === input.status)
     return { ok: true, terminals, count: terminals.length }
   }
@@ -711,7 +805,9 @@ export class LocalTermGatewayPort implements TermGatewayPort {
     if (input.lines !== undefined && !(typeof input.lines === "number" && Number.isFinite(input.lines) && input.lines > 0)) {
       return { ok: false, id, error: `invalid lines: ${String(input.lines)}`, hint: "Pass lines as a positive number of trailing lines to return." }
     }
-    const outcome = await this.invoke(["read", id], { includeDetail: true })
+    // --json asks real hc for the structured {complete,how,text} result; the
+    // line slice stays local because hc --lines means history above the screen.
+    const outcome = await this.invoke(["read", id, "--json"], { includeDetail: true })
     if (!outcome.ok) return { ok: false, id, ...refusalFields(outcome) }
     const parsed = parseHcRead(truncate(outcome.stdout, MAX_OUTPUT_CHARS))
     let text = parsed.text
@@ -719,7 +815,13 @@ export class LocalTermGatewayPort implements TermGatewayPort {
       const all = text.split(/\r?\n/)
       text = all.slice(-Math.floor(input.lines)).join("\n")
     }
-    return { ok: true, id: parsed.terminalId ?? id, text }
+    return {
+      ok: true,
+      id: parsed.terminalId ?? id,
+      text,
+      ...(parsed.complete !== undefined ? { complete: parsed.complete } : {}),
+      ...(parsed.how !== undefined ? { how: parsed.how } : {}),
+    }
   }
 
   async send(input: TermSendInput): Promise<TermSendResult> {
@@ -758,21 +860,34 @@ export class LocalTermGatewayPort implements TermGatewayPort {
     if (input.timeoutMs !== undefined && !(typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0)) {
       return { ok: false, id, error: `invalid timeoutMs: ${String(input.timeoutMs)}`, hint: "Pass timeoutMs as a positive number of milliseconds bounding the hc wait." }
     }
+    // Real hc wait checks in after --timeout seconds (default 180) and exits 0
+    // with reason "timeout"; without it the runner timeout would kill hc first
+    // (measured live as spawnSync ETIMEDOUT). Pass the bound to hc and give the
+    // runner a grace buffer so the check-in JSON arrives before any kill.
+    const effectiveTimeoutMs = normalizeTimeout(input.timeoutMs, this.timeoutMs)
     const argv: string[] = [
       "wait",
       ...(input.children !== undefined ? ["--children", input.children] : []),
       ...(marker !== undefined ? ["--output", marker] : []),
+      "--timeout",
+      String(Math.max(1, Math.ceil(effectiveTimeoutMs / 1000))),
       id,
     ]
-    const outcome = await this.invoke(argv, { includeDetail: true, timeoutMs: input.timeoutMs })
+    const outcome = await this.invoke(argv, { includeDetail: true, timeoutMs: effectiveTimeoutMs + 5000 })
     if (!outcome.ok) return { ok: false, id, ...refusalFields(outcome) }
     const output = truncate(outcome.stdout.trim(), MAX_OUTPUT_CHARS)
     let terminalStatus: string | undefined
     let exitCode: number | undefined
+    let reason: string | undefined
+    let ended: boolean | undefined
+    let terminal: string | undefined
     const parsed = tryParseJson(output)
     if (parsed.ok && isRecord(parsed.value)) {
       terminalStatus = trimmedField(parsed.value, ["status", "state"])
       exitCode = numberField(parsed.value, ["exitCode", "exit_code", "code"])
+      reason = trimmedField(parsed.value, ["reason"])
+      ended = typeof parsed.value["ended"] === "boolean" ? parsed.value["ended"] : undefined
+      terminal = trimmedField(parsed.value, ["terminal", "address"])
     }
     return {
       ok: true,
@@ -780,6 +895,9 @@ export class LocalTermGatewayPort implements TermGatewayPort {
       output,
       ...(terminalStatus !== undefined ? { terminalStatus } : {}),
       ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(ended !== undefined ? { ended } : {}),
+      ...(terminal !== undefined ? { terminal } : {}),
     }
   }
 
@@ -812,6 +930,16 @@ export class LocalTermGatewayPort implements TermGatewayPort {
       return { ok: false, error: `hc failed: ${errorText(err)}` }
     }
     const result = normalizeRun(raw)
+    const hcError = parseHcError(result.stderr)
+    if (hcError !== undefined) {
+      return {
+        ok: false,
+        error: hcError.message,
+        ...(hcError.hint !== undefined ? { hint: hcError.hint } : {}),
+        ...(hcError.kind !== undefined ? { kind: hcError.kind } : {}),
+        ...(typeof result.status === "number" ? { exitStatus: result.status } : {}),
+      }
+    }
     const detail = truncate((result.stderr.trim() !== "" ? result.stderr : result.stdout).trim(), MAX_DETAIL_CHARS)
     const detailSuffix = opts.includeDetail && detail !== "" ? `: ${detail}` : ""
     if (result.error !== undefined) {
@@ -831,6 +959,7 @@ function refusalFields(outcome: Exclude<InvokeOutcome, { ok: true }>): TermRefus
   return {
     error: outcome.error,
     ...(outcome.hint !== undefined ? { hint: outcome.hint } : {}),
+    ...(outcome.kind !== undefined ? { kind: outcome.kind } : {}),
     ...(outcome.missingBinary !== undefined ? { missingBinary: outcome.missingBinary } : {}),
     ...(outcome.exitStatus !== undefined ? { exitStatus: outcome.exitStatus } : {}),
   }
@@ -1034,6 +1163,47 @@ export function createDoritermMcpTool(getPort: () => TermGatewayPort): V1ToolDef
   }
 }
 
+export type DoritermMcpExistsFn = (path: string) => boolean
+
+export const DORITERM_MCP_DIST_FILENAME = "doriterm-server.js"
+export const DORITERM_MCP_SRC_FILENAME = "doriterm-server.ts"
+
+/**
+ * Resolves the stdio command that runs the doriterm MCP server.
+ * Prefers the built sibling next to this module (dist layout, where
+ * build:mcp emits doriterm-server.js), then the source entrypoint at
+ * ../mcp/doriterm-server.ts relative to src/features. When neither
+ * candidate exists, the source path is still returned as the documented
+ * fallback so the registration shape stays stable in dev layouts.
+ */
+export function resolveDoritermMcpCommand(
+  importMetaUrl: string,
+  existsFn: DoritermMcpExistsFn = existsSync,
+): string[] {
+  const moduleDir = doritermModuleDir(importMetaUrl)
+  const distCandidate = join(moduleDir, DORITERM_MCP_DIST_FILENAME)
+  if (doritermCandidateExists(existsFn, distCandidate)) return ["bun", "run", distCandidate]
+  const srcCandidate = join(moduleDir, "..", "mcp", DORITERM_MCP_SRC_FILENAME)
+  if (doritermCandidateExists(existsFn, srcCandidate)) return ["bun", "run", srcCandidate]
+  return ["bun", "run", srcCandidate]
+}
+
+function doritermModuleDir(importMetaUrl: string): string {
+  try {
+    return dirname(fileURLToPath(importMetaUrl))
+  } catch {
+    return dirname(importMetaUrl.replace(/^file:\/\//, ""))
+  }
+}
+
+function doritermCandidateExists(existsFn: DoritermMcpExistsFn, candidate: string): boolean {
+  try {
+    return existsFn(candidate)
+  } catch {
+    return false
+  }
+}
+
 export function createTermGatewayFeature(deps: TermGatewayFeatureDeps = {}): MicroFeature<TermGatewayConfig> {
   let port: TermGatewayPort = deps.port ?? createTermGatewayPort(deps)
 
@@ -1116,7 +1286,7 @@ export function createTermGatewayFeature(deps: TermGatewayFeatureDeps = {}): Mic
     },
     term_wait: {
       description:
-        "Wait for an hc terminal to finish (hc wait, optional --children any/all and --output marker). timeoutMs bounds the wait at the runner level; it is not passed to hc.",
+        "Wait for an hc terminal to finish (hc wait, optional --children any/all and --output marker). timeoutMs is passed to hc as --timeout seconds (rounded up) with a runner grace buffer, so a check-in timeout returns reason timeout instead of a killed spawn.",
       args: {
         id: { type: "string" },
         terminalId: { type: "string" },
@@ -1160,7 +1330,7 @@ export function createTermGatewayFeature(deps: TermGatewayFeatureDeps = {}): Mic
         mcps: {
           doriterm: {
             type: "local",
-            command: ["bunx", "@oh-my-opencode/omo-opencode-port"],
+            command: resolveDoritermMcpCommand(import.meta.url),
             tools: {
               doriterm_term: createDoritermMcpTool(() => port),
             },

@@ -221,4 +221,94 @@ describe("composer", () => {
     const reg = new MicroFeatureRegistry([a, b])
     expect(reg.ordered().map((f) => f.name)).toEqual(["b", "a"])
   })
+
+  test("#given features registering doriterm+lsp mcps #when config hook runs #then both flat cfg.mcp.<name> (v1) and nested cfg.mcp.servers.<name> (v2) hold the identical entries and existing cfg.mcp keys survive", async () => {
+    // given
+    const doritermEntry = {
+      type: "local",
+      command: ["bun", "run", "/pkg/dist/doriterm-server.js"],
+      tools: { doriterm_term: { description: "terminal ops" } },
+    }
+    const lspEntry = { type: "local", command: ["bunx", "@oh-my-opencode/lsp-tools-mcp"] }
+    const reaEntry = { type: "local", command: ["rea", "mcp"] }
+    const termFeature = defineFeature<Record<string, unknown>>({
+      name: "term-gateway", apiVersion: 1,
+      init: () => ({ mcps: { doriterm: doritermEntry } }),
+    })
+    const lspFeature = defineFeature<Record<string, unknown>>({
+      name: "lsp", apiVersion: 1,
+      init: () => ({ mcps: { lsp: lspEntry } }),
+    })
+    const composed = await composeFeatures(new MicroFeatureRegistry([termFeature, lspFeature]), {
+      client: createFakeHost(), directory: "/tmp", worktree: "/tmp",
+    })
+    const cfg = {
+      mcp: {
+        timeout: { startup: 120000 },
+        servers: { rea: reaEntry },
+      },
+    }
+    // when
+    const applyConfig = composed.hooks.config
+    expect(typeof applyConfig).toBe("function")
+    await applyConfig!(cfg)
+    // then
+    const mcp = cfg.mcp as Record<string, unknown>
+    const servers = mcp["servers"] as Record<string, unknown>
+    expect(servers["doriterm"]).toEqual(doritermEntry)
+    expect(servers["lsp"]).toEqual(lspEntry)
+    expect(mcp["doriterm"]).toEqual(doritermEntry)
+    expect(mcp["lsp"]).toEqual(lspEntry)
+    // entries are the same objects in both shapes (byte-identical pass-through)
+    expect(mcp["doriterm"]).toBe(doritermEntry)
+    expect(servers["doriterm"]).toBe(doritermEntry)
+    // pre-existing v2 config keys are preserved
+    expect(mcp["timeout"]).toEqual({ startup: 120000 })
+    expect(servers["rea"]).toBe(reaEntry)
+    await composed.dispose()
+  })
+
+  test("#given two features registering the same mcp name #when config hook runs #then the later feature wins in both shapes", async () => {
+    // given
+    const firstEntry = { type: "local", command: ["bun", "run", "/first.js"] }
+    const secondEntry = { type: "local", command: ["bun", "run", "/second.js"] }
+    const first = defineFeature<Record<string, unknown>>({
+      name: "first-mcp", apiVersion: 1,
+      init: () => ({ mcps: { doriterm: firstEntry } }),
+    })
+    const second = defineFeature<Record<string, unknown>>({
+      name: "second-mcp", apiVersion: 1,
+      init: () => ({ mcps: { doriterm: secondEntry } }),
+    })
+    const composed = await composeFeatures(new MicroFeatureRegistry([first, second]), {
+      client: createFakeHost(), directory: "/tmp", worktree: "/tmp",
+    })
+    const cfg: { mcp?: Record<string, unknown> } = {}
+    // when
+    await composed.hooks.config!(cfg)
+    // then
+    expect(cfg.mcp?.["doriterm"]).toBe(secondEntry)
+    expect((cfg.mcp?.["servers"] as Record<string, unknown>)["doriterm"]).toBe(secondEntry)
+    await composed.dispose()
+  })
+
+  test("#given no feature registers mcps #when config hook runs #then cfg.mcp is left untouched (no servers key invented)", async () => {
+    // given
+    const plain = defineFeature<Record<string, unknown>>({
+      name: "plain", apiVersion: 1,
+      init: () => ({}),
+    })
+    const composed = await composeFeatures(new MicroFeatureRegistry([plain]), {
+      client: createFakeHost(), directory: "/tmp", worktree: "/tmp",
+    })
+    const cfg: { mcp?: Record<string, unknown> } = { mcp: { timeout: { startup: 1 } } }
+    const bare: { mcp?: Record<string, unknown> } = {}
+    // when
+    await composed.hooks.config!(cfg)
+    await composed.hooks.config!(bare)
+    // then
+    expect(cfg.mcp).toEqual({ timeout: { startup: 1 } })
+    expect(bare.mcp).toBeUndefined()
+    await composed.dispose()
+  })
 })

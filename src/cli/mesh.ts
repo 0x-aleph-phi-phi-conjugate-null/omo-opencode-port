@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { loadRegistry as defaultLoadRegistry, registryPath, type DeviceRecord } from "../daemon/registry.ts"
 import {
@@ -20,14 +21,24 @@ import { canonicalAgentDir } from "../kernel/paths.ts"
 // by argv only, as mere aggregation over a process boundary; users install
 // it via the upstream installer.
 //
-// Documented binary argv shape (assumption, adjustable in MESH_HOST_VERBS):
-//   doriface-host pair [--device <id>] [--name <label>]   (secret line on stdin)
-//   doriface-host join [--device <id>]                    (join code line on stdin)
-//   doriface-host revoke <deviceID>                       (no secret material)
-// pair and join read their secret/code material from exactly one line via
-// deps.readSecretLine and forward it to the child process stdin only. The
-// secret never appears in argv, output lines, or error details (host output
-// is redacted before display). revoke needs only the non-secret deviceID.
+// Real binary argv shape, measured on stock doriface-host 0.1.54
+// (.omo/evidence/20261213-residuals/doriface-shape.txt), adjusted in the
+// single MESH_HOST_VERBS map below:
+//   doriface-host mesh status [--json] [--state-dir <dir>]
+//   doriface-host mesh pair [--auto] [--no-qr] [--web-origin <url>] [--relay <url>]
+//   doriface-host mesh join <mesh link | code> [--fingerprint <fp>] [--name <mesh name>]
+//     [--yes] [--wait-host <secs>] [--from-file <file>]
+//   doriface-host mesh revoke [--compromised] [--yes] <member> [--state-dir <dir>]
+// Measured diffs from the earlier assumptions: there are no bare
+// pair/join/revoke verbs (bare `pair` pairs a device, a different verb);
+// mesh pair takes no --device/--name and no stdin secret (it opens a
+// single-use 10-minute offer and the running host asks before admitting,
+// unless --auto); mesh join takes the link/code as a positional argument
+// or via --from-file, never via piped stdin; mesh revoke takes a member
+// (mesh name or hostId) positionally. Consequences here: pair reads no
+// secret; join keeps the stdin prompt but bridges the line to the host
+// through a mode-0600 --from-file temp file deleted after the run, so
+// code material never appears in argv; revoke handles only the member.
 //
 // Sync contract: this mirrors the sync runCli dispatch in src/cli/main.ts.
 // The default runner is spawnSync with shell:false (argv arrays only), the
@@ -41,14 +52,29 @@ export const MESH_SUBCOMMANDS = ["status", "pair", "join", "revoke"] as const
 export type MeshSubcommand = (typeof MESH_SUBCOMMANDS)[number]
 export type MeshCeremonySubcommand = Exclude<MeshSubcommand, "status">
 
+/**
+ * The single adjustment point for the real doriface-host verb paths
+ * (measured 0.1.54 grammar). Status is included so `mesh status` runs
+ * through the same map as the ceremonies.
+ */
 export const MESH_HOST_VERBS = {
-  pair: "pair",
-  join: "join",
-  revoke: "revoke",
+  status: ["mesh", "status"],
+  pair: ["mesh", "pair"],
+  join: ["mesh", "join"],
+  revoke: ["mesh", "revoke"],
 } as const
 
 export const MESH_PAIR_PROMPT = "enter pairing secret (not echoed): " as const
 export const MESH_JOIN_PROMPT = "enter join code (not echoed): " as const
+
+/**
+ * Hard cap for one host invocation. The real ceremonies can prompt
+ * interactively (pair admission, join code comparison, revoke confirm),
+ * which a spawnSync pipe cannot answer; without a cap that hangs
+ * forever. On timeout the CLI says so and names the direct terminal
+ * command instead of waiting.
+ */
+export const MESH_HOST_TIMEOUT_MS = 30000 as const
 
 const MESH_SECRET_FLAG_MARKERS = ["code", "pin", "secret", "token", "password", "passphrase", "phrase", "key"] as const
 
@@ -58,13 +84,16 @@ export function hasMeshSecretCliArg(args: readonly string[]): boolean {
   return args.some((arg) => {
     if (!arg.startsWith("--")) return false
     const name = arg.slice(2).split("=")[0]?.toLowerCase() ?? ""
+    // --fingerprint is the public host pin printed by the fingerprint verb
+    // for comparison, not secret material (measured 0.1.54 join grammar).
+    if (name === "fingerprint") return false
     return MESH_SECRET_FLAG_MARKERS.some((marker) => name.includes(marker))
   })
 }
 
 export const MESH_USAGE: readonly string[] = [
   "usage: omo-port mesh status|pair|join|revoke [options]",
-  "mesh commands: status | pair [--device <id>] [--name <label>] | join [--device <id>] | revoke <deviceID>|--device <id>",
+  "mesh commands: status [--state-dir <dir>] | pair [--auto] [--no-qr] [--web-origin <url>] [--relay <url>] | join (--from-file <file> | stdin code) [--fingerprint <fp>] [--name <mesh name>] [--yes] [--wait-host <secs>] | revoke [--compromised] [--yes] <member>",
 ]
 
 export interface MeshCliResult {
@@ -78,11 +107,15 @@ export interface MeshRunResult {
   stdout?: string | Buffer | null
   stderr?: string | Buffer | null
   error?: Error | string | null
+  /** Terminating signal when the child was killed (for example SIGTERM on timeout). */
+  signal?: string | null
 }
 
 export interface MeshRunnerOptions {
-  /** Exact stdin bytes for the child process (secret line plus newline, or empty). */
+  /** Exact stdin bytes for the child process (or empty). */
   input: string
+  /** Kill the child after this many milliseconds; the default runner applies MESH_HOST_TIMEOUT_MS. */
+  timeoutMs?: number
 }
 
 /** argv runner: (command, args, {input}) -> {status, stdout, stderr, error}. Never a shell string. */
@@ -167,23 +200,76 @@ function errorMessageOf(error: unknown): string {
   return String(error)
 }
 
+function errorCodeOf(error: unknown): string {
+  if (error !== null && typeof error === "object" && "code" in error) {
+    const code = (error as { code?: unknown })["code"]
+    if (typeof code === "string") return code
+  }
+  return ""
+}
+
+/** True when a runner result (or thrown runner error) reports a spawnSync timeout kill. */
+function isTimeoutFailure(error: unknown, signal?: string | null): boolean {
+  if (signal === "SIGTERM" || signal === "SIGKILL") return true
+  if (errorCodeOf(error) === "ETIMEDOUT") return true
+  return /ETIMEDOUT|timed out|timeout/i.test(errorMessageOf(error))
+}
+
+/** Non-empty host stdout lines, trimmed only at the ends, secret-redacted and capped. */
+function hostOutputLines(raw: unknown, secret: string): string[] {
+  const text = redactSecret(textOf(raw), secret)
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .slice(0, 40)
+    .map((line) => line.slice(0, 200))
+}
+
+function coerceRunResult(raw: unknown): MeshRunResult {
+  if (typeof raw === "string" || raw instanceof Uint8Array) {
+    return { status: 0, stdout: textOf(raw), stderr: "" }
+  }
+  if (!isRecord(raw)) return { status: 0, stdout: "", stderr: "" }
+  return raw as MeshRunResult
+}
+
+function verbText(sub: MeshSubcommand): string {
+  return MESH_HOST_VERBS[sub].join(" ")
+}
+
 interface ParsedMeshArgs {
   positional?: string
+  positionals: string[]
   flags: Map<string, string>
+  /** Every flag name seen, including value-less and boolean flags. */
+  present: Set<string>
+  /** Boolean flags present (real 0.1.54 grammar: --auto/--no-qr/--yes/--compromised/--json). */
+  booleans: Set<string>
 }
+
+const MESH_BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["auto", "no-qr", "yes", "compromised", "json"])
 
 function parseMeshArgs(args: readonly string[]): ParsedMeshArgs {
   const flags = new Map<string, string>()
-  let positional: string | undefined
+  const present = new Set<string>()
+  const booleans = new Set<string>()
+  const positionals: string[] = []
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index] ?? ""
     if (!token.startsWith("--")) {
-      positional ??= token
+      positionals.push(token)
       continue
     }
     const body = token.slice(2)
     const eq = body.indexOf("=")
     const name = (eq >= 0 ? body.slice(0, eq) : body).toLowerCase()
+    if (name === "") continue
+    present.add(name)
+    if (MESH_BOOLEAN_FLAGS.has(name)) {
+      booleans.add(name)
+      continue
+    }
     let value = eq >= 0 ? body.slice(eq + 1) : undefined
     if (value === undefined) {
       const next = args[index + 1]
@@ -194,7 +280,7 @@ function parseMeshArgs(args: readonly string[]): ParsedMeshArgs {
     }
     if (value !== undefined) flags.set(name, value)
   }
-  return { positional, flags }
+  return { positional: positionals[0], positionals, flags, present, booleans }
 }
 
 function flagValue(flags: ReadonlyMap<string, string>, ...names: string[]): string | undefined {
@@ -248,19 +334,21 @@ function resolveSecretReader(deps: MeshCliDeps): MeshReadSecretLine | undefined 
   return deps.readSecretLine ?? deps.readLine
 }
 
-/** Default runner: spawnSync argv arrays only, shell:false, secret via stdin input. */
+/** Default runner: spawnSync argv arrays only, shell:false, bounded by a timeout (see MESH_HOST_TIMEOUT_MS). */
 export function defaultMeshRunner(command: string, args: readonly string[], options: MeshRunnerOptions): MeshRunResult {
   try {
     const result = spawnSync(command, [...args], {
       encoding: "utf8",
       shell: false,
       input: options.input,
+      timeout: options.timeoutMs ?? MESH_HOST_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     })
     return {
       status: typeof result.status === "number" ? result.status : null,
       stdout: String(result.stdout ?? ""),
       stderr: String(result.stderr ?? ""),
+      ...(result.signal !== undefined && result.signal !== null ? { signal: result.signal } : {}),
       ...(result.error !== undefined ? { error: result.error } : {}),
     }
   } catch (err) {
@@ -350,6 +438,69 @@ function loadDevicesSync(deps: MeshCliDeps, agentDir: string): { devices: Device
   }
 }
 
+/**
+ * Runs the real `mesh status` verb and maps its measured 0.1.54 text/exit
+ * grammar: most status verbs print text, not JSON. `--json` is deliberately
+ * not forwarded: with a host in no mesh it still prints the plain text
+ * "this host is in no mesh" with exit 1, and the in-mesh success shape was
+ * not measured, so lines are passed through trimmed, never parsed into
+ * invented structure.
+ */
+function runHostMeshStatus(deps: MeshCliDeps, flags: ReadonlyMap<string, string>): { lines: string[]; degradedReason?: string } {
+  const command = resolveHostBinary(deps)
+  const runner = resolveRunner(deps)
+  const args: string[] = [...MESH_HOST_VERBS.status]
+  const stateDir = flagValue(flags, "state-dir")
+  if (stateDir !== undefined) args.push("--state-dir", stateDir)
+
+  const degraded = (reason: string): { lines: string[]; degradedReason: string } => ({ lines: [reason], degradedReason: reason })
+
+  let raw: unknown
+  try {
+    raw = runner(command, args, { input: "", timeoutMs: MESH_HOST_TIMEOUT_MS })
+  } catch (err) {
+    if (isTimeoutFailure(err)) {
+      return degraded(`degraded: ${MESH_HOST_BINARY} mesh status timed out; the running host did not answer`)
+    }
+    const detail = detailLine(errorMessageOf(err), "") || "unknown error"
+    return degraded(`degraded: ${MESH_HOST_BINARY} mesh status could not be run: ${detail}`)
+  }
+  if (isThenable(raw)) {
+    return degraded(`degraded: ${MESH_HOST_BINARY} mesh status runner returned an async result; synchronous CLI runner required`)
+  }
+  const result = coerceRunResult(raw)
+  if (isTimeoutFailure(result.error, result.signal)) {
+    return degraded(`degraded: ${MESH_HOST_BINARY} mesh status timed out; the running host did not answer`)
+  }
+  if (result.error !== undefined && result.error !== null) {
+    const detail = detailLine(errorMessageOf(result.error), "") || "unknown error"
+    return degraded(`degraded: ${MESH_HOST_BINARY} mesh status could not be run: ${detail}`)
+  }
+
+  const stdoutLines = hostOutputLines(result.stdout, "")
+  const status = result.status
+  if (status === 1 && stdoutLines.length === 1 && stdoutLines[0] === "this host is in no mesh") {
+    return degraded(`degraded: ${MESH_HOST_BINARY} mesh status: this host is in no mesh`)
+  }
+  if (status === 2) {
+    const detail = detailLine(result.stderr ?? "", "") || detailLine(result.stdout ?? "", "")
+    return degraded(
+      `degraded: ${MESH_HOST_BINARY} mesh status: host not configured${detail !== "" ? ` (${detail})` : ""}`,
+    )
+  }
+  if (status === 0 || status === undefined || status === null) {
+    if (stdoutLines.length === 0) {
+      return degraded(`degraded: ${MESH_HOST_BINARY} mesh status exited 0 with no output`)
+    }
+    return { lines: stdoutLines.map((line) => `host mesh status: ${line}`) }
+  }
+  const detail =
+    detailLine(result.stdout ?? "", "") || detailLine(result.stderr ?? "", "")
+  return degraded(
+    `degraded: ${MESH_HOST_BINARY} mesh status exited ${status}${detail !== "" ? `: ${detail}` : ""}`,
+  )
+}
+
 function runStatus(deps: MeshCliDeps, flags: ReadonlyMap<string, string>): MeshCliResult {
   const agentDir = resolveAgentDir(deps, flags)
   const degradedReasons: string[] = []
@@ -368,6 +519,12 @@ function runStatus(deps: MeshCliDeps, flags: ReadonlyMap<string, string>): MeshC
     const reason = `degraded: ${MESH_HOST_BINARY} binary not found on PATH; mesh ceremonies are unavailable until ${MESH_HOST_BINARY} is installed (upstream installer)`
     degradedReasons.push(reason)
     body.push(reason)
+  }
+
+  if (host.present) {
+    const section = runHostMeshStatus(deps, flags)
+    body.push(...section.lines)
+    if (section.degradedReason !== undefined) degradedReasons.push(section.degradedReason)
   }
 
   const regPath = registryPath(agentDir)
@@ -418,7 +575,7 @@ function runStatus(deps: MeshCliDeps, flags: ReadonlyMap<string, string>): MeshC
 }
 
 export function meshTtyRefusal(sub: MeshCeremonySubcommand): string {
-  return `TTY required; mesh ${sub} is a TTY-only ceremony; run omo-port mesh ${sub} in a terminal (drives the external ${MESH_HOST_BINARY} binary; secret material is read from stdin, never CLI args or tools)`
+  return `TTY required; mesh ${sub} is a TTY-only ceremony; run omo-port mesh ${sub} in a terminal (drives the external ${MESH_HOST_BINARY} binary; never pass secret material as CLI args or tools)`
 }
 
 function refuse(lines: string[]): MeshCliResult {
@@ -437,37 +594,61 @@ type SecretRead =
   | { ok: true; secret: string }
   | { ok: false; result: MeshCliResult }
 
-function readCeremonySecret(deps: MeshCliDeps, sub: "pair" | "join"): SecretRead {
-  const label = sub === "pair" ? "pairing secret" : "join code"
+/**
+ * Reads the join link/code from exactly one stdin line. Only join has
+ * operator-entered code material in the real 0.1.54 grammar; pair opens
+ * an offer and reads nothing, revoke needs only the member name/hostId.
+ */
+function readJoinCode(deps: MeshCliDeps): SecretRead {
+  const label = "join code"
   const reader = resolveSecretReader(deps)
   if (reader === undefined) {
     return {
       ok: false,
       result: refuse([
-        `mesh ${sub}: refused; no stdin secret reader available; ${label} must be entered interactively on a TTY (never via CLI args)`,
+        `mesh join: refused; no stdin secret reader available; ${label} must be entered interactively on a TTY (never via CLI args)`,
       ]),
     }
   }
   let raw: unknown
   try {
-    raw = reader(sub === "pair" ? MESH_PAIR_PROMPT : MESH_JOIN_PROMPT)
+    raw = reader(MESH_JOIN_PROMPT)
   } catch {
-    return { ok: false, result: refuse([`mesh ${sub}: refused; ${label} could not be read from stdin`]) }
+    return { ok: false, result: refuse([`mesh join: refused; ${label} could not be read from stdin`]) }
   }
   if (isThenable(raw)) {
     return {
       ok: false,
-      result: refuse([`mesh ${sub}: refused; ${label} reader returned an async result; mesh CLI requires a synchronous stdin reader`]),
+      result: refuse([`mesh join: refused; ${label} reader returned an async result; mesh CLI requires a synchronous stdin reader`]),
     }
   }
   if (typeof raw !== "string") {
-    return { ok: false, result: refuse([`mesh ${sub}: refused; ${label} empty; enter it on stdin (never via CLI args)`]) }
+    return { ok: false, result: refuse([`mesh join: refused; ${label} empty; enter it on stdin (never via CLI args)`]) }
   }
   const secret = raw.replace(/\r?\n$/, "")
   if (secret.trim() === "") {
-    return { ok: false, result: refuse([`mesh ${sub}: refused; ${label} empty; enter it on stdin (never via CLI args)`]) }
+    return { ok: false, result: refuse([`mesh join: refused; ${label} empty; enter it on stdin (never via CLI args)`]) }
   }
   return { ok: true, secret }
+}
+
+/** Runs `fn` with the join code in a mode-0600 temp file for --from-file, deleted afterwards. */
+function withJoinCodeFile<T>(code: string, fn: (path: string) => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "omo-port-mesh-join-"))
+  try {
+    const path = join(dir, "link.txt")
+    writeFileSync(path, `${code}\n`, { encoding: "utf8", mode: 0o600 })
+    return fn(path)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function timeoutRefusal(sub: MeshCeremonySubcommand, command: string): MeshCliResult {
+  return refuse([
+    `mesh ${sub}: refused; interactive ceremony requires a real TTY; run doriface-host mesh ${sub} directly in a terminal`,
+    `mesh ${sub} detail: ${command} mesh ${sub} timed out after ${MESH_HOST_TIMEOUT_MS}ms waiting for an interactive answer a pipe cannot give`,
+  ])
 }
 
 function invokeHost(
@@ -476,16 +657,17 @@ function invokeHost(
   args: readonly string[],
   secret: string,
   contextLines: readonly string[],
+  doneLine: string,
 ): MeshCliResult {
   const command = resolveHostBinary(deps)
-  const verb = MESH_HOST_VERBS[sub]
+  const verb = verbText(sub)
   const runner = resolveRunner(deps)
-  const input = secret === "" ? "" : secret.endsWith("\n") ? secret : `${secret}\n`
 
   let raw: unknown
   try {
-    raw = runner(command, [...args], { input })
+    raw = runner(command, [...args], { input: "", timeoutMs: MESH_HOST_TIMEOUT_MS })
   } catch (err) {
+    if (isTimeoutFailure(err)) return timeoutRefusal(sub, command)
     const detail = detailLine(errorMessageOf(err), secret) || "unknown error"
     return refuse([`mesh ${sub}: refused; ${command} could not be started: ${detail}`])
   }
@@ -495,14 +677,9 @@ function invokeHost(
     ])
   }
 
-  let result: MeshRunResult
-  if (typeof raw === "string" || raw instanceof Uint8Array) {
-    result = { status: 0, stdout: textOf(raw), stderr: "" }
-  } else if (!isRecord(raw)) {
-    result = { status: 0, stdout: "", stderr: "" }
-  } else {
-    result = raw as MeshRunResult
-  }
+  const result = coerceRunResult(raw)
+
+  if (isTimeoutFailure(result.error, result.signal)) return timeoutRefusal(sub, command)
 
   if (result.error !== undefined && result.error !== null) {
     const detail = detailLine(errorMessageOf(result.error), secret) || "unknown error"
@@ -518,17 +695,200 @@ function invokeHost(
     ])
   }
 
-  const doneWord = sub === "pair" ? "paired" : sub === "join" ? "joined" : "revoked"
-  const secretNote =
-    sub === "revoke"
-      ? "no secret material handled"
-      : sub === "pair"
-        ? "pairing secret entered via stdin; not echoed"
-        : "join code entered via stdin; not echoed"
   return {
     code: 0,
-    lines: [`mesh ${sub}: ${doneWord} (${secretNote})`, ...contextLines],
+    lines: [
+      doneLine,
+      ...contextLines,
+      ...hostOutputLines(result.stdout, secret).map((line) => `host ${verb}: ${line}`),
+    ],
   }
+}
+
+const CEREMONY_VALUE_FLAGS: Readonly<Record<MeshCeremonySubcommand, readonly string[]>> = {
+  pair: ["web-origin", "relay", "state-dir"],
+  join: ["from-file", "fingerprint", "name", "wait-host", "state-dir", "hc", "session"],
+  revoke: ["state-dir", "member", "device", "device-id"],
+}
+const CEREMONY_BOOLEAN_FLAGS: Readonly<Record<MeshCeremonySubcommand, readonly string[]>> = {
+  pair: ["auto", "no-qr"],
+  join: ["yes"],
+  revoke: ["compromised", "yes"],
+}
+const CEREMONY_GRAMMAR: Readonly<Record<MeshCeremonySubcommand, string>> = {
+  pair: "mesh pair [--auto] [--no-qr] [--web-origin <url>] [--relay <url>]",
+  join: "mesh join <mesh link | code> [--fingerprint <fp>] [--name <mesh name>] [--yes] [--wait-host <secs>] | mesh join --from-file <file>",
+  revoke: "mesh revoke [--compromised] [--yes] <member>",
+}
+
+/** Refuses any flag outside the measured 0.1.54 grammar for this verb (`--agent-dir` is ours, never forwarded). */
+function unsupportedFlagRefusal(
+  sub: MeshCeremonySubcommand,
+  present: ReadonlySet<string>,
+): MeshCliResult | undefined {
+  const allowed = new Set<string>([
+    ...CEREMONY_VALUE_FLAGS[sub],
+    ...CEREMONY_BOOLEAN_FLAGS[sub],
+    "agent-dir",
+  ])
+  for (const name of present) {
+    if (!allowed.has(name)) {
+      return refuse([
+        `mesh ${sub}: refused; unsupported flag --${name} for doriface-host mesh ${sub} (real grammar: ${CEREMONY_GRAMMAR[sub]})`,
+      ])
+    }
+  }
+  return undefined
+}
+
+function requireFlagValue(
+  sub: MeshCeremonySubcommand,
+  parsed: ParsedMeshArgs,
+  name: string,
+): { ok: true; value: string } | { ok: false; result: MeshCliResult } {
+  const value = flagValue(parsed.flags, name)
+  if (value === undefined) {
+    return { ok: false, result: refuse([`mesh ${sub}: refused; --${name} requires a value`]) }
+  }
+  if (!isSafeLabel(value) || value.length > 512) {
+    return { ok: false, result: refuse([`mesh ${sub}: refused; --${name} must be a plain value (no leading dash or control characters)`]) }
+  }
+  return { ok: true, value }
+}
+
+function pushForwardedFlag(args: string[], parsed: ParsedMeshArgs, name: string): void {
+  const value = flagValue(parsed.flags, name)
+  if (value !== undefined) args.push(`--${name}`, value)
+}
+
+function pushBooleanFlag(args: string[], parsed: ParsedMeshArgs, name: string): void {
+  if (parsed.booleans.has(name)) args.push(`--${name}`)
+}
+
+function runPair(deps: MeshCliDeps, parsed: ParsedMeshArgs): MeshCliResult {
+  const unsupported = unsupportedFlagRefusal("pair", parsed.present)
+  if (unsupported !== undefined) return unsupported
+  if (parsed.positionals.length > 0) {
+    return refuse(["mesh pair: refused; mesh pair takes no positional argument (real grammar: mesh pair [--auto] [--no-qr] [--web-origin <url>] [--relay <url>])"])
+  }
+  for (const name of ["web-origin", "relay", "state-dir"] as const) {
+    if (parsed.present.has(name)) {
+      const checked = requireFlagValue("pair", parsed, name)
+      if (!checked.ok) return checked.result
+    }
+  }
+  // Real mesh pair reads no secret and takes no device/name: it opens a
+  // single-use offer. The running host asks before admitting unless
+  // --auto, which is why invokeHost is timeout-bounded.
+  const args: string[] = [...MESH_HOST_VERBS.pair]
+  pushBooleanFlag(args, parsed, "auto")
+  pushBooleanFlag(args, parsed, "no-qr")
+  pushForwardedFlag(args, parsed, "web-origin")
+  pushForwardedFlag(args, parsed, "relay")
+  pushForwardedFlag(args, parsed, "state-dir")
+  const contextLines: string[] = [
+    "mesh pair: the offer is single-use (10 minutes); the running host asks before admitting unless --auto",
+  ]
+  return invokeHost(deps, "pair", args, "", contextLines, "mesh pair: offer opened by doriface-host mesh pair (not joined yet)")
+}
+
+function runJoin(deps: MeshCliDeps, parsed: ParsedMeshArgs): MeshCliResult {
+  const unsupported = unsupportedFlagRefusal("join", parsed.present)
+  if (unsupported !== undefined) return unsupported
+  if (parsed.positionals.length > 0) {
+    // The real positional channel puts the link/code in argv, readable by
+    // other local users; upstream ships --from-file for exactly that
+    // reason. We accept the code only on stdin (bridged to --from-file
+    // below) or from an operator-prepared --from-file, never as our argv.
+    return refuse([
+      "mesh join: refused; join link/code must not be passed as a CLI argument (argv is readable by other local users); enter it on stdin or use --from-file <file>",
+    ])
+  }
+  for (const name of ["from-file", "fingerprint", "name", "wait-host", "state-dir", "hc", "session"] as const) {
+    if (parsed.present.has(name)) {
+      const checked = requireFlagValue("join", parsed, name)
+      if (!checked.ok) return checked.result
+    }
+  }
+  const waitHost = flagValue(parsed.flags, "wait-host")
+  if (waitHost !== undefined && !/^\d+$/.test(waitHost)) {
+    return refuse(["mesh join: refused; --wait-host must be a whole number of seconds"])
+  }
+
+  const tail: string[] = []
+  pushForwardedFlag(tail, parsed, "fingerprint")
+  pushForwardedFlag(tail, parsed, "name")
+  pushBooleanFlag(tail, parsed, "yes")
+  pushForwardedFlag(tail, parsed, "wait-host")
+  pushForwardedFlag(tail, parsed, "state-dir")
+  pushForwardedFlag(tail, parsed, "hc")
+  pushForwardedFlag(tail, parsed, "session")
+  const nameText = flagValue(parsed.flags, "name")
+  const nameContext = nameText !== undefined ? [`mesh join name: ${nameText}`] : []
+
+  const fromFile = flagValue(parsed.flags, "from-file")
+  if (fromFile !== undefined) {
+    return invokeHost(
+      deps,
+      "join",
+      [...MESH_HOST_VERBS.join, "--from-file", fromFile, ...tail],
+      "",
+      [`mesh join --from-file: ${fromFile}`, ...nameContext],
+      "mesh join: joined (join link/code read by host from --from-file; not echoed)",
+    )
+  }
+
+  const read = readJoinCode(deps)
+  if (!read.ok) return read.result
+  try {
+    return withJoinCodeFile(read.secret, (path) =>
+      invokeHost(
+        deps,
+        "join",
+        [...MESH_HOST_VERBS.join, "--from-file", path, ...tail],
+        read.secret,
+        ["mesh join: stdin code bridged via --from-file temp file (deleted after the run); not echoed", ...nameContext],
+        "mesh join: joined (join code entered via stdin; not echoed)",
+      ),
+    )
+  } catch {
+    return refuse(["mesh join: refused; join code temp file could not be created"])
+  }
+}
+
+function runRevoke(deps: MeshCliDeps, parsed: ParsedMeshArgs): MeshCliResult {
+  const unsupported = unsupportedFlagRefusal("revoke", parsed.present)
+  if (unsupported !== undefined) return unsupported
+  if (parsed.positionals.length > 1) {
+    return refuse(["mesh revoke: refused; exactly one member (mesh name or hostId) is required"])
+  }
+  // --member is the real name for the target; --device/--device-id are
+  // kept as aliases from the earlier assumed grammar and forwarded as
+  // the positional member the real verb takes.
+  const member = flagValue(parsed.flags, "member", "device", "device-id") ?? parsed.positional
+  if (member === undefined) {
+    return refuse(["mesh revoke: refused; member required (positional mesh name or hostId, or --member <member>)"])
+  }
+  if (!isSafeDeviceID(member)) {
+    return refuse(["mesh revoke: refused; member must be a plain identifier (mesh name or hostId)"])
+  }
+  if (parsed.present.has("state-dir")) {
+    const checked = requireFlagValue("revoke", parsed, "state-dir")
+    if (!checked.ok) return checked.result
+  }
+  const args: string[] = [...MESH_HOST_VERBS.revoke]
+  pushBooleanFlag(args, parsed, "compromised")
+  pushBooleanFlag(args, parsed, "yes")
+  args.push(member)
+  pushForwardedFlag(args, parsed, "state-dir")
+  return invokeHost(
+    deps,
+    "revoke",
+    args,
+    "",
+    [`mesh revoke member: ${member}`],
+    "mesh revoke: revoked (no secret material handled)",
+  )
 }
 
 function runCeremony(
@@ -538,37 +898,10 @@ function runCeremony(
 ): MeshCliResult {
   if (!resolveIsTTY(deps)) return refuse([meshTtyRefusal(sub)])
 
-  const { positional, flags } = parseMeshArgs(argsAfterSub)
-  const deviceID = flagValue(flags, "device", "device-id") ?? positional
-  const name = flagValue(flags, "name")
-
-  if (deviceID !== undefined && !isSafeDeviceID(deviceID)) {
-    return refuse([`mesh ${sub}: refused; deviceID must be a plain identifier`])
-  }
-  if (sub === "pair" && name !== undefined && !isSafeLabel(name)) {
-    return refuse(["mesh pair: refused; --name must be a plain label (no leading dash or control characters)"])
-  }
-
-  const verb = MESH_HOST_VERBS[sub]
-
-  if (sub === "revoke") {
-    if (deviceID === undefined) {
-      return refuse(["mesh revoke: refused; deviceID required (positional or --device <id>)"])
-    }
-    return invokeHost(deps, sub, [verb, deviceID], "", [`mesh revoke deviceID: ${deviceID}`])
-  }
-
-  const read = readCeremonySecret(deps, sub)
-  if (!read.ok) return read.result
-
-  const args: string[] = [verb]
-  if (deviceID !== undefined) args.push("--device", deviceID)
-  if (sub === "pair" && name !== undefined) args.push("--name", name)
-  const contextLines: string[] = [
-    ...(deviceID !== undefined ? [`mesh ${sub} deviceID: ${deviceID}`] : []),
-    ...(sub === "pair" && name !== undefined ? [`mesh pair name: ${name}`] : []),
-  ]
-  return invokeHost(deps, sub, args, read.secret, contextLines)
+  const parsed = parseMeshArgs(argsAfterSub)
+  if (sub === "pair") return runPair(deps, parsed)
+  if (sub === "join") return runJoin(deps, parsed)
+  return runRevoke(deps, parsed)
 }
 
 /**

@@ -16,6 +16,7 @@ import {
   HC_INSTALL_HINT,
   HC_MISSING_ERROR,
   listOpenedTerminals,
+  parseHcError,
   parseHcList,
   parseHcRead,
   parseTermGatewayConfig,
@@ -172,6 +173,50 @@ describe("parseHcList", () => {
     expect(parseHcList({ id: "solo", name: "one" })).toEqual([{ id: "solo", name: "one" }])
   })
 
+  test("#given verbatim real hc 0.1.22 ls --all output #when parsed #then address ids and finished fields normalize", () => {
+    const raw =
+      '{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","cwd":"/home/supreme/omo-oc","name":"dogfood-probe","state":"live","turn":0},{"address":"t2","agent":"sh","cwd":"/home/supreme/omo-oc","exit_code":3,"name":"dogfood-done","reason":"exited","state":"finished","turn":0}]}'
+    expect(parseHcList(raw)).toEqual([
+      { id: "t1", address: "t1", name: "dogfood-probe", status: "live", cwd: "/home/supreme/omo-oc", agent: "sh" },
+      {
+        id: "t2",
+        address: "t2",
+        name: "dogfood-done",
+        status: "finished",
+        cwd: "/home/supreme/omo-oc",
+        agent: "sh",
+        exitCode: 3,
+        reason: "exited",
+      },
+    ])
+    expect(parseHcList('{"hidden_finished":0,"terminals":[]}')).toEqual([])
+  })
+
+  test("#given a real hc get-shaped entry with a labels object #when parsed #then labels, derived label and pid survive", () => {
+    const raw = {
+      address: "t1",
+      agent: "sh",
+      cwd: "/home/supreme/omo-oc",
+      labels: { probe: "dogfood" },
+      name: "dogfood-probe",
+      pid: 554123,
+      state: "live",
+    }
+    expect(parseHcList(raw)).toEqual([
+      {
+        id: "t1",
+        address: "t1",
+        name: "dogfood-probe",
+        status: "live",
+        cwd: "/home/supreme/omo-oc",
+        label: "probe=dogfood",
+        labels: { probe: "dogfood" },
+        pid: 554123,
+        agent: "sh",
+      },
+    ])
+  })
+
   test("#given JSON lines and plain lines #when parsed #then ids survive and junk yields nothing", () => {
     expect(parseHcList('{"id":"l1"}\n{"id":"l2","status":"running"}')).toEqual([
       { id: "l1" },
@@ -196,6 +241,19 @@ describe("parseHcRead", () => {
     expect(parseHcRead({ lines: ["one", "two"] })).toEqual({ text: "one\ntwo" })
     expect(parseHcRead({ data: { output: "nested" } })).toEqual({ text: "nested" })
     expect(parseHcRead(["a", "b"])).toEqual({ text: "a\nb" })
+  })
+
+  test("#given verbatim real hc read --json output #when parsed #then complete, how and text survive", () => {
+    expect(parseHcRead('{"complete":true,"how":"screen","text":"dogfood-probe-output"}')).toEqual({
+      text: "dogfood-probe-output",
+      complete: true,
+      how: "screen",
+    })
+    expect(parseHcRead('{"complete":true,"how":"history","text":"dogfood-probe-output"}')).toEqual({
+      text: "dogfood-probe-output",
+      complete: true,
+      how: "history",
+    })
   })
 
   test("#given plain text or empty input #when parsed #then the text is preserved or empty, never a throw", () => {
@@ -298,37 +356,68 @@ describe("term-gateway absent hc refusal (K4)", () => {
 
 describe("term-gateway binary resolution", () => {
   test("#given a PATH probe hit #when list runs #then hc ls is spawned argv-only via the resolved binary", async () => {
-    const stdout = JSON.stringify([
-      { id: "t-1", name: "build", status: "running" },
-      { id: "t-2", name: "docs", status: "idle" },
-    ])
+    // Fixture corrected to the verbatim real hc ls wrapper (address ids, state).
+    const stdout =
+      '{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","cwd":"/home/supreme/omo-oc","name":"dogfood-probe","state":"live","turn":0}]}'
     const { calls, runner } = verbRunner({ ls: stdout })
     const port = createTermGatewayPort({ runner, whichFn: presentWhich })
     const result = await port.list()
     expect(result.ok).toBe(true)
-    expect(result.count).toBe(2)
+    expect(result.count).toBe(1)
     expect(result.terminals).toEqual([
-      { id: "t-1", name: "build", status: "running" },
-      { id: "t-2", name: "docs", status: "idle" },
+      { id: "t1", address: "t1", name: "dogfood-probe", status: "live", cwd: "/home/supreme/omo-oc", agent: "sh" },
     ])
     expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["ls"], timeoutMs: 30_000 }])
     expect(calls.every((call) => call.args.every((arg) => typeof arg === "string"))).toBe(true)
   })
 
   test("#given list filters #when status is given #then filtering is local and the argv stays plain ls", async () => {
-    const stdout = JSON.stringify([
-      { id: "t-1", status: "running" },
-      { id: "t-2", status: "idle" },
-    ])
+    const stdout =
+      '{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","cwd":"/home/supreme/omo-oc","name":"dogfood-probe","state":"live","turn":0},{"address":"t2","agent":"sh","cwd":"/home/supreme/omo-oc","exit_code":3,"name":"dogfood-done","reason":"exited","state":"finished","turn":0}]}'
     const { calls, runner } = verbRunner({ ls: stdout })
     const port = createTermGatewayPort({ runner, whichFn: presentWhich })
-    const result = await port.list({ status: "idle" })
-    expect(result.terminals).toEqual([{ id: "t-2", status: "idle" }])
+    const result = await port.list({ status: "live" })
+    expect(result.terminals).toEqual([
+      { id: "t1", address: "t1", name: "dogfood-probe", status: "live", cwd: "/home/supreme/omo-oc", agent: "sh" },
+    ])
     expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["ls"], timeoutMs: 30_000 }])
     const bad = await port.list({ name: "-evil" })
     expect(bad.ok).toBe(false)
     expect(bad.error).toContain("invalid name")
     expect(calls).toHaveLength(1)
+  })
+
+  test("#given a K=V label filter #when list runs #then hc ls receives --label server-side and the entry survives", async () => {
+    const stdout =
+      '{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","cwd":"/home/supreme/omo-oc","name":"dogfood-probe","state":"live","turn":0}]}'
+    const { calls, runner } = verbRunner({ ls: stdout })
+    const port = createTermGatewayPort({ runner, whichFn: presentWhich })
+    const result = await port.list({ label: "probe=dogfood" })
+    expect(result.ok).toBe(true)
+    expect(result.count).toBe(1)
+    expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["ls", "--label", "probe=dogfood"], timeoutMs: 30_000 }])
+  })
+
+  test("#given a verbatim hc stderr error JSON with exit 3 #when list runs #then the refusal surfaces message, hint and kind", async () => {
+    expect(parseHcError('{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \\"t999\\""}}')).toEqual({
+      message: 'no terminal "t999"',
+      hint: "see `hc ls --all`",
+      kind: "not_found",
+    })
+    expect(parseHcError("plain stderr line")).toBeUndefined()
+    const { runner } = makeRunner(() => ({
+      status: 3,
+      stdout: "",
+      stderr: '{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \\"t999\\""}}',
+    }))
+    const port = createTermGatewayPort({ runner, whichFn: presentWhich })
+    const result = await port.list()
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe('no terminal "t999"')
+    expect(result.hint).toBe("see `hc ls --all`")
+    expect(result.kind).toBe("not_found")
+    expect(result.exitStatus).toBe(3)
+    expect(result.terminals).toBeUndefined()
   })
 
   test("#given a configured hcPath #when resolving #then the config path wins over the PATH probe", async () => {
@@ -355,8 +444,11 @@ describe("term-gateway binary resolution", () => {
 
 describe("term-gateway run, read, send, wait argv discipline", () => {
   test("#given run options #when run executes #then argv is run plus flags plus command tokens, the id is parsed, and the ledger records only the id", async () => {
+    // Fixture corrected to the verbatim real hc run --bg result (address id, state).
     const dataDir = makeTempDir("omo-term-data-")
-    const { calls, runner } = verbRunner({ run: JSON.stringify({ id: "t-42", name: "build", status: "running" }) })
+    const { calls, runner } = verbRunner({
+      run: '{"address":"t1","agent":"sh","cwd":"/home/supreme/omo-oc","name":"dogfood-probe","state":"live","turn":0}',
+    })
     const port = createTermGatewayPort({
       runner,
       whichFn: presentWhich,
@@ -371,9 +463,9 @@ describe("term-gateway run, read, send, wait argv discipline", () => {
       bg: true,
     })
     expect(result.ok).toBe(true)
-    expect(result.id).toBe("t-42")
+    expect(result.id).toBe("t1")
     expect(result.name).toBe("build")
-    expect(result.terminalStatus).toBe("running")
+    expect(result.terminalStatus).toBe("live")
     expect(result.ledgerRecorded).toBe(true)
     expect(calls).toEqual([
       {
@@ -385,11 +477,11 @@ describe("term-gateway run, read, send, wait argv discipline", () => {
     expect(JSON.stringify(result)).not.toContain("secret123")
     const ledgerPath = termLedgerPath(dataDir)
     expect(listOpenedTerminals(ledgerPath)).toEqual([
-      { id: "t-42", openedAt: "2026-12-13T03:00:00.000Z", name: "build", cwd: "/tmp/work" },
+      { id: "t1", openedAt: "2026-12-13T03:00:00.000Z", name: "build", cwd: "/tmp/work" },
     ])
     expect(readFileSync(ledgerPath, "utf8")).not.toContain("secret123")
     expect(readFileSync(ledgerPath, "utf8")).not.toContain("deploy")
-    expect(port.hasOpenedTerminal("t-42")).toBe(true)
+    expect(port.hasOpenedTerminal("t1")).toBe(true)
   })
 
   test("#given an argv array #when run executes #then tokens pass through verbatim after the run verb", async () => {
@@ -428,7 +520,7 @@ describe("term-gateway run, read, send, wait argv discipline", () => {
     expect(JSON.stringify(result)).not.toContain("boom")
   })
 
-  test("#given read lines #when read executes #then argv is read plus id and only the trailing lines return", async () => {
+  test("#given read lines #when read executes #then argv is read plus id plus --json and only the trailing lines return", async () => {
     const { calls, runner } = verbRunner({ read: "one\ntwo\nthree\nfour" })
     const port = createTermGatewayPort({ runner, whichFn: presentWhich })
     const full = await port.read({ id: "t-1" })
@@ -436,13 +528,35 @@ describe("term-gateway run, read, send, wait argv discipline", () => {
     const sliced = await port.read({ id: "t-1", lines: 2 })
     expect(sliced).toEqual({ ok: true, id: "t-1", text: "three\nfour" })
     expect(calls).toEqual([
-      { binary: "/fake/bin/hc", args: ["read", "t-1"], timeoutMs: 30_000 },
-      { binary: "/fake/bin/hc", args: ["read", "t-1"], timeoutMs: 30_000 },
+      { binary: "/fake/bin/hc", args: ["read", "t-1", "--json"], timeoutMs: 30_000 },
+      { binary: "/fake/bin/hc", args: ["read", "t-1", "--json"], timeoutMs: 30_000 },
     ])
     const badId = await port.read({ id: "-x" })
     expect(badId.ok).toBe(false)
     expect(badId.error).toContain("invalid terminal id")
     expect(calls).toHaveLength(2)
+  })
+
+  test("#given verbatim real hc read --json output #when read executes #then complete and how surface with the sliced text", async () => {
+    const { calls, runner } = verbRunner({ read: '{"complete":true,"how":"screen","text":"dogfood-probe-output"}' })
+    const port = createTermGatewayPort({ runner, whichFn: presentWhich })
+    const result = await port.read({ id: "t1" })
+    expect(result).toEqual({ ok: true, id: "t1", text: "dogfood-probe-output", complete: true, how: "screen" })
+    expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["read", "t1", "--json"], timeoutMs: 30_000 }])
+  })
+
+  test("#given a verbatim hc stderr error JSON with a zero status #when read executes #then it refuses instead of parsing as empty success", async () => {
+    const { runner } = makeRunner(() => ({
+      status: 0,
+      stdout: "",
+      stderr: '{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \\"t999\\""}}',
+    }))
+    const port = createTermGatewayPort({ runner, whichFn: presentWhich })
+    const result = await port.read({ id: "t999" })
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe('no terminal "t999"')
+    expect(result.kind).toBe("not_found")
+    expect(result.text).toBeUndefined()
   })
 
   test("#given failing read output #when hc exits nonzero #then stderr detail is surfaced for diagnosis", async () => {
@@ -456,7 +570,7 @@ describe("term-gateway run, read, send, wait argv discipline", () => {
   })
 
   test("#given send flags #when send executes #then argv carries flags before id and text, and the result never echoes the text", async () => {
-    const { calls, runner } = verbRunner({ send: "" })
+    const { calls, runner } = verbRunner({ send: '{"started":null,"status":null,"turn":0}' })
     const port = createTermGatewayPort({ runner, whichFn: presentWhich })
     const result = await port.send({ id: "t-1", text: "hunter2-secret-token", wait: true, force: true })
     expect(result).toEqual({ ok: true, id: "t-1" })
@@ -480,17 +594,24 @@ describe("term-gateway run, read, send, wait argv discipline", () => {
     expect(JSON.stringify(result)).not.toContain("blocked echo")
   })
 
-  test("#given wait children and marker #when wait executes #then argv maps the flags, timeout bounds the runner, and JSON status is parsed", async () => {
-    const { calls, runner } = verbRunner({ wait: JSON.stringify({ status: "done", exitCode: 0 }) })
+  test("#given wait children and marker #when wait executes #then argv maps the flags, timeout bounds the runner, and the real timeout check-in JSON is parsed", async () => {
+    // Fixture corrected to the verbatim real hc wait timeout check-in (terminal key, reason timeout).
+    const { calls, runner } = verbRunner({
+      wait: '{"children":[],"ended":false,"exit_code":null,"reason":"timeout","signal":null,"status":null,"terminal":"t1","turn":0}',
+    })
     const port = createTermGatewayPort({ runner, whichFn: presentWhich })
     const result = await port.wait({ id: "t-1", children: "all", marker: "DONE", timeoutMs: 1234 })
     expect(result.ok).toBe(true)
     expect(result.id).toBe("t-1")
-    expect(result.terminalStatus).toBe("done")
-    expect(result.exitCode).toBe(0)
-    expect(result.output).toContain("done")
+    expect(result.terminal).toBe("t1")
+    expect(result.reason).toBe("timeout")
+    expect(result.ended).toBe(false)
+    expect(result.terminalStatus).toBeUndefined()
+    expect(result.exitCode).toBeUndefined()
+    expect(result.output).toContain("timeout")
+    // timeoutMs 1234 becomes hc --timeout 2 (rounded up) with a 5000ms runner grace buffer.
     expect(calls).toEqual([
-      { binary: "/fake/bin/hc", args: ["wait", "--children", "all", "--output", "DONE", "t-1"], timeoutMs: 1234 },
+      { binary: "/fake/bin/hc", args: ["wait", "--children", "all", "--output", "DONE", "--timeout", "2", "t-1"], timeoutMs: 6234 },
     ])
     const badChildren = await port.wait({ id: "t-1", children: "sometimes" as TermWaitInput["children"] })
     expect(badChildren.ok).toBe(false)
@@ -523,8 +644,13 @@ describe("term-gateway tools end to end", () => {
   test("#given the feature with a fake runner #when term_run, term_read, term_send and term_wait run #then argv and the ledger under dataDir are correct", async () => {
     const agentDir = makeTempDir("omo-term-")
     const { calls, runner } = makeRunner((args) => {
-      if (args[0] === "run") return { status: 0, stdout: JSON.stringify({ id: "t-5", name: "job" }), stderr: "" }
-      if (args[0] === "read") return { status: 0, stdout: JSON.stringify({ text: "build ok" }), stderr: "" }
+      if (args[0] === "run")
+        return {
+          status: 0,
+          stdout: '{"address":"t5","agent":"sh","cwd":"/home/supreme/omo-oc","name":"job","state":"live","turn":0}',
+          stderr: "",
+        }
+      if (args[0] === "read") return { status: 0, stdout: '{"complete":true,"how":"screen","text":"build ok"}', stderr: "" }
       if (args[0] === "wait") return { status: 0, stdout: "finished", stderr: "" }
       return { status: 0, stdout: "", stderr: "" }
     })
@@ -535,28 +661,28 @@ describe("term-gateway tools end to end", () => {
 
     const runResult = (await tools["term_run"]!.execute({ command: "make", name: "job" }, makeToolCtx())) as TermRunResult
     expect(runResult.ok).toBe(true)
-    expect(runResult.id).toBe("t-5")
+    expect(runResult.id).toBe("t5")
     expect(runResult.ledgerRecorded).toBe(true)
-    expect(listOpenedTerminals(termLedgerPath(join(agentDir, "data"))).map((entry) => entry.id)).toEqual(["t-5"])
+    expect(listOpenedTerminals(termLedgerPath(join(agentDir, "data"))).map((entry) => entry.id)).toEqual(["t5"])
 
-    const readResult = (await tools["term_read"]!.execute({ id: "t-5" }, makeToolCtx())) as TermReadResult
-    expect(readResult).toEqual({ ok: true, id: "t-5", text: "build ok" })
+    const readResult = (await tools["term_read"]!.execute({ id: "t5" }, makeToolCtx())) as TermReadResult
+    expect(readResult).toEqual({ ok: true, id: "t5", text: "build ok", complete: true, how: "screen" })
 
-    const sendResult = (await tools["term_send"]!.execute({ id: "t-5", text: "continue please" }, makeToolCtx())) as { ok: boolean }
+    const sendResult = (await tools["term_send"]!.execute({ id: "t5", text: "continue please" }, makeToolCtx())) as { ok: boolean }
     expect(sendResult.ok).toBe(true)
 
-    const waitResult = (await tools["term_wait"]!.execute({ id: "t-5", timeoutMs: 999 }, makeToolCtx())) as { ok: boolean; output?: string }
+    const waitResult = (await tools["term_wait"]!.execute({ id: "t5", timeoutMs: 999 }, makeToolCtx())) as { ok: boolean; output?: string }
     expect(waitResult.ok).toBe(true)
     expect(waitResult.output).toBe("finished")
 
     expect(calls.map((call) => call.args)).toEqual([
       ["run", "--name", "job", "make"],
-      ["read", "t-5"],
-      ["send", "t-5", "continue please"],
-      ["wait", "t-5"],
+      ["read", "t5", "--json"],
+      ["send", "t5", "continue please"],
+      ["wait", "--timeout", "1", "t5"],
     ])
     expect(calls.every((call) => call.binary === "/fake/bin/hc")).toBe(true)
-    expect(calls[3]?.timeoutMs).toBe(999)
+    expect(calls[3]?.timeoutMs).toBe(5999)
   })
 
   test("#given a tool call with a dash-led id #when term_read runs #then it refuses before spawning hc", async () => {
@@ -593,8 +719,11 @@ interface DoritermMcpResultLike {
 
 interface TermListEntryLike {
   id: string
+  address?: string
   name?: string
   status?: string
+  cwd?: string
+  agent?: string
 }
 
 async function makeDoritermMcp(outputs: Record<string, string>, whichFn: typeof presentWhich | typeof absentWhich = presentWhich) {
@@ -626,7 +755,10 @@ describe("term-gateway doriterm MCP claim (W5c)", () => {
     const { registration, mcps, server, tool } = await makeDoritermMcp({ ls: "[]" })
     expect(Object.keys(mcps)).toEqual(["doriterm"])
     expect(server.type).toBe("local")
-    expect(server.command).toEqual(["bunx", "@oh-my-opencode/omo-opencode-port"])
+    const command = server.command as string[]
+    expect(command[0]).toBe("bun")
+    expect(command[1]).toBe("run")
+    expect(String(command[2])).toEndWith(join("src", "mcp", "doriterm-server.ts"))
     expect(Object.keys(server.tools ?? {})).toEqual(["doriterm_term"])
     const args = tool.args as Record<string, { enum?: string[] }>
     expect(args["op"]?.enum).toEqual(["list", "run", "read", "send", "wait"])
@@ -636,10 +768,15 @@ describe("term-gateway doriterm MCP claim (W5c)", () => {
   })
 
   test("#given scope read #when list runs through doriterm_term #then the fake runner answers hc ls", async () => {
-    const { tool, calls } = await makeDoritermMcp({ ls: JSON.stringify([{ id: "t-1", status: "running" }]) })
+    // Fixture corrected to the verbatim real hc ls wrapper (address ids).
+    const { tool, calls } = await makeDoritermMcp({
+      ls: '{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","cwd":"/home/supreme/omo-oc","name":"dogfood-probe","state":"live","turn":0}]}',
+    })
     const result = (await tool.execute({ op: "list", scope: "read" }, makeToolCtx())) as DoritermMcpResultLike
     expect(result.ok).toBe(true)
-    expect(result.terminals).toEqual([{ id: "t-1", status: "running" }])
+    expect(result.terminals).toEqual([
+      { id: "t1", address: "t1", name: "dogfood-probe", status: "live", cwd: "/home/supreme/omo-oc", agent: "sh" },
+    ])
     expect(result.count).toBe(1)
     expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["ls"], timeoutMs: 30_000 }])
   })
@@ -648,7 +785,7 @@ describe("term-gateway doriterm MCP claim (W5c)", () => {
     const { tool, calls } = await makeDoritermMcp({ read: "hello from hc" })
     const result = (await tool.execute({ op: "read", scope: "read", id: "t-1" }, makeToolCtx())) as DoritermMcpResultLike
     expect(result).toEqual({ ok: true, id: "t-1", text: "hello from hc" })
-    expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["read", "t-1"], timeoutMs: 30_000 }])
+    expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["read", "t-1", "--json"], timeoutMs: 30_000 }])
   })
 
   test("#given scope read #when run, send or wait runs #then each refuses naming scope act and the runner is never called", async () => {
@@ -682,10 +819,12 @@ describe("term-gateway doriterm MCP claim (W5c)", () => {
   })
 
   test("#given scope act #when run runs through doriterm_term #then the fake runner answers and the argv matches the term_run tool", async () => {
-    const { tool, calls } = await makeDoritermMcp({ run: JSON.stringify({ id: "t-8" }) })
+    const { tool, calls } = await makeDoritermMcp({
+      run: '{"address":"t8","agent":"sh","cwd":"/home/supreme/omo-oc","name":"job","state":"live","turn":0}',
+    })
     const result = (await tool.execute({ op: "run", scope: "act", command: "make", name: "job" }, makeToolCtx())) as DoritermMcpResultLike
     expect(result.ok).toBe(true)
-    expect(result.id).toBe("t-8")
+    expect(result.id).toBe("t8")
     expect(calls).toEqual([{ binary: "/fake/bin/hc", args: ["run", "--name", "job", "make"], timeoutMs: 30_000 }])
   })
 
@@ -699,9 +838,9 @@ describe("term-gateway doriterm MCP claim (W5c)", () => {
     const waitResult = (await tool.execute({ op: "wait", scope: "act", id: "t-1" }, makeToolCtx())) as DoritermMcpResultLike
     expect(waitResult.ok).toBe(true)
     expect(calls.map((call) => call.args)).toEqual([
-      ["read", "t-1"],
+      ["read", "t-1", "--json"],
       ["send", "t-1", "continue"],
-      ["wait", "t-1"],
+      ["wait", "--timeout", "30", "t-1"],
     ])
   })
 

@@ -1,8 +1,7 @@
 #!/usr/bin/env bun
-import { accessSync, existsSync, statSync } from "node:fs"
-import { X_OK } from "node:constants"
+import { existsSync } from "node:fs"
 import { createInterface } from "node:readline/promises"
-import { delimiter, join } from "node:path"
+import { join } from "node:path"
 import { canonicalAgentDir } from "../kernel/paths.ts"
 import { loadDurableConfig } from "../kernel/config.ts"
 import { daemonSocketPath } from "../features/device-bootstrap.ts"
@@ -15,7 +14,7 @@ import { startDoriTimers, type DoriTimersHandle } from "../daemon/dori-timers.ts
 import { startMessengerLoops, type MessengerLoopsHandle } from "../daemon/messenger-loops.ts"
 import { MESSENGER_PLATFORMS, type MessengerPlatform } from "../features/dori-messenger.ts"
 import { dutyTick, hourlyTick, type GhRunner } from "../features/dori-watchers.ts"
-import type { TermGatewayPort, TermGatewayRunner, TermWhichFn } from "../features/term-gateway.ts"
+import { createTermGatewayPort, type TermGatewayPort, type TermGatewayRunner, type TermWhichFn } from "../features/term-gateway.ts"
 import {
   computeDefaultDoctorDeps,
   runDoctor,
@@ -36,13 +35,22 @@ import {
   type SyncReadLine,
   type SyncSubcommand,
 } from "../features/sync-ceremonies.ts"
-import { MESH_JOIN_PROMPT, MESH_PAIR_PROMPT, hasMeshSecretCliArg, runMeshCli } from "./mesh.ts"
-import { MIGRATE_USAGE, runMigrateCli, type MigrateCliDeps } from "./migrate.ts"
+import { MESH_JOIN_PROMPT, hasMeshSecretCliArg, runMeshCli } from "./mesh.ts"
+import {
+  createRealMigratePorts,
+  MIGRATE_USAGE,
+  resolveDefaultTerminalRunCommand,
+  runMigrateCli,
+  type MigrateCliDeps,
+  type MigrateOpencodeRemoteConfig,
+  type MigrateOpencodeRemoteRecordConfig,
+  type MigrateRemotesInput,
+} from "./migrate.ts"
 import { TERM_USAGE, TERM_USAGE_EXIT, runTermCli, type TermCliDeps } from "./term.ts"
 import { runDutyCli, type DutyCliDeps } from "./duty.ts"
 import { DORI_EXT_COMMANDS, DORI_EXT_USAGE, runDoriExtCli } from "./dori-ext.ts"
-import { MIGRATE_EXIT, type MigrateInboxPort, type MigrateKind, type MigrateLanePort } from "../features/dori-migrate.ts"
-import { getLane, listInbox } from "../features/dori-lane-store.ts"
+import { MIGRATE_EXIT } from "../features/dori-migrate.ts"
+import { getLane } from "../features/dori-lane-store.ts"
 
 // Companion CLI for the lifecycle microlith. Pure entry: runCli(argv, deps)
 // returns { code, lines }; the import.meta.main guard at the bottom is the
@@ -106,6 +114,9 @@ export interface CliDeps {
   meshReadSecretLine?: (prompt: string) => string
   migrateAgentDir?: string
   migrateJournalDir?: string
+  migrateRemotes?: MigrateRemotesInput
+  migrateFetchFn?: typeof fetch
+  migrateTerminalRunCommand?: string
   termPort?: TermGatewayPort
   termRunner?: TermGatewayRunner
   termWhichFn?: TermWhichFn
@@ -313,6 +324,7 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
     agentDir: opts.agentDir,
     ...(opts.port !== undefined ? { port: opts.port } : {}),
     ...(timers !== undefined ? { timers } : {}),
+    ...(messengerLoops !== undefined ? { messenger: messengerLoops } : {}),
   })
   return {
     baseUrl: handle.baseUrl,
@@ -608,36 +620,72 @@ function runSyncTransfer(sub: "push" | "pull", argsAfterSub: readonly string[], 
 // run). Lane records carry no stored backend kind, so resolveLaneKind maps a
 // lane with a sessionID to "opencode" (the local host session it points at)
 // and declines (undefined) otherwise, which sends runMigrateCli down its
-// honest lane-not-found exit. The lane port adapts the session-runtime shape
-// honestly for the CLI context: probe answers from the lane store (opencode)
-// or a PATH presence scan (hc/herdr), while deliver/executeStep/rollbackStep
-// throw because no host-side delivery port exists in this process, so a real
-// run fails at the first delivery step with journal evidence instead of
-// pretending success. The inbox port reads queued entries from the lane
-// store; moveForwardMarker honestly reports moved:false because the store
-// has no forward-marker repoint API (the filesystem-default port is not used
-// here so lane-store state is never silently bypassed).
-function findBinaryOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
-  const pathValue = typeof env["PATH"] === "string" ? env["PATH"] : ""
-  if (pathValue === "") return undefined
-  const candidates = process.platform === "win32" ? [name, `${name}.exe`] : [name]
-  for (const dir of pathValue.split(delimiter)) {
-    if (dir === "") continue
-    for (const candidate of candidates) {
-      const full = join(dir, candidate)
-      try {
-        if (!statSync(full).isFile()) continue
-        if (process.platform !== "win32") accessSync(full, X_OK)
-        return full
-      } catch {
-        continue
-      }
+// honest lane-not-found exit. Delivery uses the real ports from
+// createRealMigratePorts: opencode targets go through the configured remote
+// HTTP prompt API and hc/herdr targets through a term-gateway port built
+// from the injected term runner/which-fn when present. Remotes come from
+// deps.migrateRemotes when injected, otherwise from the durable config
+// (see resolveMigrateRemotes); none found means an honest no-remote probe.
+function pickMigrateRemoteFields(entry: Record<string, unknown>): MigrateOpencodeRemoteRecordConfig {
+  const out: MigrateOpencodeRemoteRecordConfig = {}
+  if (typeof entry["kind"] === "string" && entry["kind"] !== "") out.kind = entry["kind"]
+  if (typeof entry["baseUrl"] === "string" && entry["baseUrl"] !== "") out.baseUrl = entry["baseUrl"]
+  if (typeof entry["url"] === "string" && entry["url"] !== "") out.url = entry["url"]
+  if (typeof entry["headersEnv"] === "string" && entry["headersEnv"] !== "") out.headersEnv = entry["headersEnv"]
+  if (typeof entry["passwordEnv"] === "string" && entry["passwordEnv"] !== "") out.passwordEnv = entry["passwordEnv"]
+  if (typeof entry["username"] === "string" && entry["username"] !== "") out.username = entry["username"]
+  return out
+}
+
+function normalizeMigrateRemotesValue(raw: unknown): MigrateRemotesInput | undefined {
+  if (Array.isArray(raw)) {
+    const out: MigrateOpencodeRemoteConfig[] = []
+    raw.forEach((entry, index) => {
+      if (!isRecordValue(entry)) return
+      const name = typeof entry["name"] === "string" && entry["name"].trim() !== "" ? entry["name"] : `remote-${index + 1}`
+      out.push({ name, ...pickMigrateRemoteFields(entry) })
+    })
+    return out
+  }
+  if (isRecordValue(raw)) {
+    const out: Record<string, MigrateOpencodeRemoteRecordConfig> = {}
+    for (const [name, entry] of Object.entries(raw)) {
+      if (isRecordValue(entry)) out[name] = pickMigrateRemoteFields(entry)
     }
+    return out
   }
   return undefined
 }
 
-function buildMigrateDeps(deps: CliDeps, argsAfterMigrate: readonly string[]): MigrateCliDeps {
+// Migrate remotes resolution, first remotes value found wins, in order:
+// 1. top-level "remote-exec".remotes
+// 2. [opencode] block "remote-exec".remotes
+// 3. top-level "migrate".remotes
+// 4. [opencode].migrate.remotes
+// Shape is MigrateRemotesInput (array of {name,kind,baseUrl,headersEnv} or
+// a record of the same without name). None found returns [].
+function resolveMigrateRemotes(durable: Record<string, unknown>): MigrateRemotesInput {
+  const opencodeBlock = isRecordValue(durable["opencode"]) ? durable["opencode"] : undefined
+  const remoteExec = isRecordValue(durable["remote-exec"]) ? durable["remote-exec"] : undefined
+  const opencodeRemoteExec =
+    opencodeBlock !== undefined && isRecordValue(opencodeBlock["remote-exec"]) ? opencodeBlock["remote-exec"] : undefined
+  const migrateBlock = isRecordValue(durable["migrate"]) ? durable["migrate"] : undefined
+  const opencodeMigrate =
+    opencodeBlock !== undefined && isRecordValue(opencodeBlock["migrate"]) ? opencodeBlock["migrate"] : undefined
+  const candidates: unknown[] = [
+    remoteExec?.["remotes"],
+    opencodeRemoteExec?.["remotes"],
+    migrateBlock?.["remotes"],
+    opencodeMigrate?.["remotes"],
+  ]
+  for (const candidate of candidates) {
+    const normalized = normalizeMigrateRemotesValue(candidate)
+    if (normalized !== undefined) return normalized
+  }
+  return []
+}
+
+async function buildMigrateDeps(deps: CliDeps, argsAfterMigrate: readonly string[]): Promise<MigrateCliDeps> {
   const { flags } = parseTransferArgs(argsAfterMigrate)
   const agentDir =
     flagValue(flags, "agent-dir") ??
@@ -656,43 +704,32 @@ function buildMigrateDeps(deps: CliDeps, argsAfterMigrate: readonly string[]): M
       return undefined
     }
   }
-  const deliveryUnavailable = (step: string): never => {
-    throw new Error(`backend delivery not available in CLI context for step ${step}`)
-  }
-  const lanePort: MigrateLanePort = {
-    resolve: ({ laneKey }) => safeGetLane(laneKey) ?? null,
-    probe: async ({ laneKey, kind }: { laneKey: string; kind: MigrateKind }) => {
-      if (kind === "opencode") {
-        const lane = safeGetLane(laneKey)
-        if (lane === undefined) return { available: false, reason: `lane "${laneKey}" not found in lane store` }
-        return lane.sessionID !== undefined
-          ? { available: true }
-          : { available: false, reason: `lane "${laneKey}" has no local opencode sessionID` }
-      }
-      const binary = kind === "hc" ? "hc" : "herdr"
-      return findBinaryOnPath(binary, env) !== undefined
-        ? { available: true }
-        : { available: false, reason: `${binary} binary not found on PATH` }
-    },
-    deliver: async (input) => deliveryUnavailable(input.step),
-    executeStep: async (input) => deliveryUnavailable(input.step),
-    rollbackStep: async (input) => deliveryUnavailable(input.step),
-  }
-  const inboxPort: MigrateInboxPort = {
-    listQueued: (laneKey) => {
-      try {
-        return listInbox(storeRoot, laneKey, { state: "queued" }).map((entry) => ({ ...entry }))
-      } catch {
-        return []
-      }
-    },
-    moveForwardMarker: async ({ entries }) => ({ moved: false, count: entries.length }),
-    restoreForwardMarker: async () => ({ moved: false }),
-  }
+  const durable = deps.migrateRemotes !== undefined ? {} : await loadDurableConfig({ cwd: agentDir }).catch(() => ({}))
+  const remotes = deps.migrateRemotes ?? resolveMigrateRemotes(durable)
+  const termPort =
+    deps.termPort ??
+    createTermGatewayPort({
+      dataDir,
+      ...(deps.termRunner !== undefined ? { runner: deps.termRunner } : {}),
+      ...(deps.termWhichFn !== undefined ? { whichFn: deps.termWhichFn } : {}),
+    })
+  // Staging a terminal means starting an interactive shell: explicit dep wins,
+  // otherwise default to the $SHELL basename ("sh" fallback via the helper).
+  const ports = createRealMigratePorts({
+    dataDir,
+    remotes,
+    env,
+    termPort,
+    ...(deps.migrateFetchFn !== undefined ? { fetchFn: deps.migrateFetchFn } : {}),
+    terminalRunCommand:
+      deps.migrateTerminalRunCommand !== undefined
+        ? deps.migrateTerminalRunCommand
+        : resolveDefaultTerminalRunCommand(env),
+  })
   return {
     resolveLaneKind: (laneKey) => (safeGetLane(laneKey)?.sessionID !== undefined ? "opencode" : undefined),
-    lanePort,
-    inboxPort,
+    lanePort: ports.lanePort,
+    inboxPort: ports.inboxPort,
     journalDir,
     dataDir,
   }
@@ -891,7 +928,7 @@ if (import.meta.main) {
       process.exit(0)
     }
     if (normalized[0] === "migrate") {
-      const outcome = await runMigrateCli(normalized.slice(1), buildMigrateDeps({}, normalized.slice(1)))
+      const outcome = await runMigrateCli(normalized.slice(1), await buildMigrateDeps({}, normalized.slice(1)))
       for (const line of outcome.lines) console.log(line)
       process.exit(outcome.code)
     }
@@ -913,17 +950,14 @@ if (import.meta.main) {
     }
     const meshSub = normalized[1]
     const wantsMeshSecret =
-      isTTY &&
-      normalized[0] === "mesh" &&
-      (meshSub === "pair" || meshSub === "join") &&
-      !hasMeshSecretCliArg(normalized.slice(1))
+      isTTY && normalized[0] === "mesh" && meshSub === "join" && !hasMeshSecretCliArg(normalized.slice(1))
     let meshSecretLine: string | undefined
     if (wantsMeshSecret) {
       // Pre-read the one secret line here (async readline) and inject it as
       // the synchronous reader runMeshCli expects; it never enters argv.
       const rl = createInterface({ input: process.stdin, output: process.stderr })
       try {
-        meshSecretLine = await rl.question(meshSub === "pair" ? MESH_PAIR_PROMPT : MESH_JOIN_PROMPT)
+        meshSecretLine = await rl.question(MESH_JOIN_PROMPT)
       } catch {
         // Stdin closed before a line arrived; mesh refuses with an empty-secret refusal.
         meshSecretLine = undefined

@@ -4,6 +4,7 @@ import {
   createTermGatewayPort,
   HC_INSTALL_HINT,
   HC_MISSING_ERROR,
+  parseHcError,
   termLedgerPath,
   type TermGatewayPort,
   type TermGatewayRunner,
@@ -242,10 +243,15 @@ function flagValue(flags: ReadonlyMap<string, string>, ...names: string[]): stri
 
 function formatListEntry(entry: TermListEntry): string {
   const parts: string[] = [`terminal ${entry.id}`]
+  if (entry.address !== undefined && entry.address !== entry.id) parts.push(`address: ${entry.address}`)
   if (entry.name !== undefined) parts.push(`name: ${entry.name}`)
   if (entry.status !== undefined) parts.push(`status: ${entry.status}`)
   if (entry.cwd !== undefined) parts.push(`cwd: ${entry.cwd}`)
+  if (entry.agent !== undefined) parts.push(`agent: ${entry.agent}`)
   if (entry.label !== undefined) parts.push(`label: ${entry.label}`)
+  if (entry.labels !== undefined) {
+    parts.push(`labels: ${Object.entries(entry.labels).map(([key, value]) => `${key}=${value}`).join(",")}`)
+  }
   if (entry.pid !== undefined) parts.push(`pid: ${entry.pid}`)
   return parts.join(" ")
 }
@@ -508,9 +514,11 @@ async function runKillRemove(verb: "kill" | "remove", args: readonly string[], d
   }
   const runner = deps.runner ?? deps.run ?? defaultTermKillRunner(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const timeoutMs = typeof deps.timeoutMs === "number" && deps.timeoutMs > 0 ? Math.floor(deps.timeoutMs) : DEFAULT_TIMEOUT_MS
+  // Real hc spells the remove verb "rm" (hc rm <t>); "remove" is not a verb.
+  const hcVerb = verb === "remove" ? "rm" : verb
   let raw: unknown
   try {
-    raw = await runner(binary, [verb, id], { timeoutMs })
+    raw = await runner(binary, [hcVerb, id], { timeoutMs })
   } catch (err) {
     return refusalResult(verb, `hc failed: ${errorText(err)}`)
   }
@@ -539,11 +547,14 @@ async function runKillRemove(verb: "kill" | "remove", args: readonly string[], d
     return refusalResult(verb, `hc failed: ${runError}${detail !== "" ? `: ${detail}` : ""}`)
   }
   if (typeof status === "number" && status !== 0) {
+    const hcError = parseHcError(stderr)
     return {
       code: 1,
       lines: [
-        `term ${verb}: refused; hc exited ${status}`,
-        ...(detail !== "" ? [`term ${verb} detail: ${detail}`] : []),
+        `term ${verb}: refused; ${hcError !== undefined ? hcError.message : `hc exited ${status}`}`,
+        ...(hcError?.kind !== undefined ? [`term ${verb} kind: ${hcError.kind}`] : []),
+        ...(hcError?.hint !== undefined ? [`term ${verb} hint: ${hcError.hint}`] : []),
+        ...(hcError === undefined && detail !== "" ? [`term ${verb} detail: ${detail}`] : []),
       ],
     }
   }

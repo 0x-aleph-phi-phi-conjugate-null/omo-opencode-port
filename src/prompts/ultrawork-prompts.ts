@@ -1,16 +1,111 @@
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+
+export interface LoadPromptDirOptions {
+  /** Assets root: the `assets` directory holding `prompts/`. A package root
+   * (holding `assets/prompts/`) or a prompts directory is also accepted.
+   * Defaults to the root resolved from this module. */
+  assetsRoot?: string
+}
+
+/**
+ * Pure path logic (no filesystem access) mapping a module URL to the package
+ * `assets` directory for both layouts:
+ * - src layout: `<pkg>/src/prompts/<loader>.ts` -> `<pkg>/assets`
+ * - dist bundle layout: `<pkg>/dist/index.js` -> `<pkg>/assets`
+ * Any other location resolves to undefined.
+ */
+export function resolveAssetsRoot(importMetaUrl?: string | URL): string | undefined {
+  const raw = importMetaUrl ?? import.meta.url
+  let filePath: string
+  if (raw instanceof URL) {
+    try {
+      filePath = fileURLToPath(raw)
+    } catch {
+      return undefined
+    }
+  } else if (raw.startsWith("file://")) {
+    try {
+      filePath = fileURLToPath(raw)
+    } catch {
+      return undefined
+    }
+  } else if (raw.includes("://")) {
+    return undefined
+  } else {
+    filePath = raw
+  }
+  const dir = dirname(filePath)
+  const segments = dir.split(/[\\/]+/).filter((segment) => segment !== "")
+  const last = segments[segments.length - 1]
+  const secondLast = segments[segments.length - 2]
+  if (last === "prompts" && secondLast === "src") return resolve(dir, "..", "..", "assets")
+  if (last === "dist") return resolve(dir, "..", "assets")
+  return undefined
+}
+
+const RESOLVED_ASSETS_ROOT = resolveAssetsRoot(import.meta.url)
+
 // Staged copy candidates for both layouts:
 // - dev: src/prompts/ -> ../../assets/prompts/ultrawork
 // - bundle: dist/ -> ../assets/prompts/ultrawork
 const STAGED_DIRS = [
+  ...(RESOLVED_ASSETS_ROOT !== undefined ? [join(RESOLVED_ASSETS_ROOT, "prompts", "ultrawork")] : []),
   join(HERE, "../assets/prompts/ultrawork"),
   join(HERE, "../../assets/prompts/ultrawork"),
 ]
+
+function promptDirCandidates(dirName: string, assetsRoot: string | undefined): string[] {
+  if (assetsRoot !== undefined) {
+    return [
+      join(assetsRoot, "prompts", dirName),
+      join(assetsRoot, "assets", "prompts", dirName),
+      join(assetsRoot, dirName),
+    ]
+  }
+  return [
+    ...(RESOLVED_ASSETS_ROOT !== undefined ? [join(RESOLVED_ASSETS_ROOT, "prompts", dirName)] : []),
+    join(HERE, "../assets/prompts", dirName),
+    join(HERE, "../../assets/prompts", dirName),
+  ]
+}
+
+/**
+ * Loads every `*.md` file in `assets/prompts/<dirName>` as
+ * `{ nameWithoutExtension: content }`, sorted by file name. Tolerant by
+ * contract: a missing or unreadable directory, an invalid dirName, or an
+ * unreadable entry yields `{}` (or skips just that entry) instead of
+ * throwing, so callers can fall back to inline prompt text.
+ */
+export function loadPromptDir(dirName: string, opts: LoadPromptDirOptions = {}): Record<string, string> {
+  if (typeof dirName !== "string" || dirName.trim() === "") return {}
+  const segments = dirName.split(/[\\/]+/).filter((segment) => segment !== "")
+  if (segments.length === 0 || segments.includes("..")) return {}
+  const dir = promptDirCandidates(dirName, opts.assetsRoot).find((candidate) => existsSync(candidate))
+  if (dir === undefined) return {}
+  let entries: string[]
+  try {
+    entries = readdirSync(dir)
+  } catch {
+    return {}
+  }
+  const out: Record<string, string> = {}
+  const files = entries.filter((name) => name.endsWith(".md")).sort()
+  for (const file of files) {
+    const label = file.slice(0, -".md".length)
+    if (label === "") continue
+    try {
+      out[label] = readFileSync(join(dir, file), "utf8")
+    } catch {
+      // Unreadable entry (for example a directory named *.md): skip it.
+    }
+  }
+  return out
+}
 const STAGED_DIR = STAGED_DIRS.find((dir) => existsSync(dir)) ?? STAGED_DIRS[0]!
 // Repo source candidates (dev src/prompts and bundle dist layouts).
 const REPO_SOURCE_DIRS = [

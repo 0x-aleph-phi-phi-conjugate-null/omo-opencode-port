@@ -1,6 +1,7 @@
 import { loadRegistry } from "./registry.ts"
 import { ackDelivery, enqueueDelivery, listDeliveries, pendingCount } from "./queue.ts"
 import { handleDoriDaemonRoute, type DoriTimersStatusSource } from "./dori-timers.ts"
+import { handleMessengerDaemonRoute, type MessengerLoopsHandle } from "./messenger-loops.ts"
 import { handlePushRoute } from "./push.ts"
 
 export interface StartDeviceDaemonOptions {
@@ -9,6 +10,7 @@ export interface StartDeviceDaemonOptions {
   host?: string
   allowLan?: boolean
   timers?: unknown
+  messenger?: unknown
 }
 
 export interface DeviceDaemonHandle {
@@ -47,7 +49,7 @@ function displayHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
 }
 
-async function handleRequest(req: Request, agentDir: string, timers?: unknown): Promise<Response> {
+async function handleRequest(req: Request, agentDir: string, timers?: unknown, messenger?: unknown): Promise<Response> {
   const url = new URL(req.url)
   const path = url.pathname.length > 1 && url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname
   const method = req.method.toUpperCase()
@@ -113,6 +115,14 @@ async function handleRequest(req: Request, agentDir: string, timers?: unknown): 
     if (routed !== undefined) return jsonResponse(routed.body, routed.status)
   }
 
+  // Messenger status is disjoint from the dori and push paths, so dispatch
+  // order relative to them is flexible; placing it after the dori block and
+  // before push/404 keeps the existing routes evaluated first.
+  const messengerRouted = handleMessengerDaemonRoute(path, method, {
+    handle: (messenger ?? null) as MessengerLoopsHandle | null,
+  })
+  if (messengerRouted !== undefined) return jsonResponse(messengerRouted.body, messengerRouted.status)
+
   if (path === "/push/subscribe" || path === "/push/subscriptions") {
     let parsedBody: unknown
     if (method === "POST" || method === "DELETE") {
@@ -152,12 +162,13 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
   }
   const agentDir = opts.agentDir
   const timers = opts.timers
+  const messenger = opts.messenger
   const server = Bun.serve({
     hostname: host,
     port,
     async fetch(req: Request): Promise<Response> {
       try {
-        return await handleRequest(req, agentDir, timers)
+        return await handleRequest(req, agentDir, timers, messenger)
       } catch (error) {
         return errorResponse(errorMessage(error), 500)
       }

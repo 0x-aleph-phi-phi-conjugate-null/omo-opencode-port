@@ -25,6 +25,10 @@ import { canonicalAgentDir } from "../kernel/paths.ts"
 
 export const MESH_PAIRING_TOOLS = ["mesh_status", "mesh_pair", "mesh_revoke"] as const
 export const MESH_HOST_BINARY = "doriface-host" as const
+// Measured on the stock doriface-host 0.1.54 binary: `--version` prints
+// "doriface-host 0.1.54" on stdout and exits 0 (there is no `version`
+// subcommand in the 0.1.54 help grammar).
+export const MESH_HOST_VERSION_ARGS = ["--version"] as const
 
 export const MESH_PAIR_REFUSAL =
   "mesh pairing refused in-plugin: pairing is a TTY-only ceremony; run omo-port mesh pair in a terminal (it drives the external doriface-host binary; no pairing secret is accepted by tools)" as const
@@ -254,13 +258,13 @@ function whichDorifaceHost(env: NodeJS.ProcessEnv = process.env): string | undef
   return undefined
 }
 
-/** Default probe: PATH scan for doriface-host, then an argv-only --version call. */
+/** Default probe: PATH scan for doriface-host, then an argv-only --version call (1s timeout). */
 export function defaultMeshHostProbe(): MeshHostPresence {
   const path = whichDorifaceHost()
   if (path === undefined) return { binary: MESH_HOST_BINARY, present: false }
   let version: string | undefined
   try {
-    const result = spawnSync(path, ["--version"], {
+    const result = spawnSync(path, [...MESH_HOST_VERSION_ARGS], {
       encoding: "utf8",
       timeout: 1000,
       maxBuffer: 65536,

@@ -22,7 +22,8 @@
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit -p ./tsconfig.json",
     "build:assets": "bun run ./script/build-assets.ts",
-    "check-assets": "bun run ./script/build-assets.ts --check"
+    "check-assets": "bun run ./script/build-assets.ts --check",
+    "build:mcp": "bun build src/mcp/doriterm-server.ts --outdir dist --target bun --format esm"
   },
   "dependencies": {
     "@oh-my-opencode/account-core": "workspace:*",
