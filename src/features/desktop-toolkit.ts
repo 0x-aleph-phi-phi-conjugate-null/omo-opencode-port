@@ -467,8 +467,15 @@ export function createDesktopToolkitFeature(deps: DesktopToolkitDeps = {}): Micr
 
   const desktopShowHtml: DesktopToolDefinition = {
     description:
-      "Write an HTML page under <agentDir>/pages/<id>.html plus a <id>.json spec {title, kind:\"page\", htmlPath} (pages dir mode 0700). Returns {id, path, specPath}. The html is never echoed back.",
-    args: { html: { type: "string" }, title: { type: "string" } },
+      "Write an HTML page under <agentDir>/pages/<id>.html plus a <id>.json spec {title, kind, htmlPath, chart?, table?, imagePath?} (pages dir mode 0700). Pass chart {type:\"bar\"|\"line\",labels:[],values:[]} or table {head:[],rows:[[]]} so the TUI sidebar renders it natively (bars/table) instead of text fallback. Returns {id, path, specPath}. The html is never echoed back.",
+    args: {
+      html: { type: "string" },
+      title: { type: "string" },
+      chart: { type: "object" },
+      table: { type: "object" },
+      kind: { type: "string" },
+      imagePath: { type: "string" },
+    },
     async execute(args) {
       const html = strArg(args, "html", "content")
       if (html === "") return { ok: false, error: "html required" }
@@ -478,7 +485,20 @@ export function createDesktopToolkitFeature(deps: DesktopToolkitDeps = {}): Micr
       const pagesDir = join(agentDir, "pages")
       const htmlPath = join(pagesDir, `${id}.html`)
       const specPath = join(pagesDir, `${id}.json`)
-      const spec = { title, kind: "page", htmlPath }
+      const chartRaw = args["chart"]
+      const tableRaw = args["table"]
+      const chart = isRecord(chartRaw) && Array.isArray(chartRaw["labels"]) && Array.isArray(chartRaw["values"])
+        ? { type: chartRaw["type"] === "line" ? "line" : "bar", labels: chartRaw["labels"].map(String), values: chartRaw["values"].map((v) => Number(v) || 0) }
+        : undefined
+      const table = isRecord(tableRaw) && Array.isArray(tableRaw["head"]) && Array.isArray(tableRaw["rows"])
+        ? { head: tableRaw["head"].map(String), rows: (tableRaw["rows"] as unknown[]).map((r) => (Array.isArray(r) ? r.map(String) : [String(r)])) }
+        : undefined
+      const kindArg = strArg(args, "kind")
+      const kind = chart ? "chart" : table ? "table" : kindArg === "chart" || kindArg === "table" ? kindArg : "page"
+      // Optional pre-rendered screenshot (e.g. from browser_bridge_screenshot):
+      // the TUI widget renders it as a terminal image instead of text fallback.
+      const imagePathArg = strArg(args, "imagePath", "image", "screenshotPath")
+      const spec = { title, kind, htmlPath, ...(chart ? { chart } : {}), ...(table ? { table } : {}), ...(imagePathArg ? { imagePath: imagePathArg } : {}) }
       try {
         await mkdir(pagesDir, { recursive: true, mode: 0o700 })
         try {

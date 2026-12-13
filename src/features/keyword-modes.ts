@@ -1,19 +1,23 @@
 import { defineFeature, type MicroFeature } from "../kernel/micro-feature.ts"
+import { existsSync, readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { loadUltraworkPrompt as defaultLoadUltraworkPrompt } from "../prompts/ultrawork-prompts.ts"
 
-export type KeywordMode = "ultrawork" | "search" | "analyze" | "team" | "hyperplan"
+export type KeywordMode = "ultrawork" | "mass-ulw" | "search" | "analyze" | "team" | "hyperplan"
 
 export interface KeywordModesDeps {
   /** Ultrawork prompt loader; defaults to the staged/repo asset loader. Throws when assets are missing. */
   loadUltraworkPrompt?: () => string
 }
-const MODE_PROMPTS: Record<Exclude<KeywordMode, "ultrawork">, string> = {
+const MODE_PROMPTS: Record<Exclude<KeywordMode, "ultrawork" | "mass-ulw">, string> = {
   search: "[search-mode] Search broadly before answering. Gather primary sources and cite file paths, URLs, or other concrete evidence for every claim.",
   analyze: "[analyze-mode] Analyze deeply before answering. Break the problem into parts, weigh evidence and trade-offs, and state findings with supporting evidence.",
   team: "[team-mode] Team mode: coordinate parallel lanes, delegate independent work, and synthesize the lanes into one verified result.",
   hyperplan: "[hyperplan-mode] Hyperplan mode: stress-test the plan adversarially, surface weak assumptions and blind spots, then produce a defensible plan.",
 }
 const KEYWORDS: Array<{ mode: KeywordMode; source: string }> = [
+  { mode: "mass-ulw", source: "mass[\\s-]*ulw" },
   { mode: "ultrawork", source: "ultrawork|ulw" },
   { mode: "search", source: "search" },
   { mode: "analyze", source: "analy[sz]e" },
@@ -60,6 +64,24 @@ function isSuppressed(text: string, index: number): boolean {
   const bounds = [text.lastIndexOf("\n", index - 1), text.lastIndexOf(".", index - 1), text.lastIndexOf("!", index - 1), text.lastIndexOf("?", index - 1)]
   return NEGATION.test(text.slice(Math.max(...bounds) + 1, index))
 }
+const HERE_DIR = dirname(fileURLToPath(import.meta.url))
+
+// Mass-ULW directive = staged senpi mass-ulw skill body (assets first, dev
+// layouts covered). Throws when missing so the handler logs and skips much
+// like the ultrawork loader — never a silent truncated substitute.
+export function loadMassUlwDirective(): string {
+  const candidates = [
+    join(HERE_DIR, "../../assets/skills/mass-ulw/SKILL.md"),
+    join(HERE_DIR, "../assets/skills/mass-ulw/SKILL.md"),
+    join(HERE_DIR, "../../../omo-senpi/skills/mass-ulw/SKILL.md"),
+    join(HERE_DIR, "../../../../omo-senpi/skills/mass-ulw/SKILL.md"),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return readFileSync(candidate, "utf8")
+  }
+  throw new Error(`mass-ulw directive not found. Searched: ${candidates.join(", ")}. Run script/build-assets.ts to stage it.`)
+}
+
 export function detectKeywords(text: string): KeywordMode[] {
   const clean = stripFenced(text)
   const found: KeywordMode[] = []
@@ -143,6 +165,22 @@ export function createKeywordModesFeature(deps: KeywordModesDeps = {}): MicroFea
       // Loader failure (missing staged/repo assets): log and do not arm the
       // mode. Nothing is injected and the failure is not cached, so a later
       // trigger can succeed once assets are staged.
+      let cachedMassUlw: string | undefined
+      const resolveMassUlw = (): string | undefined => {
+        if (cachedMassUlw) return cachedMassUlw
+        try {
+          const loaded = loadMassUlwDirective()
+          if (loaded.trim().length > 0) {
+            cachedMassUlw = loaded
+            return cachedMassUlw
+          }
+          ctx.log("keyword-modes: mass-ulw directive loader returned empty; mode not armed", { error: "empty mass-ulw directive" })
+          return undefined
+        } catch (err) {
+          ctx.log("keyword-modes: mass-ulw directive loader failed; mode not armed", { error: err instanceof Error ? err.message : String(err) })
+          return undefined
+        }
+      }
       const resolveUltrawork = (): string | undefined => {
         if (cachedUltrawork) return cachedUltrawork
         try {
@@ -166,8 +204,13 @@ export function createKeywordModesFeature(deps: KeywordModesDeps = {}): MicroFea
             handler: async (...args: unknown[]) => {
               const { sessionID, texts } = extractUserTexts(args)
               if (!sessionID || texts.length === 0) return
-              for (const mode of [...new Set(texts.flatMap((text) => detectKeywords(text)))]) {
-                const text = mode === "ultrawork" ? resolveUltrawork() : MODE_PROMPTS[mode]
+              const detected = [...new Set(texts.flatMap((text) => detectKeywords(text)))]
+              for (const mode of detected) {
+                // "mass-ulw" contains "ulw": when mass matches, its directive
+                // governs (it drives workflow/ulw_loop itself); skip the plain
+                // ultrawork append for the same message to avoid duplication.
+                if (mode === "ultrawork" && detected.includes("mass-ulw")) continue
+                const text = mode === "ultrawork" ? resolveUltrawork() : mode === "mass-ulw" ? resolveMassUlw() : MODE_PROMPTS[mode]
                 if (!text) continue
                 // Admission-time delivery must MUTATE the admitted prompt: a
                 // gate dispatch (session.prompt) issued during admission is

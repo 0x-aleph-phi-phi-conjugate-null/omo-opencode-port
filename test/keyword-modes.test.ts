@@ -217,3 +217,35 @@ describe("planner md-only guard", () => {
     })
   })
 })
+
+describe("mass-ulw + hyperplan modes (same admission path)", () => {
+  test("#given mass-ulw text #when chat.message runs #then mass directive appended once, plain ultrawork not appended", async () => {
+    const injector = fakeInjector()
+    const handler = await chatHandler(injector)
+    const parts = [{ type: "text", text: "mass-ulw build the thing" }]
+    await handler({ sessionID: "s-mass" }, { message: { role: "user", parts } })
+    expect(parts).toHaveLength(2)
+    expect(parts[1]?.text).toContain("mass-ulw")
+    expect(parts[1]?.text).not.toContain("ULTRAWORK MODE ENABLED")
+    expect(injector.calls).toHaveLength(0)
+    // second identical trigger: dedupe marker blocks re-append
+    await handler({ sessionID: "s-mass" }, { message: { role: "user", parts } })
+    expect(parts).toHaveLength(2)
+  })
+
+  test("#given hyperplan text #when chat.message runs #then hyperplan directive appended", async () => {
+    const injector = fakeInjector()
+    const handler = await chatHandler(injector)
+    const parts = [{ type: "text", text: "hyperplan this roadmap" }]
+    await handler({ sessionID: "s-hp" }, { message: { role: "user", parts } })
+    expect(parts).toHaveLength(2)
+    expect(parts[1]?.text).toContain("[hyperplan-mode]")
+  })
+
+  test("#given mass ulw spaced variant #when detected #then mass-ulw mode matches", async () => {
+    const { detectKeywords } = await import("../src/features/keyword-modes.ts")
+    expect(detectKeywords("please run mass ulw on this")).toContain("mass-ulw")
+    expect(detectKeywords("plain ulw ping")).toContain("ultrawork")
+    expect(detectKeywords("plain ulw ping")).not.toContain("mass-ulw")
+  })
+})
