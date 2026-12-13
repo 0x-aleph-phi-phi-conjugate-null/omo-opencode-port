@@ -304,3 +304,52 @@ describe("tui entry registration (fake api)", () => {
     expect(typeof components.PageRoute).toBe("function")
   })
 })
+
+describe("v2 documented API registration", () => {
+  test("#given fake v2 ctx #when setup runs #then slots+layer+panel wired and command opens panel", async () => {
+    const mod = await import("../src/tui/index.tsx")
+    const pagesDir = mkdtempSync(join(tmpdir(), "omo-tui-v2-"))
+    const slotClaims: Array<Record<string, unknown>> = []
+    const routes: Array<Record<string, unknown>> = []
+    let layerFactory: (() => Record<string, unknown>) | undefined
+    let panelOpened: string | undefined
+    const ctx = {
+      ui: {
+        slot: (claim: Record<string, unknown>) => { slotClaims.push(claim); return () => {} },
+        router: {
+          register: (page: Record<string, unknown>) => { routes.push(page); return () => {} },
+          navigate: () => {},
+        },
+        panel: {
+          open: (name: string) => { panelOpened = name; return true },
+          close: () => {},
+          current: () => undefined,
+        },
+      },
+      keymap: {
+        layer: (factory: () => Record<string, unknown>) => { layerFactory = factory },
+      },
+      lifecycle: { onDispose: () => () => {} },
+    }
+    try {
+      const def = mod.default as unknown as { id: string; setup: (c: unknown) => unknown }
+      expect(def.id).toBe(mod.TUI_PLUGIN_ID)
+      const cleanup = def.setup({ ...ctx, options: { pagesDir } }) as (() => void) | undefined
+      const appends = slotClaims.map((c) => c["append"])
+      expect(appends).toContain("sidebar.content")
+      expect(appends).toContain("home.footer.status")
+      expect(appends).toContain("session.panel")
+      expect(routes.map((r) => r["name"])).toContain("omo-page")
+      expect(layerFactory).toBeDefined()
+      const layer = layerFactory!()
+      const commands = layer["commands"] as Array<Record<string, unknown>>
+      expect(commands[0]?.["id"]).toBe("omo.open-page")
+      expect(commands[0]?.["palette"]).toBe(true)
+      ;(commands[0]?.["run"] as () => void)()
+      expect(panelOpened).toBe("omo.page")
+      if (typeof cleanup === "function") cleanup()
+    } finally {
+      rmSync(pagesDir, { recursive: true, force: true })
+    }
+  })
+})
