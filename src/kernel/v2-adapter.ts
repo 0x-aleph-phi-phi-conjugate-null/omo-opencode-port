@@ -680,6 +680,7 @@ export function createV2PluginDef(deps: {
       const promptHandlers = handlersForSlot(composed.registrations, "prompt.admission")
       if (promptHandlers.length > 0) {
         await registerBridgedHook("prompt", async (input) => {
+          if (process.env.OMO_PORT_DEBUG === "1") process.stderr.write(`[omo-hook] prompt hook fired keys=${Object.keys(input).join(",")} sessionID=${String(input["sessionID"] ?? "-")} promptType=${typeof input["prompt"]}\n`)
           const sessionID = typeof input["sessionID"] === "string" ? input["sessionID"] : ""
           const promptRec = asRecord(input["prompt"])
           const originalText = typeof promptRec["text"] === "string" ? promptRec["text"] : ""

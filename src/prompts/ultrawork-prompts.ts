@@ -4,11 +4,17 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-// (1) staged copy: <pkg>/assets/prompts/ultrawork (= ../../assets/... from src/prompts)
-const STAGED_DIR = join(HERE, "../../assets/prompts/ultrawork")
-// (2) repo source: <packages>/prompts-core/prompts/ultrawork (= ../../../prompts-core/... from src/prompts).
-// The literal ../../../../prompts-core/... layout is also tried for nested checkouts.
+// Staged copy candidates for both layouts:
+// - dev: src/prompts/ -> ../../assets/prompts/ultrawork
+// - bundle: dist/ -> ../assets/prompts/ultrawork
+const STAGED_DIRS = [
+  join(HERE, "../assets/prompts/ultrawork"),
+  join(HERE, "../../assets/prompts/ultrawork"),
+]
+const STAGED_DIR = STAGED_DIRS.find((dir) => existsSync(dir)) ?? STAGED_DIRS[0]!
+// Repo source candidates (dev src/prompts and bundle dist layouts).
 const REPO_SOURCE_DIRS = [
+  join(HERE, "../../prompts-core/prompts/ultrawork"),
   join(HERE, "../../../prompts-core/prompts/ultrawork"),
   join(HERE, "../../../../prompts-core/prompts/ultrawork"),
 ]

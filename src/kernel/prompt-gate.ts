@@ -55,6 +55,7 @@ export class PromptGate implements PromptGatePort {
         return { status: "skipped-active", restored: true }
       }
       if (markerKey) this.seenMarkers.add(markerKey)
+      if (process.env.OMO_PORT_DEBUG === "1") process.stderr.write(`[omo-gate] dispatch session=${input.sessionID} marker=${input.marker ?? "-"} len=${input.text.length}\n`)
       await this.client.session.promptAsync({
         path: { id: input.sessionID },
         body: {
