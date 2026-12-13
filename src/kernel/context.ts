@@ -57,7 +57,12 @@ export function createFeatureContext(deps: ComposerDeps): ComposedContext {
     forFeature(feature) {
       let config: unknown = {}
       const schema = feature.configSchema
-      const raw = ((deps.durableConfig ?? {}) as Record<string, unknown>)[feature.name] ?? {}
+      const durable = (deps.durableConfig ?? {}) as Record<string, unknown>
+      const top = durable[feature.name]
+      const block = isConfigRecord(durable["opencode"]) ? durable["opencode"] : isConfigRecord(durable["[opencode]"]) ? durable["[opencode]"] : undefined
+      const fromBlock = block?.[feature.name]
+      const topIsEmptyRecord = isConfigRecord(top) && Object.keys(top).length === 0
+      const raw = (top === undefined || topIsEmptyRecord) && fromBlock !== undefined ? fromBlock : (top ?? fromBlock ?? {})
       try {
         config = schema ? schema.parse(raw) : raw
       } catch {
@@ -81,3 +86,7 @@ export function createFeatureContext(deps: ComposerDeps): ComposedContext {
 }
 
 export function gateOf(g: PromptGate): PromptGate { return g }
+
+function isConfigRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}

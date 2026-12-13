@@ -7,8 +7,9 @@ import { createRegistry, allMicroFeatures } from "../src/index.ts"
 // device-bootstrap, cold-wake, desktop-toolkit, browser-bridge, relay,
 // remote-sessions), plus lane-runtime and term-gateway (W1), dori-lanes
 // (W2), dori-gate and dori-watchers (W3), dori-messenger (W4),
-// mesh-pairing (W5), and remote-exec, fleet, bunshin, and mesh-vault (W6).
-// Registry names must equal this list exactly.
+// mesh-pairing (W5), remote-exec, fleet, bunshin, and mesh-vault (W6), and
+// monitor (census ban lifted for monitor only by the TRUE-completeness
+// directive; btw stays banned). Registry names must equal this list exactly.
 const EXPECTED_MICROLITHS = [
   "account",
   "boulder",
@@ -38,6 +39,7 @@ const EXPECTED_MICROLITHS = [
   "memory",
   "mesh-pairing",
   "mesh-vault",
+  "monitor",
   "multi-account",
   "openclaw",
   "orchestration",
@@ -63,7 +65,8 @@ const EXPECTED_MICROLITHS = [
 // remote-sessions 5, cold-wake 2, device-bootstrap 2,
 // device-relay-protocol 1, relay 3, lane-runtime 3, term-gateway 5,
 // dori-lanes 6, dori-gate 5, dori-watchers 7, dori-messenger 3,
-// mesh-pairing 3, remote-exec 10, fleet 3, bunshin 4, mesh-vault 4).
+// mesh-pairing 3, remote-exec 10, fleet 3, bunshin 4, mesh-vault 4,
+// monitor 4).
 const EXPECTED_TOOLS = [
   "account_profiles",
   "account_status",
@@ -160,6 +163,10 @@ const EXPECTED_TOOLS = [
   "messenger_send",
   "messenger_status",
   "messenger_transcribe",
+  "monitor_list",
+  "monitor_output",
+  "monitor_start",
+  "monitor_stop",
   "net_close",
   "net_connect",
   "net_forward",
@@ -309,12 +316,13 @@ const EXPECTED_SKILLS = [
 // Residual bans only. Legacy Senpi tool spellings stay banned as TOOL names;
 // the bare desktop_toolkit / browser_bridge_* names are the legitimate
 // tools of the new microliths and are intentionally not matched. Monitor
-// and btw-side remain excluded surfaces in every registration category.
+// was unbanned deliberately (TRUE-completeness directive, monitor only);
+// btw-side remains an excluded surface in every registration category.
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
-const FORBIDDEN_REMAINING = /^monitor($|_)|btw-side|btw_side|^btw$/
+const FORBIDDEN_REMAINING = /btw-side|btw_side|^btw$/
 
 describe("registration census", () => {
-  test("#given full registry #when census #then exactly the 46 allowlisted microliths", () => {
+  test("#given full registry #when census #then exactly the 47 allowlisted microliths", () => {
     const registry = createRegistry()
     const c = registry.census()
     expect(c.features).toHaveLength(allMicroFeatures().length)
@@ -349,7 +357,7 @@ describe("registration census", () => {
     expect([...c.skills].sort()).toEqual([...EXPECTED_SKILLS].sort())
   })
 
-  test("#then no legacy Senpi tool spellings and no monitor/btw-side names anywhere", () => {
+  test("#then no legacy Senpi tool spellings and no btw-side names anywhere", () => {
     const c = createRegistry().census()
     for (const tool of c.tools) {
       expect(tool).not.toMatch(LEGACY_TOOL_NAME)

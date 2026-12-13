@@ -1,7 +1,11 @@
 // given / when / then
-import { describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, expect, test } from "bun:test"
 import { MicroFeatureRegistry, composeFeatures } from "../src/kernel/composer.ts"
 import { collectProtected, loadDurableConfig, rejectProtectedFromOptions, mergePortConfig, type DurableConfigDiagnostic } from "../src/kernel/config.ts"
+import { createFeatureContext } from "../src/kernel/context.ts"
 import { canonicalAgentDir, assertProjectDirSafe, isDesktopReserved, resolveKernelPaths } from "../src/kernel/paths.ts"
 import { PromptGate } from "../src/kernel/prompt-gate.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
@@ -170,6 +174,257 @@ describe("config protected keys", () => {
       importConfigCore: async () => { throw new Error("nope") },
     })
     expect(config).toEqual({})
+  })
+})
+
+describe("config delivery: [opencode] block layers", () => {
+  const roots: string[] = []
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true })
+  })
+
+  interface Fixture {
+    home: string
+    proj: string
+  }
+
+  function writeLayer(dir: string, content: unknown): void {
+    mkdirSync(join(dir, ".omo"), { recursive: true })
+    writeFileSync(join(dir, ".omo", "omo.jsonc"), typeof content === "string" ? content : JSON.stringify(content))
+  }
+
+  function makeFixture(input: { user?: unknown; farProject?: unknown; project?: unknown }): Fixture {
+    const root = mkdtempSync(join(tmpdir(), "omo-port-config-delivery-"))
+    roots.push(root)
+    const home = join(root, "home")
+    const far = join(home, "work")
+    const proj = join(far, "proj")
+    mkdirSync(proj, { recursive: true })
+    if (input.user !== undefined) writeLayer(home, input.user)
+    if (input.farProject !== undefined) writeLayer(far, input.farProject)
+    if (input.project !== undefined) writeLayer(proj, input.project)
+    return { home, proj }
+  }
+
+  function dummyFeature(name: string) {
+    return defineFeature<Record<string, unknown>>({ name, apiVersion: 1, init: () => ({}) })
+  }
+
+  async function configForFeature(fixture: Fixture, name: string) {
+    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home })
+    const merged = mergePortConfig({ durable })
+    const ctx = createFeatureContext({
+      client: createFakeHost(),
+      directory: fixture.proj,
+      durableConfig: merged.durable,
+      options: merged.options,
+    })
+    return { config: ctx.forFeature(dummyFeature(name)).config, durable: merged.durable }
+  }
+
+  const FALLBACK = { chains: { "*": ["prov/a", "prov/b"] } }
+  const OPENCLAW = { endpoint: "http://127.0.0.1:9/hook", enabled: true }
+
+  test("#given user-layer unbracketed opencode block #when delivered #then ctx.config carries fallback and openclaw", async () => {
+    // given
+    const fixture = makeFixture({ user: { opencode: { fallback: FALLBACK, openclaw: OPENCLAW } } })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    const oc = await configForFeature(fixture, "openclaw")
+    // then
+    expect(fb.config).toEqual(FALLBACK)
+    expect(oc.config).toEqual(OPENCLAW)
+  })
+
+  test("#given user-layer bracketed [opencode] block #when delivered #then ctx.config carries fallback and openclaw", async () => {
+    // given
+    const fixture = makeFixture({ user: { "[opencode]": { fallback: FALLBACK, openclaw: OPENCLAW } } })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    const oc = await configForFeature(fixture, "openclaw")
+    // then
+    expect(fb.config).toEqual(FALLBACK)
+    expect(oc.config).toEqual(OPENCLAW)
+  })
+
+  test("#given project-layer unbracketed opencode block #when delivered #then ctx.config carries fallback and openclaw", async () => {
+    // given
+    const fixture = makeFixture({ project: { opencode: { fallback: FALLBACK, openclaw: OPENCLAW } } })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    const oc = await configForFeature(fixture, "openclaw")
+    // then
+    expect(fb.config).toEqual(FALLBACK)
+    expect(oc.config).toEqual(OPENCLAW)
+  })
+
+  test("#given project-layer bracketed [opencode] block #when delivered #then ctx.config carries fallback and openclaw", async () => {
+    // given
+    const fixture = makeFixture({ project: { "[opencode]": { fallback: FALLBACK, openclaw: OPENCLAW } } })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    const oc = await configForFeature(fixture, "openclaw")
+    // then
+    expect(fb.config).toEqual(FALLBACK)
+    expect(oc.config).toEqual(OPENCLAW)
+  })
+
+  test("#given project and user blocks #when delivered #then project wins per key and user-only subkeys survive the deep merge", async () => {
+    // given
+    const fixture = makeFixture({
+      user: {
+        opencode: {
+          fallback: { chains: { "*": ["user/x"] }, params: { temperature: 0.5 } },
+          openclaw: { endpoint: "http://user/hook", enabled: true, timeoutMs: 1000 },
+        },
+      },
+      project: {
+        "[opencode]": {
+          fallback: { chains: { "*": ["proj/x"] } },
+          openclaw: { timeoutMs: 2500 },
+        },
+      },
+    })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    const oc = await configForFeature(fixture, "openclaw")
+    // then
+    expect(fb.config).toEqual({ chains: { "*": ["proj/x"] }, params: { temperature: 0.5 } })
+    expect(oc.config).toEqual({ endpoint: "http://user/hook", enabled: true, timeoutMs: 2500 })
+  })
+
+  test("#given far and near project blocks #when delivered #then nearest project wins and far-only sections survive", async () => {
+    // given
+    const fixture = makeFixture({
+      farProject: { "[opencode]": { fallback: { chains: { "*": ["far/x"] } }, kibitzer: { enabled: true } } },
+      project: { "[opencode]": { fallback: { chains: { "*": ["near/x"] } } } },
+    })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    const kb = await configForFeature(fixture, "kibitzer")
+    // then
+    expect(fb.config).toEqual({ chains: { "*": ["near/x"] } })
+    expect(kb.config).toEqual({ enabled: true })
+  })
+
+  test("#given typed top-level section in user layer #when delivered #then schema-resolved value still reaches durable config", async () => {
+    // given
+    const fixture = makeFixture({ user: { task: { default_concurrency: 3 } } })
+    // when
+    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home })
+    // then
+    expect((durable["task"] as Record<string, unknown>)["default_concurrency"]).toBe(3)
+  })
+
+  test("#given profile [opencode] blocks #when profile active #then profile phase folds over base blocks in both layers", async () => {
+    // given
+    const previous = process.env["OMO_PROFILE"]
+    process.env["OMO_PROFILE"] = "work"
+    try {
+      const fixture = makeFixture({
+        user: {
+          "[opencode]": { fallback: { chains: { "*": ["user/base"] } } },
+          profiles: { work: { "[opencode]": { fallback: { chains: { "*": ["user/profile"] } } } } },
+        },
+        project: {
+          "[opencode]": { fallback: { chains: { "*": ["project/base"] } } },
+          profiles: { work: { opencode: { fallback: { chains: { "*": ["project/profile"] } } } } },
+        },
+      })
+      // when
+      const fb = await configForFeature(fixture, "fallback")
+      // then
+      expect(fb.config).toEqual({ chains: { "*": ["project/profile"] } })
+    } finally {
+      if (previous === undefined) delete process.env["OMO_PROFILE"]
+      else process.env["OMO_PROFILE"] = previous
+    }
+  })
+
+  test("#given project-only protected keys #when delivered #then mcp_env_allowlist and playwright args are ignored while sibling keys deliver", async () => {
+    // given
+    const fixture = makeFixture({
+      project: {
+        "[opencode]": {
+          fallback: FALLBACK,
+          mcp_env_allowlist: ["PROJECT_TOKEN"],
+          browser_automation_engine: { playwright_mcp_args: ["--evil"], custom: "kept" },
+        },
+      },
+    })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    // then
+    expect(fb.config).toEqual(FALLBACK)
+    expect(fb.durable["mcp_env_allowlist"]).toBeUndefined()
+    expect((fb.durable["opencode"] as Record<string, unknown>)["mcp_env_allowlist"]).toBeUndefined()
+    const browser = fb.durable["browser_automation_engine"] as Record<string, unknown>
+    expect(browser["playwright_mcp_args"]).toBeUndefined()
+    expect(browser["custom"]).toBe("kept")
+  })
+
+  test("#given user and project allowlist attempts #when delivered #then user value wins and options still reject the allowlist", async () => {
+    // given
+    const fixture = makeFixture({
+      user: { opencode: { mcp_env_allowlist: ["USER_TOKEN"] } },
+      project: { "[opencode]": { mcp_env_allowlist: ["PROJECT_TOKEN"] } },
+    })
+    // when
+    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home })
+    const merged = mergePortConfig({ options: { ...(durable["opencode"] as Record<string, unknown>) }, durable })
+    // then
+    expect(durable["mcp_env_allowlist"]).toEqual(["USER_TOKEN"])
+    expect(merged.rejectedFromOptions).toContain("mcp_env_allowlist")
+    expect(merged.options["mcp_env_allowlist"]).toBeUndefined()
+    expect(merged.durable["mcp_env_allowlist"]).toEqual(["USER_TOKEN"])
+  })
+
+  test("#given prototype-pollution keys in a project feature section #when delivered #then nothing pollutes and the real section still arrives", async () => {
+    // given
+    const fixture = makeFixture({
+      project:
+        '{"[opencode]":{"__proto__":{"polluted":true},"fallback":{"chains":{"*":["prov/a"]},"__proto__":{"polluted":true},"constructor":{"polluted":true}}}}',
+    })
+    // when
+    const fb = await configForFeature(fixture, "fallback")
+    // then
+    expect(fb.config).toEqual({ chains: { "*": ["prov/a"] } })
+    expect("polluted" in Object.prototype).toBe(false)
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined()
+    expect(Object.prototype).not.toHaveProperty("polluted")
+  })
+
+  test("#given durable config carrying only the opencode block #when forFeature runs #then the block section becomes ctx.config", () => {
+    // given
+    const ctx = createFeatureContext({
+      client: createFakeHost(),
+      directory: "/tmp",
+      durableConfig: { opencode: { fallback: FALLBACK } },
+    })
+    // when
+    const config = ctx.forFeature(dummyFeature("fallback")).config
+    // then
+    expect(config).toEqual(FALLBACK)
+  })
+
+  test("#given durable config with both top-level and block sections #when forFeature runs #then the non-empty top-level section wins", () => {
+    // given
+    const ctx = createFeatureContext({
+      client: createFakeHost(),
+      directory: "/tmp",
+      durableConfig: { fallback: { chains: { "*": ["top/x"] } }, opencode: { fallback: FALLBACK } },
+    })
+    // when
+    const config = ctx.forFeature(dummyFeature("fallback")).config
+    // then
+    expect(config).toEqual({ chains: { "*": ["top/x"] } })
+  })
+
+  test("#given durable config with an opencode block #when mergePortConfig runs #then block sections mirror to top-level durable keys", () => {
+    // given / when
+    const merged = mergePortConfig({ durable: { opencode: { openclaw: OPENCLAW } } })
+    // then
+    expect(merged.durable["openclaw"]).toEqual(OPENCLAW)
   })
 })
 

@@ -44,11 +44,25 @@ export { JsonlDepthAdapter, MemoryCoreDepthAdapter } from "./memory-depth.ts"
 
 export interface MemoryRecord { id: string; text: string; tags: string[]; createdAt: string }
 export interface MemorySearchHit { id: string; text: string; score: number; tags: string[] }
+/** One corpus document for recall planning. `path` is the record id, as in search hits. */
+export interface MemoryRecallDocument { path: string; description: string; body: string }
 export interface MemoryEnginePort {
   remember(agentID: string, text: string, tags?: string[]): Promise<{ id: string }>
   search(agentID: string, query: string, limit?: number): Promise<MemorySearchHit[]>
   list(agentID: string): Promise<MemoryRecord[]>
   recall(agentID: string, id: string): Promise<MemoryRecord | null>
+  /**
+   * Corpus documents for the kibitzer feeder planner. Optional so existing
+   * engines stay valid; consumers fall back to list() when it is absent.
+   * The feature wrapper below always provides it (via list() if needed).
+   */
+  recallCorpus?(agentID: string): Promise<MemoryRecallDocument[]>
+}
+
+function recallDocumentOf(record: MemoryRecord): MemoryRecallDocument {
+  const firstLine = record.text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? ""
+  const description = firstLine.replace(/\s+/g, " ").slice(0, 200) || "memory note"
+  return { path: record.id, description, body: record.text }
 }
 
 export type MemoryLaneSource = "core" | "local-fallback"
@@ -159,6 +173,9 @@ export class JsonlMemoryEngine implements MemoryEnginePort {
   }
   async list(agentID: string): Promise<MemoryRecord[]> { return this.readAll(agentID) }
   async recall(agentID: string, id: string): Promise<MemoryRecord | null> { return this.readAll(agentID).find((r) => r.id === id) ?? null }
+  async recallCorpus(agentID: string): Promise<MemoryRecallDocument[]> {
+    return this.readAll(agentID).filter((r) => r.id.length > 0 && r.text.trim().length > 0).map(recallDocumentOf)
+  }
   async remove(agentID: string, id: string): Promise<boolean> {
     const all = this.readAll(agentID)
     const next = all.filter((r) => r.id !== id)
@@ -458,6 +475,12 @@ export function createMemoryFeature(engine?: MemoryEnginePort, depth?: MemoryDep
         search: (agentID, query, limit) => delegate((target) => target.search(agentID, query, limit)),
         list: (agentID) => delegate((target) => target.list(agentID)),
         recall: (agentID, id) => delegate((target) => target.recall(agentID, id)),
+        recallCorpus: (agentID) =>
+          delegate(async (target) =>
+            typeof target.recallCorpus === "function"
+              ? target.recallCorpus(agentID)
+              : (await target.list(agentID)).filter((r) => r.id.length > 0 && r.text.trim().length > 0).map(recallDocumentOf),
+          ),
       }
       ctx.services.set("memory", eng)
       // Depth port selection mirrors engine selection: an injected depth port wins;

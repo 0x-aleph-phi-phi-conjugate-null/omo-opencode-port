@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { createServer } from "node:http"
-import { createFallbackFeature, createIsolationFeature, nextModel, type SwitchModelInput } from "../src/features/fallback-isolation.ts"
+import { createFallbackFeature, createHostModelSwitcher, createIsolationFeature, createV2ModelSwitcher, nextModel, type FallbackConfig, type SwitchModelInput } from "../src/features/fallback-isolation.ts"
 import { createOpenclawFeature, createTmuxFeature } from "../src/features/tmux-openclaw.ts"
+import { clientFromV2 } from "../src/kernel/v2-adapter.ts"
 import type { FeatureContext, Registration } from "../src/kernel/micro-feature.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
 
@@ -9,9 +10,9 @@ interface ToolDef { description: string; args: Record<string, unknown>; execute(
 type EventHandler = (input: unknown) => Promise<unknown>
 const toolCtx = { sessionID: "ses-test" }
 
-function makeCtx<C>(config: C, services: Map<string, unknown> = new Map()): FeatureContext<C> {
+function makeCtx<C>(config: C, services: Map<string, unknown> = new Map(), options: Record<string, unknown> = {}, logs: string[] = []): FeatureContext<C> {
   return {
-    log: () => {}, location: { directory: "/tmp/project", worktree: "/tmp/project" }, options: {}, config,
+    log: (msg: string) => { logs.push(msg) }, location: { directory: "/tmp/project", worktree: "/tmp/project" }, options, config,
     client: createFakeHost(),
     storage: { async get() { return undefined }, async set() {}, async delete() {} },
     paths: { agentDir: "/tmp/agent", dataDir: "/tmp/data", projectDir: "/tmp/project" },
@@ -28,6 +29,10 @@ function eventHandlerOf(reg: Registration): EventHandler {
   const handler = reg.hooks?.find((h) => h.slot === "event")?.handler
   if (!handler) throw new Error("missing event hook")
   return handler as unknown as EventHandler
+}
+type ParamsHandler = (input: unknown, output: unknown) => Promise<unknown>
+function paramsHandlerOf(reg: Registration): ParamsHandler | undefined {
+  return reg.hooks?.find((h) => h.slot === "request.context.params")?.handler as ParamsHandler | undefined
 }
 
 describe("#given tmux with injected probe reporting unavailable", () => {
@@ -278,6 +283,328 @@ describe("#given fallback event hook on session.error", () => {
     await handler({ event: { type: "session.error", properties: { providerID: "anthropic", modelID: "model-b" } } })
     // then
     expect(services.get("fallback.switches")).toEqual([])
+  })
+})
+
+describe("#given fallback event hook on live V2 failure shapes", () => {
+  // Fixtures mirror the shapes observed on the V2.5.1 event stream during a
+  // provider.auth failure: step.started carries the model, step.failed and
+  // execution.failed carry only {sessionID, assistantMessageID?, error}, and
+  // no "session.error" / "properties" shape exists on V2.
+  const liveSessionID = "ses-live-1"
+  const stepStarted = {
+    event: {
+      id: "evt-step-started", created: 1, type: "session.step.started",
+      data: {
+        sessionID: liveSessionID, agent: "build",
+        model: { id: "deepseek-v4.1-flash-free", providerID: "opencode", variant: "default" },
+        assistantMessageID: "msg-step-1", started: 1,
+      },
+    },
+  }
+  const stepFailed = {
+    event: {
+      id: "evt-step-failed", created: 2, type: "session.step.failed",
+      data: {
+        sessionID: liveSessionID, assistantMessageID: "msg-step-1",
+        error: { type: "provider.auth", message: "This API key has expired.", status: 401 },
+      },
+    },
+  }
+  const executionFailed = {
+    event: {
+      id: "evt-execution-failed", created: 3, type: "session.execution.failed",
+      data: {
+        sessionID: liveSessionID,
+        error: { type: "provider.auth", message: "This API key has expired.", status: 401 },
+      },
+    },
+  }
+
+  test("#when V2 step.failed then execution.failed arrive #then exactly one switch to the next chain model is delivered and logged", async () => {
+    // given
+    const calls: SwitchModelInput[] = []
+    const logs: string[] = []
+    const services = new Map<string, unknown>([["model-switcher", { switchModel: async (input: SwitchModelInput) => { calls.push(input) } }]])
+    const reg = await createFallbackFeature().init(
+      makeCtx({ chains: { "*": ["opencode/deepseek-v4.1-flash-free", "openrouter/meta/muse-ember-1.1:free"] } }, services, {}, logs),
+    )
+    const handler = eventHandlerOf(reg)
+    // when
+    await handler(stepStarted)
+    await handler(stepFailed)
+    await handler(executionFailed)
+    // then
+    expect(calls).toEqual([{
+      providerID: "opencode", fromModelID: "deepseek-v4.1-flash-free",
+      toModelID: "openrouter/meta/muse-ember-1.1:free", sessionID: liveSessionID, agent: "build",
+    }])
+    expect(services.get("fallback.switches")).toHaveLength(1)
+    expect(logs.join("\n")).toContain("[fallback] model switched")
+    expect(logs.join("\n")).toContain("to=openrouter/meta/muse-ember-1.1:free")
+    expect(logs.join("\n")).toContain("reason=already-switched")
+  })
+
+  test("#when only execution.failed arrives #then the tracked step model drives one switch", async () => {
+    // given
+    const calls: SwitchModelInput[] = []
+    const services = new Map<string, unknown>([["model-switcher", { switchModel: async (input: SwitchModelInput) => { calls.push(input) } }]])
+    const reg = await createFallbackFeature().init(
+      makeCtx({ chains: { "*": ["openrouter/meta/muse-ember-1.1:free"] } }, services),
+    )
+    const handler = eventHandlerOf(reg)
+    // when
+    await handler(stepStarted)
+    await handler(executionFailed)
+    // then
+    expect(calls).toEqual([{
+      providerID: "opencode", fromModelID: "deepseek-v4.1-flash-free",
+      toModelID: "openrouter/meta/muse-ember-1.1:free", sessionID: liveSessionID, agent: "build",
+    }])
+  })
+
+  test("#when execution.failed arrives with no tracked model #then the star chain first entry is the switch target", async () => {
+    // given
+    const calls: SwitchModelInput[] = []
+    const services = new Map<string, unknown>([["model-switcher", { switchModel: async (input: SwitchModelInput) => { calls.push(input) } }]])
+    const reg = await createFallbackFeature().init(
+      makeCtx({ chains: { "*": ["openrouter/meta/muse-ember-1.1:free"] } }, services),
+    )
+    // when
+    await eventHandlerOf(reg)(executionFailed)
+    // then
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.toModelID).toBe("openrouter/meta/muse-ember-1.1:free")
+    expect(calls[0]?.sessionID).toBe(liveSessionID)
+  })
+
+  test("#when a V1 session.error carries data.error.data.providerID #then the tracked model drives the switch", async () => {
+    // given
+    const calls: SwitchModelInput[] = []
+    const services = new Map<string, unknown>([["model-switcher", { switchModel: async (input: SwitchModelInput) => { calls.push(input) } }]])
+    const reg = await createFallbackFeature().init(
+      makeCtx({ chains: { opencode: ["opencode/deepseek-v4.1-flash-free", "openrouter/meta/muse-ember-1.1:free"] } }, services),
+    )
+    const handler = eventHandlerOf(reg)
+    // when
+    await handler(stepStarted)
+    await handler({
+      event: {
+        type: "session.error",
+        data: { sessionID: liveSessionID, error: { name: "ProviderAuthError", data: { providerID: "opencode", message: "expired" } } },
+      },
+    })
+    // then
+    expect(calls).toEqual([{
+      providerID: "opencode", fromModelID: "deepseek-v4.1-flash-free",
+      toModelID: "openrouter/meta/muse-ember-1.1:free", sessionID: liveSessionID, agent: "build",
+    }])
+  })
+
+  test("#when no chain is configured #then no switch is recorded and the skip is logged with the config placement hint", async () => {
+    // given
+    const logs: string[] = []
+    const services = new Map<string, unknown>()
+    const reg = await createFallbackFeature().init(makeCtx({}, services, {}, logs))
+    const handler = eventHandlerOf(reg)
+    // when
+    await handler(stepStarted)
+    await handler(stepFailed)
+    // then
+    expect(services.get("fallback.switches")).toEqual([])
+    expect(logs.join("\n")).toContain("reason=no-chain")
+    expect(logs.join("\n")).toContain("[opencode]")
+    expect(logs.join("\n")).toContain("no chains configured")
+  })
+
+  test("#when the tracked model is the last chain entry #then a live-shaped failure records no switch and logs chain-exhausted", async () => {
+    // given
+    const logs: string[] = []
+    const services = new Map<string, unknown>()
+    const reg = await createFallbackFeature().init(
+      makeCtx({ chains: { "*": ["opencode/deepseek-v4.1-flash-free"] } }, services, {}, logs),
+    )
+    const handler = eventHandlerOf(reg)
+    // when
+    await handler(stepStarted)
+    await handler(stepFailed)
+    // then
+    expect(services.get("fallback.switches")).toEqual([])
+    expect(logs.join("\n")).toContain("reason=chain-exhausted")
+  })
+
+  test("#given the V2 switcher #when the chain entry contains slashes in the model id #then switchModel receives the typed model ref split on the first slash", async () => {
+    // given
+    const calls: unknown[] = []
+    const switcher = createV2ModelSwitcher({
+      switchModel: async (input: unknown) => { calls.push(input); return {} },
+    })
+    // when
+    await switcher.switchModel({
+      sessionID: "ses-v2-1", providerID: "opencode",
+      fromModelID: "deepseek-v4.1-flash-free", toModelID: "openrouter/meta/muse-ember-1.1:free",
+    })
+    // then
+    expect(calls).toEqual([{ sessionID: "ses-v2-1", model: { providerID: "openrouter", id: "meta/muse-ember-1.1:free" } }])
+  })
+
+  test("#given the V1 host switcher over the V2 adapter client #when a live-shaped failure fires #then the adapter forwards the typed model to switchModel", async () => {
+    // given
+    const forwarded: unknown[] = []
+    const client = clientFromV2({
+      session: { switchModel: async (input: unknown) => { forwarded.push(input); return {} } },
+    } as never)
+    const services = new Map<string, unknown>([["model-switcher", createHostModelSwitcher(client)]])
+    const reg = await createFallbackFeature().init(
+      makeCtx({ chains: { "*": ["opencode/deepseek-v4.1-flash-free", "openrouter/meta/muse-ember-1.1:free"] } }, services),
+    )
+    const handler = eventHandlerOf(reg)
+    // when
+    await handler(stepStarted)
+    await handler(stepFailed)
+    // then
+    expect(forwarded).toEqual([{ sessionID: liveSessionID, model: { providerID: "openrouter", id: "meta/muse-ember-1.1:free" } }])
+  })
+
+  test("#given the V2 adapter client #when session.update carries a provider/model string #then switchModel receives the typed model split on the first slash", async () => {
+    // given
+    const forwarded: unknown[] = []
+    const client = clientFromV2({
+      session: { switchModel: async (input: unknown) => { forwarded.push(input); return {} } },
+    } as never)
+    // when
+    const update = client.session.update
+    if (!update) throw new Error("client.session.update missing")
+    await update({ path: { id: "ses-1" }, body: { model: "openrouter/meta/muse-ember-1.1:free" } })
+    // then
+    expect(forwarded).toEqual([{ sessionID: "ses-1", model: { providerID: "openrouter", id: "meta/muse-ember-1.1:free" } }])
+  })
+})
+
+describe("#given fallback params config on the request.context.params slot", () => {
+  test("#when params are configured and an anthropic request arrives in V2 shape #then typed generation fields and anthropic effort/thinking land in output.options", async () => {
+    // given
+    const reg = await createFallbackFeature().init(makeCtx<FallbackConfig>({
+      params: {
+        temperature: 0.2, topP: 0.9, topK: 40, maxTokens: 4096, frequencyPenalty: 0.1, seed: 7,
+        stop: ["END"], effort: "high", thinking: { type: "enabled", budgetTokens: 1024 },
+      },
+    }))
+    const handler = paramsHandlerOf(reg)
+    if (!handler) throw new Error("missing params hook")
+    const output: Record<string, unknown> = { options: { temperature: 1, keep: "yes" } }
+    // when
+    await handler(
+      { sessionID: "ses-1", agent: "sisyphus", model: { providerID: "anthropic", id: "claude-sonnet-4-5" } },
+      output,
+    )
+    // then
+    expect(output["options"]).toEqual({
+      temperature: 0.2, topP: 0.9, topK: 40, maxTokens: 4096, frequencyPenalty: 0.1, seed: 7,
+      stop: ["END"], effort: "high", thinking: { type: "enabled", budgetTokens: 1024 }, keep: "yes",
+    })
+  })
+
+  test("#when no params are configured #then no params hook registers at all", async () => {
+    // given / when
+    const reg = await createFallbackFeature().init(makeCtx({ chains: { anthropic: ["model-a", "model-b"] } }))
+    // then
+    expect(paramsHandlerOf(reg)).toBeUndefined()
+    expect(reg.hooks?.map((h) => h.slot)).toEqual(["event"])
+  })
+
+  test("#when the configured providers scope excludes the request model #then output is deep-equal untouched", async () => {
+    // given
+    const reg = await createFallbackFeature().init(makeCtx({
+      params: { temperature: 0.2, effort: "high", providers: ["anthropic"] },
+    }))
+    const handler = paramsHandlerOf(reg)
+    if (!handler) throw new Error("missing params hook")
+    const output: Record<string, unknown> = { options: { temperature: 1 } }
+    const before: Record<string, unknown> = JSON.parse(JSON.stringify(output)) as Record<string, unknown>
+    // when
+    await handler(
+      { sessionID: "ses-1", agent: "sisyphus", model: { providerID: "openai", id: "gpt-5" } },
+      output,
+    )
+    // then
+    expect(output).toEqual(before)
+  })
+
+  test("#when effort is configured for an openai request #then only the typed reasoningEffort native key lands, never anthropic effort/thinking", async () => {
+    // given
+    const reg = await createFallbackFeature().init(makeCtx<FallbackConfig>({
+      params: { effort: "high", thinking: { type: "enabled", budgetTokens: 512 } },
+    }))
+    const handler = paramsHandlerOf(reg)
+    if (!handler) throw new Error("missing params hook")
+    const output: Record<string, unknown> = { options: {} }
+    // when
+    await handler(
+      { sessionID: "ses-1", agent: "sisyphus", model: { providerID: "openai", id: "gpt-5.5" } },
+      output,
+    )
+    // then
+    expect(output["options"]).toEqual({ reasoningEffort: "high" })
+  })
+
+  test("#when effort is configured for a provider with no typed native home #then output is deep-equal untouched", async () => {
+    // given
+    const reg = await createFallbackFeature().init(makeCtx({ params: { effort: "high" } }))
+    const handler = paramsHandlerOf(reg)
+    if (!handler) throw new Error("missing params hook")
+    const output: Record<string, unknown> = { options: { keep: 1 } }
+    // when
+    await handler(
+      { sessionID: "ses-1", agent: "sisyphus", model: { providerID: "acme", id: "acme-1" } },
+      output,
+    )
+    // then
+    expect(output).toEqual({ options: { keep: 1 } })
+  })
+
+  test("#when a V1 chat.params request arrives #then portable fields land top-level (maxTokens as maxOutputTokens) and effort lands in the options bag", async () => {
+    // given
+    const reg = await createFallbackFeature().init(makeCtx({
+      params: { temperature: 0.3, topP: 0.8, maxTokens: 2048, effort: "low" },
+    }))
+    const handler = paramsHandlerOf(reg)
+    if (!handler) throw new Error("missing params hook")
+    const output: Record<string, unknown> = {
+      temperature: 1, topP: 1, topK: 10, maxOutputTokens: undefined, options: {},
+    }
+    // when
+    await handler(
+      {
+        sessionID: "ses-1", agent: "sisyphus",
+        model: { providerID: "anthropic", id: "claude-opus-4-7" },
+        provider: { info: { id: "anthropic" }, options: {} },
+      },
+      output,
+    )
+    // then
+    expect(output["temperature"]).toBe(0.3)
+    expect(output["topP"]).toBe(0.8)
+    expect(output["topK"]).toBe(10)
+    expect(output["maxOutputTokens"]).toBe(2048)
+    expect(output["options"]).toEqual({ effort: "low" })
+  })
+
+  test("#when params come only from the plugin options fallback section #then they still apply", async () => {
+    // given
+    const reg = await createFallbackFeature().init(
+      makeCtx({}, new Map(), { fallback: { params: { temperature: 0.4 } } }),
+    )
+    const handler = paramsHandlerOf(reg)
+    if (!handler) throw new Error("missing params hook")
+    const output: Record<string, unknown> = { options: { temperature: 1 } }
+    // when
+    await handler(
+      { sessionID: "ses-1", agent: "sisyphus", model: { providerID: "anthropic", id: "claude-sonnet-4-5" } },
+      output,
+    )
+    // then
+    expect(output["options"]).toEqual({ temperature: 0.4 })
   })
 })
 

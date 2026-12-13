@@ -239,7 +239,7 @@ describe("fallback model-switcher real registration", () => {
     expect(logs.join("\n")).toContain("model switch not delivered")
   })
 
-  test("#given the V2 switcher over a fake ctx.session.switchModel #when switchModel runs #then it receives sessionID and modelID", async () => {
+  test("#given the V2 switcher over a fake ctx.session.switchModel #when switchModel runs #then it receives sessionID and the typed model ref", async () => {
     // given
     const calls: unknown[] = []
     const switcher = createV2ModelSwitcher({
@@ -252,8 +252,8 @@ describe("fallback model-switcher real registration", () => {
       fromModelID: "model-a",
       toModelID: "model-b",
     })
-    // then
-    expect(calls).toEqual([{ sessionID: "ses-v2-1", modelID: "model-b" }])
+    // then (SessionSwitchModelInput {sessionID, model:{id,providerID}})
+    expect(calls).toEqual([{ sessionID: "ses-v2-1", model: { providerID: "anthropic", id: "model-b" } }])
   })
 
   test("#given the V2 switcher with no session #when switchModel runs #then it throws honestly instead of fake-passing", async () => {

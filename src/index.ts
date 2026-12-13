@@ -34,6 +34,7 @@ import {
   createFleetFeature,
   createBunshinFeature,
   createMeshVaultFeature,
+  createMonitorFeature,
   createLspFeature,
   createMemoryFeature,
   createMultiAccountFeature,
@@ -113,6 +114,7 @@ export function allMicroFeatures(): MicroFeature[] {
     rec(createFleetFeature()),
     rec(createBunshinFeature()),
     rec(createMeshVaultFeature()),
+    rec(createMonitorFeature()),
   ]
 }
 

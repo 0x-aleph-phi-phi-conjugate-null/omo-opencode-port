@@ -166,7 +166,14 @@ describe("kibitzer microlith", () => {
       const again = await toolOf(reg, "kibitzer_drain").execute({ sessionID: "child-1" }, baseCtx())
       // then
       expect(enqueued).toEqual({ enqueued: true, sessionID: "child-1", pending: 1 })
-      expect(status).toEqual({ enabled: true, queued: 1, sessions: 1 })
+      // Additive feeder status field (kibitzer-feeder lane): no judge is
+      // registered in this setup, so the feeder reports itself dormant.
+      expect(status).toEqual({
+        enabled: true,
+        queued: 1,
+        sessions: 1,
+        feeder: { active: false, dormantReason: "generate-text-unavailable", wakesOffered: 0, wakesAccepted: 0 },
+      })
       expect(drained).toEqual([{ sessionID: "child-1", text: "check the logs" }])
       expect(again).toEqual([])
     })
@@ -196,6 +203,30 @@ describe("kibitzer microlith", () => {
       // then
       expect(partTexts(first)).toContain("check the logs")
       expect(partTexts(second)).not.toContain("check the logs")
+    })
+
+    it("#then re-enqueues only the undelivered tail when appending fails partway", async () => {
+      // given
+      const reg = await initKibitzer(enabledInput)
+      await toolOf(reg, "kibitzer_enqueue").execute({ sessionID: "child-1", text: "first hint" }, baseCtx())
+      await toolOf(reg, "kibitzer_enqueue").execute({ sessionID: "child-1", text: "second hint" }, baseCtx())
+      const hook = hookOf(reg, "request.context.messages")
+      const parts: Array<{ type: string; text: string }> = [{ type: "text", text: "working" }]
+      const realPush = parts.push.bind(parts)
+      let pushes = 0
+      const writableParts = parts as unknown as Record<string, unknown>
+      writableParts["push"] = (...items: Array<{ type: string; text: string }>) => {
+        pushes += 1
+        if (pushes > 1) throw new Error("append boom")
+        return realPush(...items)
+      }
+      const failing = { messages: [{ parts }] }
+      // when
+      await hook({ sessionID: "child-1" }, failing)
+      const drained = await toolOf(reg, "kibitzer_drain").execute({ sessionID: "child-1" }, baseCtx())
+      // then (first delivered to output, second re-enqueued undelivered)
+      expect(partTexts(failing)).toContain("first hint")
+      expect(drained).toEqual([{ sessionID: "child-1", text: "second hint" }])
     })
 
     it("#then drops held nudges on compaction", async () => {

@@ -21,7 +21,10 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ToolContext, V1ToolDefinition } from "../kernel/host-types.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { canonicalAgentDir } from "../kernel/paths.ts"
-import type { MemoryEnginePort } from "./memory.ts"
+import { createKibitzerFeeder, toolArgsTextOf, type KibitzerFeeder } from "./kibitzer-feeder.ts"
+import type { MemoryEnginePort, MemoryRecallDocument, MemoryRecord } from "./memory.ts"
+
+export type { KibitzerFeeder, KibitzerFeederStatus } from "./kibitzer-feeder.ts"
 
 export interface KibitzerNudge {
   sessionID: string
@@ -63,10 +66,24 @@ export const KIBITZER_TOOL_NAMES = [
   "kibitzer_nudge",
 ] as const
 
+/** Memory engine surface the feeder and the read tools need; list/recallCorpus optional. */
+export interface KibitzerMemoryEngineLike extends Pick<MemoryEnginePort, "search"> {
+  list?: MemoryEnginePort["list"]
+  recallCorpus?: NonNullable<MemoryEnginePort["recallCorpus"]>
+}
+
 export interface KibitzerFeatureDeps {
   queue?: KibitzerQueue
-  /** Engine used by kibitzer_grep / kibitzer_memory_search when present. */
-  memoryEngine?: Pick<MemoryEnginePort, "search">
+  /** Engine used by kibitzer_grep / kibitzer_memory_search and the feeder corpus when present. */
+  memoryEngine?: KibitzerMemoryEngineLike
+  /** Judge for the feeder; wins over the services "generate-text" function. */
+  generateText?: (prompt: string) => Promise<unknown>
+  /** Feeder corpus override; undefined return means recall unavailable (feeder dormant). */
+  recallCorpus?: (agentID: string) => Promise<readonly MemoryRecallDocument[] | undefined>
+  /** Feeder clock for the accepted-wake cooldown (tests inject a fake). */
+  now?: () => number
+  /** Feeder candidates cap (senpi memory.recall.max_items, default 2). */
+  feederMaxItems?: number
   /** Memory agent directory confining kibitzer_read / kibitzer_grep. Defaults to ctx.paths.agentDir. */
   agentDir?: string
   /**
@@ -175,6 +192,14 @@ function parseKibitzerConfig(input: unknown): KibitzerConfig {
   if (input === true) return { enabled: true }
   if (!input || typeof input !== "object") return { enabled: false }
   return { enabled: (input as Record<string, unknown>)["enabled"] === true }
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function inputRecordField(input: unknown, key: string): unknown {
+  return isRecordLike(input) ? input[key] : undefined
 }
 
 function extractSessionID(input: unknown): string | undefined {
@@ -395,21 +420,71 @@ export function createKibitzerFeature(deps?: KibitzerFeatureDeps): MicroFeature<
       ctx.services.set("kibitzer:queue", queue)
       const enabled = (): boolean => isEnabled(ctx)
       const agentDir = (): string => deps?.agentDir ?? ctx.paths?.agentDir ?? canonicalAgentDir()
-      const resolveEngine = (): Pick<MemoryEnginePort, "search"> | undefined => {
+      const resolveEngineFull = (): KibitzerMemoryEngineLike | undefined => {
         if (deps?.memoryEngine && typeof deps.memoryEngine.search === "function") return deps.memoryEngine
         const svc: unknown = ctx.services.get("memory")
-        if (svc && typeof svc === "object" && typeof (svc as { search?: unknown }).search === "function") {
-          return svc as Pick<MemoryEnginePort, "search">
+        if (svc && typeof svc === "object") {
+          const candidate = svc as KibitzerMemoryEngineLike
+          if (
+            typeof candidate.search === "function" ||
+            typeof candidate.list === "function" ||
+            typeof candidate.recallCorpus === "function"
+          ) {
+            return candidate
+          }
         }
         return undefined
       }
+      const resolveEngine = (): Pick<MemoryEnginePort, "search"> | undefined => {
+        const engine = resolveEngineFull()
+        return engine && typeof engine.search === "function" ? engine : undefined
+      }
+      const corpusDocumentOf = (record: MemoryRecord): MemoryRecallDocument => {
+        const firstLine = record.text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? ""
+        return {
+          path: record.id,
+          description: firstLine.replace(/\s+/g, " ").slice(0, 200) || "memory note",
+          body: record.text,
+        }
+      }
+      const resolveCorpus = async (agentID: string): Promise<readonly MemoryRecallDocument[] | undefined> => {
+        if (deps?.recallCorpus) return deps.recallCorpus(agentID)
+        const engine = resolveEngineFull()
+        if (!engine) return undefined
+        if (typeof engine.recallCorpus === "function") return engine.recallCorpus(agentID)
+        if (typeof engine.list === "function") {
+          const records = await engine.list(agentID)
+          return records.filter((r) => r.id.length > 0 && r.text.trim().length > 0).map(corpusDocumentOf)
+        }
+        return undefined
+      }
+      // Feeder: capture hooks below snapshot + offer detached; accepted
+      // judge nudges land in this same queue and drain unchanged.
+      const feeder = createKibitzerFeeder({
+        enqueue: (nudge) => queue.enqueue(nudge),
+        queueCount: (sessionID) => queue.count(sessionID),
+        queueCapPerSession: KIBITZER_QUEUE_CAP_PER_SESSION,
+        isEnabled: enabled,
+        ...(deps?.generateText ? { generateText: deps.generateText } : {}),
+        resolveGenerateText: () => ctx.services.get("generate-text"),
+        resolveCorpus,
+        fetchMessages: async (sessionID) => {
+          const messages = ctx.client?.session?.messages
+          if (typeof messages !== "function") throw new Error("host client has no session.messages")
+          return messages({ path: { id: sessionID } })
+        },
+        ...(deps?.now ? { now: deps.now } : {}),
+        ...(deps?.feederMaxItems !== undefined ? { maxItems: deps.feederMaxItems } : {}),
+        log: (msg, meta) => ctx.log(msg, meta),
+      })
+      ctx.services.set("kibitzer:feeder", feeder)
       const tools: Record<string, V1ToolDefinition> = {
         kibitzer_status: {
           description: "Report kibitzer gate state and held nudge counts.",
           args: { type: "object", properties: {} },
           async execute() {
             if (!enabled()) return disabled()
-            return { enabled: true, queued: queue.count(), sessions: queue.sessionCount() }
+            return { enabled: true, queued: queue.count(), sessions: queue.sessionCount(), feeder: feeder.status() }
           },
         },
         kibitzer_enqueue: {
@@ -584,9 +659,113 @@ export function createKibitzerFeature(deps?: KibitzerFeatureDeps): MicroFeature<
           },
         },
       }
+      const hookTextOf = (input: unknown, output: unknown): string | undefined => {
+        const collect = (parts: unknown): string[] => {
+          if (!Array.isArray(parts)) return []
+          const texts: string[] = []
+          for (const part of parts) {
+            if (typeof part === "string") texts.push(part)
+            else if (part && typeof part === "object") {
+              const text = (part as Record<string, unknown>)["text"]
+              if (typeof text === "string") texts.push(text)
+            }
+          }
+          return texts
+        }
+        const fromOutput = isRecordLike(output) ? collect(isRecordLike(output["message"]) ? output["message"]["parts"] : output["parts"]) : []
+        const fromInput = isRecordLike(input) ? collect(input["parts"]) : []
+        const texts = fromOutput.length > 0 ? fromOutput : fromInput
+        const joined = texts.join("\n").trim()
+        return joined.length > 0 ? joined : undefined
+      }
+      const hookAgentOf = (input: unknown): string | undefined => {
+        if (!isRecordLike(input)) return undefined
+        const agent = input["agent"]
+        return typeof agent === "string" && agent.trim().length > 0 ? agent.trim() : undefined
+      }
+      const kickCapture = (run: () => Promise<unknown>): void => {
+        try {
+          void run().catch((error: unknown) => {
+            ctx.log("kibitzer feeder capture failed", { error: error instanceof Error ? error.message : String(error) })
+          })
+        } catch (error: unknown) {
+          ctx.log("kibitzer feeder capture failed", { error: error instanceof Error ? error.message : String(error) })
+        }
+      }
       return {
         tools,
         hooks: [
+          {
+            // Capture + offer only, detached: never blocks the host turn.
+            slot: "prompt.admission",
+            mode: "open",
+            handler(input: unknown, output: unknown) {
+              if (!enabled()) return
+              const sessionID = extractSessionID(input)
+              if (!sessionID) return
+              const hookText = hookTextOf(input, output)
+              kickCapture(() =>
+                feeder.captureAndOffer({
+                  sessionID,
+                  ...(hookAgentOf(input) !== undefined ? { agentID: hookAgentOf(input) } : {}),
+                  ...(hookText !== undefined ? { hookText } : {}),
+                }),
+              )
+            },
+          },
+          {
+            // Tool call capture offers (mirrors senpi tool_call); detached.
+            slot: "tool.before",
+            mode: "open",
+            handler(input: unknown, output: unknown) {
+              if (!enabled()) return
+              const sessionID = extractSessionID(input)
+              if (!sessionID) return
+              const tool =
+                (isRecordLike(input) && typeof input["tool"] === "string" ? input["tool"] : undefined) ??
+                (isRecordLike(input) && typeof input["toolID"] === "string" ? input["toolID"] : undefined) ??
+                "tool"
+              const args = isRecordLike(output)
+                ? (output["args"] ?? inputRecordField(input, "args") ?? inputRecordField(input, "input"))
+                : inputRecordField(input, "args") ?? inputRecordField(input, "input")
+              const hookToolText = toolArgsTextOf(tool, args)
+              kickCapture(() =>
+                feeder.captureAndOffer({
+                  sessionID,
+                  ...(hookAgentOf(input) !== undefined ? { agentID: hookAgentOf(input) } : {}),
+                  hookTool: tool,
+                  ...(hookToolText.trim().length > 0 ? { hookToolText } : {}),
+                }),
+              )
+            },
+          },
+          {
+            // Tool result capture only, never an offer (mirrors senpi).
+            slot: "tool.after",
+            mode: "open",
+            handler(input: unknown, output: unknown) {
+              if (!enabled()) return
+              const sessionID = extractSessionID(input)
+              if (!sessionID) return
+              const tool =
+                (isRecordLike(input) && typeof input["tool"] === "string" ? input["tool"] : undefined) ??
+                (isRecordLike(input) && typeof input["toolID"] === "string" ? input["toolID"] : undefined) ??
+                "tool"
+              const rawResult = isRecordLike(output)
+                ? (output["output"] ?? output["result"] ?? inputRecordField(input, "output") ?? inputRecordField(input, "result"))
+                : inputRecordField(input, "output") ?? inputRecordField(input, "result")
+              const resultText =
+                typeof rawResult === "string" ? rawResult : rawResult === undefined ? undefined : toolArgsTextOf(tool, rawResult)
+              kickCapture(() =>
+                feeder.captureOnly({
+                  sessionID,
+                  tool,
+                  ...(resultText !== undefined && resultText.trim().length > 0 ? { resultText } : {}),
+                  isError: isRecordLike(output) ? output["error"] !== undefined : false,
+                }),
+              )
+            },
+          },
           {
             slot: "request.context.messages",
             mode: "open",
@@ -594,18 +773,26 @@ export function createKibitzerFeature(deps?: KibitzerFeatureDeps): MicroFeature<
               const sessionID = extractSessionID(input)
               if (!sessionID) return
               const nudges = queue.drainTakeOnce(sessionID)
-              let delivered = true
-              for (const nudge of nudges) {
-                if (!appendTextPart(output, nudge.text)) delivered = false
-              }
-              if (!delivered) for (const nudge of nudges) queue.enqueue(nudge)
+              // Append in order and track the first undelivered nudge: a
+              // false return or a throw mid-loop re-enqueues only the
+              // nudges from that index on, so drained-but-undelivered
+              // text is never lost and delivered text is not duplicated.
+              let index = 0
+              try {
+                for (; index < nudges.length; index++) {
+                  if (!appendTextPart(output, nudges[index]!.text)) break
+                }
+              } catch { /* re-enqueue the undelivered tail below */ }
+              for (let i = index; i < nudges.length; i++) queue.enqueue(nudges[i]!)
             },
           },
           {
             slot: "session.compacting",
             mode: "open",
             async handler(input: unknown) {
-              queue.dropHeld(extractSessionID(input))
+              const sessionID = extractSessionID(input)
+              queue.dropHeld(sessionID)
+              if (sessionID !== undefined) feeder.resetSession(sessionID)
             },
           },
         ],

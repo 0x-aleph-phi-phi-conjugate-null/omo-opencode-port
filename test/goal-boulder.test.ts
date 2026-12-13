@@ -4,9 +4,11 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ToolContext, V1ToolDefinition } from "../src/kernel/host-types.ts"
-import type { FeatureContext, PromptGatePort } from "../src/kernel/micro-feature.ts"
+import type { FeatureContext, MicroFeature, PromptGatePort } from "../src/kernel/micro-feature.ts"
 import { createBoulderFeature, createGoalFeature } from "../src/features/goal-boulder.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
+import { MicroFeatureRegistry } from "../src/kernel/composer.ts"
+import { createV2PluginDef, type V2Context } from "../src/kernel/v2-adapter.ts"
 
 type Handler = (...args: unknown[]) => Promise<unknown>
 type InjectCall = { sessionID: string; role?: "system" | "user"; text: string; marker?: string; source: string }
@@ -41,14 +43,14 @@ interface FakeCtx {
   injector: PromptGatePort & { calls: InjectCall[] }
 }
 
-function fakeCtx(projectDir: string, injectorStatuses: InjectStatus[] = []): FakeCtx {
+function fakeCtx(projectDir: string, injectorStatuses: InjectStatus[] = [], config: Record<string, unknown> = {}): FakeCtx {
   const store = new Map<string, unknown>()
   const injector = fakeInjector(injectorStatuses)
   const ctx: FeatureContext = {
     log: () => undefined,
     location: { directory: projectDir, worktree: projectDir },
     options: {},
-    config: {},
+    config,
     client: createFakeHost(),
     storage: {
       async get(key) { return store.get(key) },
@@ -194,6 +196,28 @@ describe("goal tools", () => {
       expect(injector.calls).toHaveLength(2)
     })
 
+    test("#then a paused goal injects nothing on idle and unpausing re-arms resume for the new state", async () => {
+      const { handler, injector, tools } = await goalWithIdleHandler("s-idle")
+      await needTool(tools, "update_goal").execute({ status: "paused" }, toolCtx("s-idle"))
+      await handler(idleEvent("s-idle"))
+      await handler(idleEvent("s-idle"))
+      expect(injector.calls).toHaveLength(0)
+      await needTool(tools, "update_goal").execute({ status: "active" }, toolCtx("s-idle"))
+      await handler(idleEvent("s-idle"))
+      await handler(idleEvent("s-idle"))
+      expect(injector.calls).toHaveLength(1)
+      expect(injector.calls[0]?.sessionID).toBe("s-idle")
+    })
+
+    test("#then a V2-shaped idle event (data.sessionID, envelope id is not the session) injects once for that session", async () => {
+      const { handler, injector } = await goalWithIdleHandler("s-idle")
+      await handler({ event: { id: "evt-1", created: 1, type: "session.idle", data: { sessionID: "s-idle" } } })
+      await handler({ event: { id: "evt-2", created: 2, type: "session.idle", data: { sessionID: "s-idle" } } })
+      expect(injector.calls).toHaveLength(1)
+      expect(injector.calls[0]?.sessionID).toBe("s-idle")
+      expect(injector.calls[0]?.marker).toBe("goal-resume-g9")
+    })
+
     test("#then a skipped-active gate result releases the claim so the next idle retries once", async () => {
       const { handler, injector } = await goalWithIdleHandler("s-idle", ["skipped-active", "dispatched"])
       await handler(idleEvent("s-idle"))
@@ -275,6 +299,96 @@ describe("boulder tools", () => {
       const setTodos = needTool(tools, "boulder_set_todos")
       const result = await setTodos.execute({ todos: "not-an-array" }, toolCtx("s1"))
       expect(goalField(result, "ok")).toBe(false)
+    })
+  })
+})
+
+describe("boulder tool.definition overrides", () => {
+  describe("#given toolDescriptionOverrides config #when the tool.definition handler runs #then only configured boulder tool descriptions change", () => {
+    test("#then the configured boulder_set_todos description is replaced while parameters, unconfigured boulder tools, and foreign tools stay untouched", async () => {
+      // given
+      const { ctx } = fakeCtx(await tempProjectDir(), [], {
+        toolDescriptionOverrides: {
+          boulder_set_todos: "OVERRIDE-MARKER replaced set-todos description",
+          create_goal: "foreign marker must not apply here",
+        },
+      })
+      const registration = await createBoulderFeature().init(ctx)
+      const hook = registration.hooks?.find((h) => h.slot === "tool.definition")
+      if (!hook) throw new Error("no tool.definition hook registered")
+      const handler = hook.handler as Handler
+      // when
+      const setTodosOut: Record<string, unknown> = { description: "original set-todos", parameters: { type: "object" } }
+      await handler({ toolID: "boulder_set_todos" }, setTodosOut)
+      const statusOut: Record<string, unknown> = { description: "original status", parameters: { type: "object" } }
+      await handler({ toolID: "boulder_status" }, statusOut)
+      const foreignOut: Record<string, unknown> = { description: "original goal", parameters: { type: "object" } }
+      await handler({ toolID: "create_goal" }, foreignOut)
+      // then
+      expect(setTodosOut).toEqual({ description: "OVERRIDE-MARKER replaced set-todos description", parameters: { type: "object" } })
+      expect(statusOut).toEqual({ description: "original status", parameters: { type: "object" } })
+      expect(foreignOut).toEqual({ description: "original goal", parameters: { type: "object" } })
+    })
+
+    test("#then overrides from the plugin options section apply when durable config has none", async () => {
+      // given
+      const { ctx } = fakeCtx(await tempProjectDir())
+      ctx.options = { boulder: { toolDescriptionOverrides: { boulder_set_todos: "OPTS-MARKER description" } } }
+      const registration = await createBoulderFeature().init(ctx)
+      const hook = registration.hooks?.find((h) => h.slot === "tool.definition")
+      if (!hook) throw new Error("no tool.definition hook registered")
+      const out: Record<string, unknown> = { description: "original", parameters: {} }
+      // when
+      await (hook.handler as Handler)({ toolID: "boulder_set_todos" }, out)
+      // then
+      expect(out["description"]).toBe("OPTS-MARKER description")
+    })
+
+    test("#then with no override map no tool.definition hook registers and built-in descriptions stay original", async () => {
+      // given / when
+      const { ctx } = fakeCtx(await tempProjectDir())
+      const registration = await createBoulderFeature().init(ctx)
+      const tools = toolsOf(registration)
+      // then
+      expect(registration.hooks?.find((h) => h.slot === "tool.definition")).toBeUndefined()
+      expect(needTool(tools, "boulder_set_todos").description).toBe("Replace the todo list in <project>/.omo/boulder.json.")
+    })
+
+    test("#then the V2 baking path registers the overridden description with the host editor", async () => {
+      // given
+      const projectDir = await tempProjectDir()
+      const added: Array<{ name: string; description: string }> = []
+      const ctx: V2Context = {
+        location: { directory: projectDir },
+        options: {},
+        tool: {
+          async transform(cb) {
+            cb({
+              namespace() {},
+              add(t) { added.push({ name: t.name, description: t.description }) },
+            })
+            return { dispose() {} }
+          },
+        },
+      }
+      const def = createV2PluginDef({
+        id: "omo-opencode-port",
+        registry: new MicroFeatureRegistry([createBoulderFeature()] as unknown as MicroFeature[]),
+        directory: projectDir,
+        durableConfig: { boulder: { toolDescriptionOverrides: { boulder_set_todos: "BAKED-MARKER set-todos description" } } },
+        announce: () => undefined,
+      })
+      // when
+      const cleanup = await def.setup(ctx)
+      try {
+        // then (baked at registration: configured tool overridden, other boulder tool original)
+        expect(added.find((t) => t.name === "boulder_set_todos")?.description).toBe("BAKED-MARKER set-todos description")
+        expect(added.find((t) => t.name === "boulder_status")?.description).toBe(
+          "Read boulder state from <project>/.omo/boulder.json (created with an empty todo list when missing).",
+        )
+      } finally {
+        await cleanup()
+      }
     })
   })
 })

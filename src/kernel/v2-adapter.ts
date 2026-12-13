@@ -19,15 +19,18 @@
 // - slot "request.context.messages" -> hook "context": handlers receive
 //   (v2Input, {messages:[{parts}]}) built from input.messages. Text parts a
 //   handler appends (memory pin, kibitzer nudge drain) are diffed per handler
-//   and appended to input.system as {type:"text",text}; input.messages itself
-//   is not mutated. Kibitzer take-once semantics are preserved because the
-//   drain happens inside its handler.
+//   and delivered into the host-consumed input in place (see the delivery
+//   helper at the bridge: verified system push, then system reassignment,
+//   then a system-role message; undeliverable texts are buffered per
+//   session for the next request). Deltas fold even when a handler throws
+//   after appending. Kibitzer take-once semantics are preserved because the
+//   drain happens inside its handler and it re-enqueues undelivered nudges.
 // - slot "request.context.system" -> folded into the same "context" hook:
 //   handlers receive (v2Input, {system:string[]}) seeded from the texts of
-//   input.system; strings a handler appends (rules-injector file names) are
-//   written back to input.system as {type:"text",text} parts. Append-only to
-//   the seeded list: a handler that rewrites a seeded string in place is not
-//   folded back.
+//   input.system; strings a handler appends (rules-injector) are delivered
+//   through the same verified channel and fold back even on a post-append
+//   throw. Append-only to the seeded list: a handler that rewrites a seeded
+//   string in place is not folded back.
 // - slot "request.context.params" -> folded into the same "context" hook:
 //   handlers receive (v2Input, {options}) seeded with a shallow copy of
 //   input.options (SessionRequestOptions); after each handler the mutated
@@ -40,7 +43,25 @@
 // - slot "event" -> ctx.event.subscribe({signal}) when the host exposes it:
 //   the subscription is iterated in the background (never awaited in setup)
 //   and each yielded event is forwarded to the handlers as ({event}), with a
-//   host envelope unwrapped when it carries {event:{type,...}}. Handler
+//   host envelope unwrapped when it carries {event:{type,...}}. V2 native
+//   events carry their payload under `data` (e.g. session.idle carries
+//   {type:"session.idle", data:{sessionID}} per @opencode/client generated
+//   types) while the V1 slot consumers read `properties`, so a data record
+//   is aliased as `properties` when the event has none (all original fields
+//   kept; events already carrying properties pass through unchanged).
+//   The same slot also folds in the experimental.idle session hook
+//   (SessionIdle {sessionID, background[]}): it runs just before a
+//   session goes idle and a synthetic admitted there runs in the same
+//   execution instead of the session going idle, which is exactly the
+//   goal-resume admission point. It synthesizes a session.idle event
+//   for the handlers, skipped while the session's own background work
+//   (its shell/subagents) is still pending, per the hook contract
+//   (the hook re-runs when that work finishes and wakes the session).
+//   Measured live in serve: session.idle is never delivered through
+//   subscribe (execution.succeeded is the last session event), so this
+//   hook is the idle delivery path; if a future host does deliver the
+//   event, the goal handler's per-state claim dedupes the double fire.
+//   Handler
 //   throws and subscription errors are contained (fallback session.error
 //   switching, goal session.idle resume). The AbortController is stored and
 //   aborted during cleanup, followed by a best-effort iterator return;
@@ -103,8 +124,11 @@
 // compaction.autocontinue, lifecycle, and the runtime half of contributions.
 // (Lifecycle dispose still runs through the setup cleanup return, which
 // chains composed.dispose().) The V2-only hooks (title, generate,
-// model.request, http.response, retry, experimental.ws.*,
-// experimental.idle) have no microlith slot consumer and are not bridged.
+// model.request, http.response, retry, experimental.ws.*) have no
+// microlith slot consumer and are not bridged. experimental.idle is the
+// one exception: it folds into the "event" slot bridge (see below)
+// because the typed session.idle event is not delivered to plugin
+// event subscribers on this host (measured live in serve).
 import { composeFeatures, type MicroFeatureRegistry } from "./composer.ts"
 import { loadDurableConfig } from "./config.ts"
 import type { HostClient } from "./host-types.ts"
@@ -973,8 +997,100 @@ export function createV2PluginDef(deps: {
       const contextHandlers = handlersForSlot(composed.registrations, "request.context.messages")
       const systemHandlers = handlersForSlot(composed.registrations, "request.context.system")
       const paramsHandlers = handlersForSlot(composed.registrations, "request.context.params")
+      // Typed context delivery (@opencode/plugin 2.5.1): the ModelHooks
+      // callback returns Promise<void>|void (dist/promise/registration.d.ts),
+      // so the host consumes the SAME input object after the callback and
+      // ignores any return value; SessionContext (dist/promise/session.d.ts)
+      // carries mutable system:Array<SystemPart> ({type:"text",text}) and
+      // messages:Array<role+content> fields. Deltas are therefore written
+      // into input in place and verified by read-back, in channel order:
+      // system push, system-field reassignment, a new system-role message,
+      // a text part on the last message. Texts no channel accepts are
+      // buffered per session and retried on the next context invocation
+      // (cleared on compaction) instead of vanishing after a handler has
+      // already drained/consumed them.
+      const pendingContextTexts = new Map<string, string[]>()
+      const PENDING_CONTEXT_TEXT_CAP = 16
+      const PENDING_CONTEXT_CHAR_CAP = 32000
+      const logContextDelivery = (msg: string, meta: Record<string, unknown>) => {
+        try { composerDeps.logger?.(`v2 context delivery: ${msg}`, meta) } catch { /* logger unavailable */ }
+      }
+      const deliverTextToContext = (input: Record<string, unknown>, text: string): boolean => {
+        try {
+          const sys = input["system"]
+          if (Array.isArray(sys)) {
+            const part = { type: "text", text }
+            ;(sys as unknown[]).push(part)
+            if ((sys as unknown[])[(sys as unknown[]).length - 1] === part) return true
+          }
+        } catch { /* fall through to reassignment */ }
+        try {
+          const sys = input["system"]
+          const base = Array.isArray(sys) ? (sys as unknown[]) : []
+          const part = { type: "text", text }
+          input["system"] = [...base, part]
+          const now = input["system"]
+          if (Array.isArray(now) && (now as unknown[])[(now as unknown[]).length - 1] === part) return true
+        } catch { /* fall through to messages */ }
+        try {
+          const msgs = input["messages"]
+          if (Array.isArray(msgs)) {
+            const msg = { role: "system", content: [{ type: "text", text }] }
+            ;(msgs as unknown[]).push(msg)
+            if ((msgs as unknown[])[(msgs as unknown[]).length - 1] === msg) return true
+          }
+        } catch { /* fall through to last-message append */ }
+        try {
+          const msgs = input["messages"]
+          if (Array.isArray(msgs) && msgs.length > 0) {
+            const last = msgs[msgs.length - 1]
+            if (last && typeof last === "object" && !Array.isArray(last)) {
+              const content = (last as Record<string, unknown>)["content"]
+              if (Array.isArray(content)) {
+                const part = { type: "text", text }
+                ;(content as unknown[]).push(part)
+                if ((content as unknown[])[(content as unknown[]).length - 1] === part) return true
+              }
+            }
+          }
+        } catch { /* no channel accepted the text */ }
+        return false
+      }
+      const deliverTextsToContext = (input: Record<string, unknown>, texts: string[]): string[] => {
+        const undelivered: string[] = []
+        for (const text of texts) {
+          if (!deliverTextToContext(input, text)) undelivered.push(text)
+        }
+        return undelivered
+      }
+      const bufferContextTexts = (sessionID: string | undefined, texts: string[]): void => {
+        if (texts.length === 0) return
+        if (!sessionID) {
+          logContextDelivery("dropping undeliverable context texts (no sessionID to retry under)", { texts: texts.length, chars: texts.reduce((n, t) => n + t.length, 0) })
+          return
+        }
+        const held = pendingContextTexts.get(sessionID) ?? []
+        held.push(...texts)
+        let chars = held.reduce((n, t) => n + t.length, 0)
+        while (held.length > PENDING_CONTEXT_TEXT_CAP || chars > PENDING_CONTEXT_CHAR_CAP) {
+          const dropped = held.shift()!
+          chars -= dropped.length
+          logContextDelivery("dropping buffered context text over retry cap", { sessionID, chars: dropped.length })
+        }
+        pendingContextTexts.set(sessionID, held)
+        logContextDelivery("buffered context texts for next-request retry (no writable host channel)", { sessionID, texts: texts.length, buffered: held.length })
+      }
       if (contextHandlers.length > 0 || systemHandlers.length > 0 || paramsHandlers.length > 0) {
         await registerBridgedHook("context", async (input) => {
+          const sessionID = typeof input["sessionID"] === "string" && input["sessionID"].length > 0 ? input["sessionID"] : undefined
+          if (sessionID) {
+            const buffered = pendingContextTexts.get(sessionID)
+            if (buffered && buffered.length > 0) {
+              const undelivered = deliverTextsToContext(input, buffered)
+              if (undelivered.length === 0) pendingContextTexts.delete(sessionID)
+              else pendingContextTexts.set(sessionID, undelivered)
+            }
+          }
           const rawMessages = Array.isArray(input["messages"]) ? (input["messages"] as unknown[]) : []
           const outputV1: Record<string, unknown> = {
             messages: rawMessages.map((m) => ({ parts: v1PartsForMessage(m) })),
@@ -984,21 +1100,22 @@ export function createV2PluginDef(deps: {
             return Array.isArray(ms) ? ms.map((m) => { const p = asRecord(m)["parts"]; return Array.isArray(p) ? p : [] }) : []
           }
           for (const handler of contextHandlers) {
+            const before = partsNow().map(textsOfParts)
             try {
-              const before = partsNow().map(textsOfParts)
               await handler(input, outputV1)
+            } catch (e) {
+              logContextDelivery("messages handler threw; folding parts appended before the throw", { sessionID: sessionID ?? "", error: e instanceof Error ? e.message : String(e) })
+              /* one handler failing must not block the remaining handlers */
+            }
+            // Fold deltas even when the handler threw after appending (for
+            // example a storage write after its appendTextPart call):
+            // parts already present in outputV1 are deliverable now.
+            try {
               const deltas = appendedDeltaTexts(before, partsNow())
-              if (deltas.length > 0) {
-                try {
-                  const sys = input["system"]
-                  if (Array.isArray(sys)) {
-                    for (const t of deltas) (sys as unknown[]).push({ type: "text", text: t })
-                  } else {
-                    input["system"] = deltas.map((t) => ({ type: "text", text: t }))
-                  }
-                } catch { /* system part shape is host-defined; a read-only system drops the append */ }
-              }
-            } catch { /* one handler failing must not block the remaining handlers */ }
+              if (deltas.length > 0) bufferContextTexts(sessionID, deliverTextsToContext(input, deltas))
+            } catch (e) {
+              logContextDelivery("failed to fold messages-handler deltas", { sessionID: sessionID ?? "", error: e instanceof Error ? e.message : String(e) })
+            }
           }
           // request.context.system handlers (rules-injector): seeded from the
           // current input.system texts (including any messages-slot appends
@@ -1015,27 +1132,25 @@ export function createV2PluginDef(deps: {
             let sysStrings: unknown[] = [...seededTexts]
             const outputSys: Record<string, unknown> = { system: sysStrings }
             for (const handler of systemHandlers) {
+              const beforeTexts = sysStrings
+                .map((p) => (typeof p === "string" ? p : partText(p)))
+                .filter((t): t is string => typeof t === "string" && t.length > 0)
               try {
-                const beforeTexts = sysStrings
-                  .map((p) => (typeof p === "string" ? p : partText(p)))
-                  .filter((t): t is string => typeof t === "string" && t.length > 0)
                 await handler(input, outputSys)
+              } catch (e) {
+                logContextDelivery("system handler threw; folding strings appended before the throw", { sessionID: sessionID ?? "", error: e instanceof Error ? e.message : String(e) })
+                /* one handler failing must not block the remaining handlers */
+              }
+              try {
                 const currentRaw = outputSys["system"]
                 const current: unknown[] = Array.isArray(currentRaw) ? currentRaw : []
                 sysStrings = current
                 outputSys["system"] = current
                 const appended = appendedSystemStrings(beforeTexts, current)
-                if (appended.length > 0) {
-                  try {
-                    const sys = input["system"]
-                    if (Array.isArray(sys)) {
-                      for (const t of appended) (sys as unknown[]).push({ type: "text", text: t })
-                    } else {
-                      input["system"] = appended.map((t) => ({ type: "text", text: t }))
-                    }
-                  } catch { /* system part shape is host-defined; a read-only system drops the append */ }
-                }
-              } catch { /* one handler failing must not block the remaining handlers */ }
+                if (appended.length > 0) bufferContextTexts(sessionID, deliverTextsToContext(input, appended))
+              } catch (e) {
+                logContextDelivery("failed to fold system-handler appends", { sessionID: sessionID ?? "", error: e instanceof Error ? e.message : String(e) })
+              }
             }
           }
           // request.context.params handlers: seeded with a shallow copy of
@@ -1061,6 +1176,7 @@ export function createV2PluginDef(deps: {
       const compactionHandlers = handlersForSlot(composed.registrations, "session.compacting")
       if (compactionHandlers.length > 0) {
         await registerBridgedHook("compaction", async (input) => {
+          if (typeof input["sessionID"] === "string") pendingContextTexts.delete(input["sessionID"])
           for (const handler of compactionHandlers) {
             try {
               await handler(input, { context: [] })
@@ -1150,12 +1266,31 @@ export function createV2PluginDef(deps: {
         if (typeof subscribeFn === "function") {
           const controller = new AbortController()
           let iteratorRef: AsyncIterator<unknown> | undefined
+          let debugEventCount = 0
           const forwardEvent = async (raw: unknown): Promise<void> => {
             const inner = asRecord(asRecord(raw)["event"])
             const eventPayload: unknown = typeof inner["type"] === "string" || "properties" in inner ? inner : raw
+            // V2 native shape carries the payload under `data`
+            // ({type:"session.idle", data:{sessionID}}); V1 slot consumers
+            // read `properties` (goal idle resume, fallback session.error).
+            // Alias data as properties only when properties is absent, so
+            // V1-shaped events pass through byte-identical and no original
+            // field is dropped for other consumers.
+            const payloadRec = asRecord(eventPayload)
+            const dataRec = isRecordValue(payloadRec["data"]) ? payloadRec["data"] : undefined
+            const normalized: unknown = dataRec && !isRecordValue(payloadRec["properties"])
+              ? { ...payloadRec, properties: dataRec }
+              : eventPayload
+            if (process.env.OMO_PORT_DEBUG === "1" && debugEventCount < 300) {
+              debugEventCount += 1
+              const propsRec = isRecordValue(payloadRec["properties"]) ? payloadRec["properties"] : undefined
+              try {
+                process.stderr.write(`[omo-event] type=${String(payloadRec["type"] ?? "-")} keys=${Object.keys(payloadRec).join(",")} rawKeys=${Object.keys(asRecord(raw)).join(",")} sessionID=${String(payloadRec["sessionID"] ?? propsRec?.["sessionID"] ?? dataRec?.["sessionID"] ?? "-")}\n`)
+              } catch { /* stderr unavailable */ }
+            }
             for (const handler of eventHandlers) {
               try {
-                await handler({ event: eventPayload }, {})
+                await handler({ event: normalized }, {})
               } catch { /* one handler failing must not block the rest */ }
             }
           }
@@ -1194,6 +1329,36 @@ export function createV2PluginDef(deps: {
             // The background loop is deliberately not awaited here: an
             // iterable that ignores the signal must not hang cleanup.
           })
+        }
+        // experimental.idle fold-in (see header): synthesize session.idle
+        // for the same event handlers. Not pushed to bridgedHookNames:
+        // it is alternate delivery for the already-counted "event" bridge.
+        if (typeof sessionHook === "function") {
+          try {
+            const idleReg = await sessionHook("experimental.idle", async (input) => {
+              const sessionID = typeof input["sessionID"] === "string" ? input["sessionID"] : ""
+              if (!sessionID) return
+              const background = Array.isArray(input["background"]) ? input["background"] : []
+              const ownBackground = background.filter((entry) => isRecordValue(entry) && entry["sessionID"] === sessionID)
+              if (process.env.OMO_PORT_DEBUG === "1") {
+                try { process.stderr.write(`[omo-event] experimental.idle sessionID=${sessionID} ownBackground=${ownBackground.length}\n`) } catch { /* stderr unavailable */ }
+              }
+              // Documented wait pattern: while this session's own shell or
+              // subagent work is pending, return without dispatching; the
+              // hook runs again when that work finishes and wakes it.
+              if (ownBackground.length > 0) return
+              const idleEvent = { type: "session.idle", sessionID, properties: { sessionID }, data: { sessionID } }
+              for (const handler of eventHandlers) {
+                try {
+                  await handler({ event: idleEvent }, {})
+                } catch { /* one handler failing must not block the rest */ }
+              }
+            })
+            const idleDispose = idleReg && typeof idleReg === "object" ? (idleReg as V2SessionHookRegistration).dispose : undefined
+            if (typeof idleDispose === "function") {
+              hookDisposers.push(async () => { await idleDispose.call(idleReg as V2SessionHookRegistration) })
+            }
+          } catch { /* experimental.idle hook unavailable on this host build */ }
         }
       }
 

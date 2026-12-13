@@ -3,7 +3,25 @@ import { dirname, join } from "node:path"
 import { defineFeature, type FeatureContext, type MicroFeature, type StoragePort } from "../kernel/micro-feature.ts"
 
 export type UlwLoopStatus = "in_progress" | "complete"
-export interface UlwLoopCheckpointEntry { ts: string; note: string; evidence?: string }
+export interface UlwLoopCheckpointEntry {
+  ts: string
+  note: string
+  evidence?: string
+  // Additive kind marker: steer entries carry kind:"steer"; entries persisted
+  // before this field existed (and plain checkpoints) have no kind and are
+  // treated as checkpoints on load.
+  kind?: "checkpoint" | "steer"
+  // Epoch ms set only after the entry was folded into an admitted prompt.
+  deliveredAt?: number
+}
+
+// Steer delivery caps (admission-time consumer below): at most this many
+// queued steer notes fold into one admitted prompt, oldest first; the rest
+// stay queued for the next admission. Each note is truncated to
+// ULW_STEER_MAX_NOTE_CHARS at delivery time (the persisted note is kept
+// whole) with a trailing marker so the model knows text was cut.
+export const ULW_STEER_MAX_PER_ADMISSION = 3
+export const ULW_STEER_MAX_NOTE_CHARS = 500
 export interface UlwLoopState {
   objective: string
   status: UlwLoopStatus
@@ -51,7 +69,17 @@ function parseState(v: unknown): UlwLoopState | undefined {
   const checkpoints: UlwLoopCheckpointEntry[] = []
   for (const item of v["checkpoints"]) {
     if (!isRecord(item) || typeof item["ts"] !== "string" || typeof item["note"] !== "string") continue
-    checkpoints.push({ ts: item["ts"], note: item["note"], ...(str(item["evidence"]) ? { evidence: str(item["evidence"]) } : {}) })
+    // Backward compatible: kind-less legacy entries parse as checkpoints;
+    // only an explicit kind:"steer" marks a deliverable steering note.
+    const kind = item["kind"] === "steer" ? "steer" : item["kind"] === "checkpoint" ? "checkpoint" : undefined
+    const deliveredAt = typeof item["deliveredAt"] === "number" && Number.isFinite(item["deliveredAt"]) ? item["deliveredAt"] : undefined
+    checkpoints.push({
+      ts: item["ts"],
+      note: item["note"],
+      ...(str(item["evidence"]) ? { evidence: str(item["evidence"]) } : {}),
+      ...(kind ? { kind } : {}),
+      ...(deliveredAt !== undefined ? { deliveredAt } : {}),
+    })
   }
   return {
     objective: v["objective"],
@@ -138,6 +166,32 @@ export function createUlwLoopService(ctx: Pick<FeatureContext, "location" | "pat
   }
 }
 
+// Admission-time steer delivery, mirroring the keyword-modes fold-in
+// pattern: delivery MUTATES the admitted prompt's parts array (V1
+// chat.message output.message.parts; the V2 bridge aliases output.parts to
+// the same array and folds appended parts into prompt.text). A PromptGate
+// dispatch issued during admission is silently dropped by the host, so it
+// is deliberately NOT used here, and there is no gate fallback when no
+// mutable parts array exists: the notes simply stay queued.
+function mutableAdmissionParts(args: unknown[]): Array<Record<string, unknown>> | undefined {
+  const input = isRecord(args[0]) ? args[0] : {}
+  const output = isRecord(args[1]) ? args[1] : {}
+  const candidates: unknown[] = [
+    isRecord(output["message"]) ? output["message"]["parts"] : undefined,
+    output["parts"],
+    isRecord(input["message"]) ? input["message"]["parts"] : undefined,
+    input["parts"],
+  ]
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate as Array<Record<string, unknown>>
+  }
+  return undefined
+}
+
+function truncateSteerNote(note: string): string {
+  return note.length > ULW_STEER_MAX_NOTE_CHARS ? `${note.slice(0, ULW_STEER_MAX_NOTE_CHARS)}... [truncated]` : note
+}
+
 export function createUlwLoopFeature(): MicroFeature {
   return defineFeature({
     name: "ulw-loop",
@@ -174,9 +228,19 @@ export function createUlwLoopFeature(): MicroFeature {
           if (!note) return { error: "note is required", sessionID }
           const ts = new Date().toISOString()
           const evidence = str(args["evidence"])
-          state.checkpoints.push({ ts, note, ...(evidence ? { evidence } : {}) })
+          state.checkpoints.push({
+            ts,
+            note,
+            ...(evidence ? { evidence } : {}),
+            // Steer entries are distinguishable from plain checkpoints and
+            // start undelivered (no deliveredAt) until the admission hook
+            // folds them into a later prompt.
+            ...(action === "steer" ? { kind: "steer" as const } : {}),
+          })
           // D13 steer->followUp: steering a running loop cannot rewrite its turn in place;
           // the note rides the next follow-up, so the loop is flagged degraded meanwhile.
+          // degraded lifecycle is unchanged by delivery below: it stays set
+          // until the loop completes (complete() behavior preserved as-is).
           if (action === "steer" && state.status === "in_progress") state.degraded = true
           state.updatedAt = ts
           await svc.save({ state, ...where })
@@ -193,11 +257,61 @@ export function createUlwLoopFeature(): MicroFeature {
         }
         return { error: `unknown action: ${action || "(missing)"}` }
       }
+      // Consumer for queued steers: on each prompt admission for a session
+      // with an in-progress loop, fold up to ULW_STEER_MAX_PER_ADMISSION
+      // oldest undelivered steer notes into the admitted prompt parts, then
+      // mark exactly those delivered (deliveredAt) and persist. Take-once:
+      // deliveredAt is set only after the fold-in push succeeds, and a
+      // completed loop never delivers (undelivered steers stay queued).
+      const deliverSteerNotes = async (...args: unknown[]): Promise<void> => {
+        const input = isRecord(args[0]) ? args[0] : {}
+        const output = isRecord(args[1]) ? args[1] : {}
+        const message = isRecord(output["message"]) ? output["message"] : isRecord(input["message"]) ? input["message"] : {}
+        const role = typeof message["role"] === "string" ? message["role"] : undefined
+        if (role && role !== "user") return
+        const rawSessionID =
+          str(input["sessionID"]) ?? str(output["sessionID"]) ?? str(message["sessionID"]) ?? str(input["sessionId"]) ?? str(output["sessionId"])
+        if (!rawSessionID) return
+        const sessionID = sanitizeUlwLoopSession(rawSessionID)
+        let state: UlwLoopState | undefined
+        try {
+          state = await svc.load({ sessionID })
+        } catch (err) {
+          ctx.log("ulw-loop: steer delivery load failed; admission continues without folded notes", {
+            sessionID,
+            error: err instanceof Error ? err.message : String(err),
+          })
+          return
+        }
+        if (!state || state.status === "complete") return
+        const batch = state.checkpoints
+          .filter((entry) => entry.kind === "steer" && entry.deliveredAt === undefined)
+          .slice(0, ULW_STEER_MAX_PER_ADMISSION)
+        if (batch.length === 0) return
+        const parts = mutableAdmissionParts(args)
+        if (!parts) return
+        const lines = batch.map((entry) => `- ${truncateSteerNote(entry.note)}`)
+        parts.push({ type: "text", text: `[ulw-loop steer] Steering note(s) queued for this loop:\n${lines.join("\n")}`, synthetic: true })
+        const now = Date.now()
+        for (const entry of batch) entry.deliveredAt = now
+        state.updatedAt = new Date(now).toISOString()
+        try {
+          await svc.save({ state, sessionID })
+        } catch (err) {
+          // The notes already folded into this admission; the deliveredAt
+          // marks could not persist, so they may fold once more next time.
+          ctx.log("ulw-loop: steer delivery mark failed to persist", {
+            sessionID,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
       return {
+        hooks: [{ slot: "prompt.admission", mode: "open", handler: deliverSteerNotes }],
         tools: {
           ulw_loop: {
             description:
-              "Ultrawork loop tool. Actions: start|status|checkpoint|complete|steer. Persists <projectDir>/.omo/ulw-loop/<sessionID>/checkpoint.json {objective,status,checkpoints:[{ts,note,evidence?}],updatedAt} (mirrored to storage key ulw-loop:<sessionID>). start creates an in_progress loop; checkpoint appends evidence; complete requires at least 1 checkpoint. steer appends a steering note for follow-up delivery (D13 steer->followUp): steering a running loop is degraded and flags degraded:true until it completes. ulw_execute starts the same store via the shared ulw-loop service/helpers.",
+              "Ultrawork loop tool. Actions: start|status|checkpoint|complete|steer. Persists <projectDir>/.omo/ulw-loop/<sessionID>/checkpoint.json {objective,status,checkpoints:[{ts,note,evidence?,kind?,deliveredAt?}],updatedAt} (mirrored to storage key ulw-loop:<sessionID>). start creates an in_progress loop; checkpoint appends evidence; complete requires at least 1 checkpoint. steer appends a steering note (kind:\"steer\", undelivered) for follow-up delivery (D13 steer->followUp): steering a running loop is degraded and flags degraded:true until it completes. Queued steers are folded into the next admitted prompt for the session (prompt.admission, up to 3 oldest first, each truncated to 500 chars) and then marked deliveredAt (epoch ms, take-once); kind-less legacy entries parse as plain checkpoints and are never delivered as steers. ulw_execute starts the same store via the shared ulw-loop service/helpers.",
             args: {
               action: { type: "string" },
               objective: { type: "string" },

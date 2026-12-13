@@ -20,30 +20,32 @@ function check(label: string, ok: boolean, detail = ""): void {
 }
 const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex")
 
-// --- A. Microlith registry: exactly the 46 allowlisted microliths ---
+// --- A. Microlith registry: exactly the 47 allowlisted microliths ---
 // 28 original + 7 formerly excluded units implemented as microliths:
 // device-relay-protocol, device-bootstrap, cold-wake, desktop-toolkit,
 // browser-bridge, relay, remote-sessions, plus lane-runtime and
 // term-gateway (W1), plus dori-lanes (W2), plus dori-gate and
 // dori-watchers (W3), plus dori-messenger (W4), plus mesh-pairing (W5),
-// plus remote-exec, fleet, bunshin, and mesh-vault (W6).
+// plus remote-exec, fleet, bunshin, and mesh-vault (W6), plus monitor
+// (census ban lifted for monitor only; btw stays banned).
 // Missing microliths FAIL loudly here until they are wired into the registry.
 const mod = await import("../src/index.ts")
-const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault"]
+const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault", "monitor"]
 const names = mod.createRegistry().names()
-check("A microlith registry == 46 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("A microlith registry == 47 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 
-// --- B. Composed tools: exactly the 154 allowlisted tools ---
+// --- B. Composed tools: exactly the 158 allowlisted tools ---
 // 69 host-proven tools plus the new microlith claims on disk (browser-bridge
 // 10, desktop-toolkit 9, remote-sessions 5, cold-wake 2, device-bootstrap 2,
 // device-relay-protocol 1, relay 3, lane-runtime 3, term-gateway 5,
 // dori-lanes 6, dori-gate 5, dori-watchers 7, dori-messenger 3,
-// mesh-pairing 3, remote-exec 10, fleet 3, bunshin 4, mesh-vault 4).
+// mesh-pairing 3, remote-exec 10, fleet 3, bunshin 4, mesh-vault 4,
+// monitor 4).
 const { createFakeHost } = await import("../src/testing/fake-host.ts")
 const hooks = await mod.server({ client: createFakeHost(), directory: "/tmp", worktree: "/tmp" })
-const expectedTools = ["account_profiles", "account_status", "backlog_add", "backlog_import", "backlog_list", "boulder_set_todos", "boulder_status", "browser_bridge_attach", "browser_bridge_click", "browser_bridge_evaluate", "browser_bridge_list_targets", "browser_bridge_navigate", "browser_bridge_screenshot", "browser_bridge_state", "browser_bridge_status", "browser_bridge_stop", "browser_bridge_type", "browser_status", "bunshin_fanout", "bunshin_mint_capability", "bunshin_policy", "bunshin_result", "cold_wake", "cold_wake_status", "comment_check", "computer", "computer_resume", "computer_status", "computer_stop", "create_goal", "desktop_clipboard_read", "desktop_clipboard_write", "desktop_notify", "desktop_open", "desktop_show_html", "desktop_status", "desktop_toolkit", "desktop_window_activate", "desktop_windows", "device_bootstrap", "device_bootstrap_status", "device_relay_status", "doctor", "duty_resume", "duty_status", "duty_stop", "fleet_fanout", "fleet_list", "fleet_stats", "file_fetch", "file_parse_ref", "get_goal", "hashline_edit", "hashline_tag", "isolated_spawn", "kibitzer_drain", "kibitzer_enqueue", "kibitzer_grep", "kibitzer_memory_search", "kibitzer_nudge", "kibitzer_read", "kibitzer_session_entries", "kibitzer_status", "lane_claim_done", "lane_checkpoint", "lane_done", "lane_merge", "lane_object_done", "lane_probe", "lane_read", "lane_ready", "lane_report", "lane_review", "lane_sessions", "lane_start", "lane_status", "lane_verify_pr", "loop_status", "lsp_status", "memory_agreements", "memory_dream", "memory_facts", "memory_list", "memory_palace", "memory_people", "memory_recall", "memory_reflect", "memory_remember", "memory_search", "mesh_pair", "mesh_revoke", "mesh_status", "messenger_send", "messenger_status", "messenger_transcribe", "net_close", "net_connect", "net_forward", "openclaw_dispatch", "relay_dispatch", "relay_result", "relay_status", "remote_create", "remote_exec", "remote_file_edit", "remote_file_list", "remote_file_read", "remote_file_write", "remote_interrupt", "remote_list", "remote_prompt", "remote_status", "restore_status", "setup_plan", "sync_approve", "sync_enable", "sync_pull", "sync_push", "sync_recover", "sync_status", "task_cancel", "task_create", "task_get", "task_list", "task_output", "task_send", "task_update", "team_create", "team_delete", "team_list", "team_send_message", "team_status", "team_task_create", "team_task_get", "team_task_list", "team_task_update", "telemetry_status", "term_list", "term_read", "term_run", "term_send", "term_wait", "tmux_capture", "tmux_send", "tmux_status", "ulw_execute", "ulw_loop", "ulw_research", "update_goal", "update_status", "vault_read", "vault_status", "vault_write", "workflow"]
+const expectedTools = ["account_profiles", "account_status", "backlog_add", "backlog_import", "backlog_list", "boulder_set_todos", "boulder_status", "browser_bridge_attach", "browser_bridge_click", "browser_bridge_evaluate", "browser_bridge_list_targets", "browser_bridge_navigate", "browser_bridge_screenshot", "browser_bridge_state", "browser_bridge_status", "browser_bridge_stop", "browser_bridge_type", "browser_status", "bunshin_fanout", "bunshin_mint_capability", "bunshin_policy", "bunshin_result", "cold_wake", "cold_wake_status", "comment_check", "computer", "computer_resume", "computer_status", "computer_stop", "create_goal", "desktop_clipboard_read", "desktop_clipboard_write", "desktop_notify", "desktop_open", "desktop_show_html", "desktop_status", "desktop_toolkit", "desktop_window_activate", "desktop_windows", "device_bootstrap", "device_bootstrap_status", "device_relay_status", "doctor", "duty_resume", "duty_status", "duty_stop", "fleet_fanout", "fleet_list", "fleet_stats", "file_fetch", "file_parse_ref", "get_goal", "hashline_edit", "hashline_tag", "isolated_spawn", "kibitzer_drain", "kibitzer_enqueue", "kibitzer_grep", "kibitzer_memory_search", "kibitzer_nudge", "kibitzer_read", "kibitzer_session_entries", "kibitzer_status", "lane_claim_done", "lane_checkpoint", "lane_done", "lane_merge", "lane_object_done", "lane_probe", "lane_read", "lane_ready", "lane_report", "lane_review", "lane_sessions", "lane_start", "lane_status", "lane_verify_pr", "loop_status", "lsp_status", "memory_agreements", "memory_dream", "memory_facts", "memory_list", "memory_palace", "memory_people", "memory_recall", "memory_reflect", "memory_remember", "memory_search", "mesh_pair", "mesh_revoke", "mesh_status", "messenger_send", "messenger_status", "messenger_transcribe", "monitor_list", "monitor_output", "monitor_start", "monitor_stop", "net_close", "net_connect", "net_forward", "openclaw_dispatch", "relay_dispatch", "relay_result", "relay_status", "remote_create", "remote_exec", "remote_file_edit", "remote_file_list", "remote_file_read", "remote_file_write", "remote_interrupt", "remote_list", "remote_prompt", "remote_status", "restore_status", "setup_plan", "sync_approve", "sync_enable", "sync_pull", "sync_push", "sync_recover", "sync_status", "task_cancel", "task_create", "task_get", "task_list", "task_output", "task_send", "task_update", "team_create", "team_delete", "team_list", "team_send_message", "team_status", "team_task_create", "team_task_get", "team_task_list", "team_task_update", "telemetry_status", "term_list", "term_read", "term_run", "term_send", "term_wait", "tmux_capture", "tmux_send", "tmux_status", "ulw_execute", "ulw_loop", "ulw_research", "update_goal", "update_status", "vault_read", "vault_status", "vault_write", "workflow"]
 const actualTools = Object.keys(hooks.tool ?? {}).sort()
-check("B composed tools == 154 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
+check("B composed tools == 158 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
 
 // --- C. Skills: 31 staged (20 shared + 7 senpi byte-identical to their
 // sources, plus the own-source dori-mode and doriterm trio skills). Those
@@ -84,14 +86,15 @@ check("D ultrawork prompts byte-identical (6 files)", promptsOk)
 // The 7 formerly excluded units are allowlisted microliths now (see A). What
 // stays banned: legacy Senpi tool spellings as TOOL names (the bare
 // desktop_toolkit / browser_bridge_* names are legitimate new tools), and
-// monitor / btw-side in every registration category.
+// btw-side in every registration category. The monitor ban is lifted
+// deliberately (TRUE-completeness directive, monitor only); btw stays banned.
 const census = mod.createRegistry().census()
 const allNames = [...census.features, ...census.tools, ...census.agents, ...census.commands, ...census.mcps, ...census.skills, ...actualTools]
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
-const FORBIDDEN_REMAINING = /^monitor($|_)|btw-side|btw_side|^btw$/
-check("E microlith registry == 46 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+const FORBIDDEN_REMAINING = /btw-side|btw_side|^btw$/
+check("E microlith registry == 47 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 check("E2 no legacy Senpi tool spellings (omo_desktop_toolkit/omo_browser_bridge/remote_attach/omo_remote)", ![...census.tools, ...actualTools].some((t) => LEGACY_TOOL_NAME.test(t)))
-check("E3 monitor/btw-side absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
+check("E3 btw-side absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
 
 // --- F. Agents + commands registered ---
 check("F agents registered (planner/ulw-executor/ulw-researcher/dori-lead/dori-reviewer)", ["planner", "ulw-executor", "ulw-researcher", "dori-lead", "dori-reviewer"].every((a) => census.agents.includes(a)), census.agents.join(","))

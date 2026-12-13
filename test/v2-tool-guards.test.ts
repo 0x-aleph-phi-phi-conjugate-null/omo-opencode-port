@@ -4,6 +4,7 @@ import { MicroFeatureRegistry } from "../src/kernel/composer.ts"
 import { defineFeature, type MicroFeature } from "../src/kernel/micro-feature.ts"
 import { createV2PluginDef, type V2Context } from "../src/kernel/v2-adapter.ts"
 import { createKeywordModesFeature, createPlannerFeature } from "../src/features/keyword-modes.ts"
+import { createFallbackFeature } from "../src/features/fallback-isolation.ts"
 
 interface FakeEditorTool { name: string; description: string; execute: (i: unknown, c: never) => Promise<{ content: Array<{ type: string; text: string }> }> }
 type HookCb = (input: Record<string, unknown>, ...rest: unknown[]) => Promise<void>
@@ -241,5 +242,37 @@ describe("V2 tool guard bridge", () => {
     expect(fake.announced.join(" ")).toContain("0 bridged hooks (none)")
     expect(fake.tools.find((t) => t.name === "greeting")?.description).toBe("rewritten greeting description")
     await cleanup()
+  })
+
+  test("#given fallback params in durable config #when the bridged context hook runs with a SessionContext input #then configured fields merge into input.options given to the host", async () => {
+    // given
+    const fake = fakeCtx()
+    const def = createV2PluginDef({
+      id: "omo-opencode-port",
+      registry: new MicroFeatureRegistry([createFallbackFeature()] as unknown as MicroFeature[]),
+      durableConfig: { fallback: { params: { temperature: 0.25, maxTokens: 8192, effort: "high" } } },
+      announce: (m) => fake.announced.push(m),
+    })
+    const cleanup = await def.setup(fake.ctx)
+    try {
+      // then (params slot bridges through the one context registration)
+      expect(fake.announced.join(" ")).toContain("bridged hooks (context)")
+      const context = fake.sessionHooks.get("context")
+      if (!context) throw new Error("context hook not bridged")
+      // when
+      const input: Record<string, unknown> = {
+        sessionID: "ses-params-1",
+        agent: "sisyphus",
+        model: { providerID: "anthropic", id: "claude-sonnet-4-5" },
+        system: [],
+        messages: [],
+        options: { temperature: 1, stale: "keep" },
+      }
+      await context(input)
+      // then (mutations merged back into the original options record)
+      expect(input["options"]).toEqual({ temperature: 0.25, stale: "keep", maxTokens: 8192, effort: "high" })
+    } finally {
+      await cleanup()
+    }
   })
 })

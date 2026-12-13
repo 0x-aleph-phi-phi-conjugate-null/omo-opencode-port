@@ -189,7 +189,7 @@ describe("V2 session hook bridge", () => {
       createMemoryFeature(fakeMemoryEngine("prefer bun test in this repo")),
       createKibitzerFeature({ queue }),
     ], { options: { kibitzer: true }, durableConfig: { kibitzer: { enabled: true } } })
-    expect(fake.announced.join(" ")).toContain("2 bridged hooks (context,compaction)")
+    expect(fake.announced.join(" ")).toContain("3 bridged hooks (prompt,context,compaction)")
     const enqueueTool = fake.tools.find((t) => t.name === "kibitzer_enqueue")!
     const enqueued = await enqueueTool.execute({ sessionID: "child-1", text: "check the logs from V2" }, { sessionID: "parent-1", agent: "sisyphus" } as never)
     expect(enqueued.content[0]?.text).toContain('"enqueued":true')
@@ -218,7 +218,7 @@ describe("V2 session hook bridge", () => {
     expect(queue.count("child-1")).toBe(0)
     expect(queue.drainTakeOnce("child-1")).toEqual([])
     await cleanup()
-    expect(fake.disposed).toEqual(["compaction", "context"])
+    expect(fake.disposed).toEqual(["compaction", "context", "prompt"])
   })
 
   test("#given a host without session.hook #when setup runs #then registration is skipped silently and cleanup still works", async () => {

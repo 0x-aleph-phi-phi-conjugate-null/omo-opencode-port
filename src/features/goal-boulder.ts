@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import type { ToolContext, V1ToolDefinition } from "../kernel/host-types.ts"
-import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
+import { defineFeature, type FeatureContext, type MicroFeature, type Registration } from "../kernel/micro-feature.ts"
 
 interface GoalRecord {
   id: string; objective: string; status: string; sessionID: string
@@ -13,6 +13,12 @@ interface BoulderRecord { todos: unknown[]; [key: string]: unknown }
 const COMPLETED_GOAL_STATUSES = new Set(["complete", "completed", "done", "cancelled", "canceled"])
 function isCompletedGoalStatus(status: string): boolean {
   return COMPLETED_GOAL_STATUSES.has(status.toLowerCase())
+}
+// A paused goal suspends continuation: session.idle must not resume it.
+// Resuming (update_goal back to active) changes the goal state, which
+// re-arms the once-per-state resume claim below.
+function isPausedGoalStatus(status: string): boolean {
+  return status.toLowerCase() === "paused"
 }
 // One resume claim per goal *state*: any objective/status/timestamp change is a
 // new state that may resume once; an unchanged state never re-injects.
@@ -112,8 +118,12 @@ export function createGoalFeature(): MicroFeature {
               const root = isRecord(args[0]) ? args[0] : {}
               const event = isRecord(root["event"]) ? root["event"] : root
               const properties = isRecord(event["properties"]) ? event["properties"] : {}
+              const data = isRecord(event["data"]) ? event["data"] : {}
               if ((stringValue(event, "type") ?? stringValue(root, "type")) !== "session.idle") return
-              const sessionID = stringValue(event, "sessionID") ?? stringValue(properties, "sessionID", "id") ?? stringValue(root, "sessionID")
+              // V1 idle events carry properties.sessionID; V2 native idle
+              // events carry data.sessionID (the adapter also aliases data
+              // to properties, but never trust a single carrier here).
+              const sessionID = stringValue(event, "sessionID") ?? stringValue(properties, "sessionID", "id") ?? stringValue(data, "sessionID") ?? stringValue(root, "sessionID")
               if (!sessionID) return
               let goal: GoalRecord | undefined
               try {
@@ -122,7 +132,7 @@ export function createGoalFeature(): MicroFeature {
                 ctx.log("goal: failed to read goal on session.idle", { sessionID, error: err instanceof Error ? err.message : String(err) })
                 return
               }
-              if (!goal || isCompletedGoalStatus(goal.status)) { resumeClaimBySession.delete(sessionID); return }
+              if (!goal || isCompletedGoalStatus(goal.status) || isPausedGoalStatus(goal.status)) { resumeClaimBySession.delete(sessionID); return }
               const marker = `goal-resume-${goal.id}`
               const claim = goalResumeKey(goal)
               if (resumeClaimBySession.get(sessionID) === claim) return
@@ -153,7 +163,7 @@ export function createGoalFeature(): MicroFeature {
   })
 }
 
-function boulderFilePath(ctx: FeatureContext): string {
+function boulderFilePath(ctx: FeatureContext<BoulderConfig>): string {
   const projectDir = ctx.paths?.projectDir ?? ctx.location?.directory ?? process.cwd()
   return join(projectDir, ".omo", "boulder.json")
 }
@@ -163,7 +173,7 @@ function errorCode(err: unknown): string | undefined {
 let boulderTempCounter = 0
 // Atomic replace: write a unique temp file in the same directory, then rename
 // over boulder.json so readers only ever see the old or the new complete file.
-async function writeBoulder(ctx: FeatureContext, record: BoulderRecord): Promise<string> {
+async function writeBoulder(ctx: FeatureContext<BoulderConfig>, record: BoulderRecord): Promise<string> {
   const path = boulderFilePath(ctx)
   const dir = dirname(path)
   await mkdir(dir, { recursive: true })
@@ -177,7 +187,7 @@ async function writeBoulder(ctx: FeatureContext, record: BoulderRecord): Promise
   }
   return path
 }
-async function readBoulder(ctx: FeatureContext): Promise<{ path: string; record: BoulderRecord }> {
+async function readBoulder(ctx: FeatureContext<BoulderConfig>): Promise<{ path: string; record: BoulderRecord }> {
   const path = boulderFilePath(ctx)
   await mkdir(dirname(path), { recursive: true })
   try {
@@ -193,11 +203,49 @@ async function readBoulder(ctx: FeatureContext): Promise<{ path: string; record:
   return { path, record }
 }
 
-export function createBoulderFeature(): MicroFeature {
+// Durable config section durable["boulder"]: toolDescriptionOverrides maps
+// a boulder tool id to the description registered instead of the built-in
+// one. Applied by the tool.definition slot only (V1 runtime hook; V2 bakes
+// the same handler into the registered description at setup). Scoped to the
+// boulder tools this feature owns; every other tool id stays untouched, and
+// output.parameters is never modified. Off by default: no map, no change.
+export interface BoulderConfig {
+  toolDescriptionOverrides?: Record<string, string>
+}
+
+export const BOULDER_TOOL_IDS: ReadonlySet<string> = new Set(["boulder_status", "boulder_set_todos"])
+
+export function parseBoulderConfig(input: unknown): BoulderConfig {
+  if (!isRecord(input)) return {}
+  const raw = isRecord(input["toolDescriptionOverrides"])
+    ? input["toolDescriptionOverrides"]
+    : isRecord(input["tool_description_overrides"])
+      ? input["tool_description_overrides"]
+      : undefined
+  if (!raw) return {}
+  const overrides: Record<string, string> = {}
+  for (const [toolID, description] of Object.entries(raw)) {
+    if (typeof description === "string" && description.trim().length > 0) overrides[toolID] = description
+  }
+  return Object.keys(overrides).length > 0 ? { toolDescriptionOverrides: overrides } : {}
+}
+
+// Effective overrides: durable section (ctx.config, schema-parsed by the
+// composer, re-parsed here so direct ctx injection works the same) wins per
+// tool over the plugin-options section ctx.options["boulder"].
+function boulderOverridesOf(ctx: FeatureContext<BoulderConfig>): Record<string, string> {
+  const fromDurable = parseBoulderConfig(ctx.config).toolDescriptionOverrides ?? {}
+  const optionsSection = isRecord(ctx.options) ? ctx.options["boulder"] : undefined
+  const fromOptions = parseBoulderConfig(optionsSection).toolDescriptionOverrides ?? {}
+  return { ...fromOptions, ...fromDurable }
+}
+
+export function createBoulderFeature(): MicroFeature<BoulderConfig> {
   return defineFeature({
     name: "boulder",
     apiVersion: 1,
     claims: { tools: ["boulder_status", "boulder_set_todos"] },
+    configSchema: { parse: parseBoulderConfig },
     init(ctx) {
       // Serialize read-modify-write cycles within this instance so concurrent
       // tool calls cannot interleave reads/writes or lose an update.
@@ -233,7 +281,24 @@ export function createBoulderFeature(): MicroFeature {
           },
         },
       }
-      return { tools }
+      const overrides = boulderOverridesOf(ctx)
+      const hooks: NonNullable<Registration["hooks"]> = []
+      if (Object.keys(overrides).length > 0) {
+        hooks.push({
+          slot: "tool.definition",
+          mode: "open",
+          handler: async (...args: unknown[]) => {
+            const input = isRecord(args[0]) ? args[0] : {}
+            const output = isRecord(args[1]) ? args[1] : undefined
+            if (!output) return
+            const toolID = stringValue(input, "toolID")
+            if (!toolID || !BOULDER_TOOL_IDS.has(toolID)) return
+            const description = overrides[toolID]
+            if (typeof description === "string" && description.trim().length > 0) output["description"] = description
+          },
+        })
+      }
+      return { tools, hooks }
     },
   })
 }
