@@ -11,6 +11,22 @@ import {
 } from "./artifact-store.ts"
 import { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
 import { createGlowTracker, detectKeywordGlow, glowBadgeFor, type KeywordGlow } from "./glow.ts"
+import {
+  LaneBoard,
+  LaneFooterStatus,
+  OmoLanesPage,
+  footerLaneLine,
+  laneBoardGroups,
+  parseBacklogSnapshots,
+  parseLaneSnapshots,
+  parseReceiptSnapshots,
+  readLiveGuardState,
+  readLoopSummary,
+  resolveDoriSnapshotDirs,
+  type BacklogSnapshot,
+  type LaneSnapshot,
+  type ReceiptSnapshot,
+} from "./lanes.tsx"
 
 export {
   chartToTextLines,
@@ -25,6 +41,52 @@ export {
 } from "./artifact-store.ts"
 export { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
 export type { PageChartSpec, PageSpec, PageTableSpec } from "./artifact-store.ts"
+export {
+  LaneBoard,
+  LaneFooterStatus,
+  OmoLanesPage,
+  deriveGuardState,
+  footerLaneLine,
+  formatLoopAge,
+  laneBoardCountLines,
+  laneBoardCounts,
+  laneBoardCountsForLanes,
+  laneBoardDrift,
+  laneBoardGroupForStatus,
+  laneBoardGroups,
+  laneBoardLines,
+  lanePageLines,
+  parseBacklogSnapshot,
+  parseBacklogSnapshots,
+  parseGuardState,
+  parseLaneSnapshot,
+  parseLaneSnapshots,
+  parseLoopRunSummary,
+  parseReceiptSnapshot,
+  parseReceiptSnapshots,
+  readDoriSnapshots,
+  readGuardState,
+  readLiveGuardState,
+  readLoopSummary,
+  resolveDoriSnapshotDirs,
+} from "./lanes.tsx"
+export type {
+  BacklogSnapshot,
+  DeriveGuardStateInput,
+  DoriSnapshotDirs,
+  DoriSnapshots,
+  FooterGuardProbes,
+  FooterGuardThresholds,
+  FooterLaneLineInput,
+  LaneBoardCounts,
+  LaneBoardGroupName,
+  LaneBoardGroups,
+  LaneBoardLineOptions,
+  LaneRecordLike,
+  LaneSnapshot,
+  LoopRunSummaryOptions,
+  ReceiptSnapshot,
+} from "./lanes.tsx"
 
 // Structural (minimal) view of the host TuiPluginApi. Only the surfaces this
 // widget uses are declared, every one is accessed through optional chaining
@@ -78,6 +140,10 @@ export interface TuiPluginApiLike {
 export interface RegisterTuiWidgetOptions {
   pagesDir?: string
   agentDir?: string
+  /** Dori snapshot root (<dataDir>/dori). Wins over dataDir/agentDir/pagesDir. */
+  doriDir?: string
+  /** Kernel dataDir; the dori root resolves to <dataDir>/dori. */
+  dataDir?: string
   debounceMs?: number
   initialSpecs?: PageSpec[]
 }
@@ -86,15 +152,23 @@ export interface TuiWidgetHandle {
   pagesDir: string
   latest(): PageSpec | null
   specs(): PageSpec[]
+  /** Resolved dori snapshot root the lane surfaces read from. */
+  doriDir?: string
+  /** Current lane snapshots, read tolerantly on each call. */
+  laneSnapshots?: () => LaneSnapshot[]
   close(): void
   dispose(): void
 }
 
 export const TUI_PLUGIN_ID = "omo-opencode-port-tui"
 export const TUI_ROUTE_NAME = "omo-page"
+export const TUI_LANES_ROUTE_NAME = "omo-lanes"
 export const TUI_COMMAND_TITLE = "OMO: open page"
 export const TUI_COMMAND_VALUE = "omo.open-page"
+export const TUI_LANES_COMMAND_TITLE = "OMO: open lanes"
+export const TUI_LANES_COMMAND_VALUE = "omo.open-lanes"
 export const TUI_PANEL_NAME = "omo.page"
+export const TUI_LANES_PANEL_NAME = "omo.lanes"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -133,9 +207,78 @@ export function resolveRouteSpec(
   return specs[0] ?? latest ?? null
 }
 
+interface LaneSnapshotReaders {
+  dirs: ReturnType<typeof resolveDoriSnapshotDirs>
+  lanes: () => LaneSnapshot[]
+  backlog: () => BacklogSnapshot[]
+  receipts: () => ReceiptSnapshot[]
+  guardState: () => string | undefined
+  loopSummary: () => string | undefined
+  footerLine: () => string
+}
+
+// Tolerant read-on-render snapshot access for the lane surfaces. The pages
+// watcher remains the only watcher (no timers or fs watchers for lane
+// state); lane files, the duty stop marker, the live guard probes, and the
+// newest loop run record are re-read when the host re-renders a slot, and
+// every failure degrades to an empty snapshot. The footer line derives
+// from these same readers, so any board repaint also refreshes it.
+function createLaneSnapshotReaders(options: RegisterTuiWidgetOptions): LaneSnapshotReaders {
+  let dirs: ReturnType<typeof resolveDoriSnapshotDirs>
+  try {
+    dirs = resolveDoriSnapshotDirs(options)
+  } catch {
+    dirs = resolveDoriSnapshotDirs({})
+  }
+  const lanes = (): LaneSnapshot[] => {
+    try {
+      return parseLaneSnapshots(dirs.lanesDir)
+    } catch {
+      return []
+    }
+  }
+  const backlog = (): BacklogSnapshot[] => {
+    try {
+      return parseBacklogSnapshots(dirs.backlogDir)
+    } catch {
+      return []
+    }
+  }
+  const receipts = (): ReceiptSnapshot[] => {
+    try {
+      return parseReceiptSnapshots(dirs.receiptsDir)
+    } catch {
+      return []
+    }
+  }
+  const guardState = (): string | undefined => {
+    try {
+      return readLiveGuardState(dirs.root)
+    } catch {
+      return undefined
+    }
+  }
+  const loopSummary = (): string | undefined => {
+    try {
+      return readLoopSummary(dirs.root)
+    } catch {
+      return undefined
+    }
+  }
+  const footerLine = (): string => {
+    try {
+      return footerLaneLine({ needsYou: laneBoardGroups(lanes()).needsYou.length, guardState: guardState(), loopSummary: loopSummary() })
+    } catch {
+      return ""
+    }
+  }
+  return { dirs, lanes, backlog, receipts, guardState, loopSummary, footerLine }
+}
+
 export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetOptions = {}): TuiWidgetHandle {
   const api: TuiPluginApiLike = isRecord(apiInput) ? (apiInput as TuiPluginApiLike) : {}
   const pagesDir = resolvePagesDir(options)
+  const laneReaders = createLaneSnapshotReaders(options)
 
   let currentSpecs: PageSpec[] = []
   try {
@@ -177,6 +320,29 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
     }
   }
 
+  // Board version signal, read by the sidebar and footer slots below so a
+  // pages-watcher change repaints the lane board and the footer line (and
+  // therefore re-reads lane, guard, and loop state) through one bump.
+  let sidebarVersion = 0
+  let signalGetVersion: (() => number) | undefined
+  let signalSetVersion: ((v: number) => void) | undefined
+  try {
+    const [getV, setV] = createSignal(0)
+    signalGetVersion = getV
+    signalSetVersion = setV
+  } catch {
+    signalGetVersion = undefined
+    signalSetVersion = undefined
+  }
+  const bumpSidebar = (): void => {
+    sidebarVersion++
+    try {
+      signalSetVersion?.(sidebarVersion)
+    } catch {
+      // Plain-value fallback above still serves non-reactive renderers.
+    }
+  }
+
   let watcher: { close(): void } | undefined
   try {
     watcher = watchPageArtifacts(
@@ -184,6 +350,7 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
       (specs) => {
         currentSpecs = specs
         setLatest(specs[0] ?? null)
+        bumpSidebar()
       },
       options.debounceMs !== undefined ? { debounceMs: options.debounceMs } : undefined,
     )
@@ -198,6 +365,8 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
     pagesDir,
     latest: () => getLatest(),
     specs: () => [...currentSpecs],
+    doriDir: laneReaders.dirs.root,
+    laneSnapshots: () => laneReaders.lanes(),
     close(): void {
       if (closed) return
       closed = true
@@ -217,10 +386,27 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
     if (typeof api.slots?.register === "function") {
       api.slots.register({
         slots: {
-          sidebar_content: (_ctx?: unknown, _props?: unknown) => <SidebarPage spec={getLatest()} />,
-          app_bottom: (_ctx?: unknown, _props?: unknown) => (
-            <AppBottomStatus title={getLatest()?.title ?? null} />
-          ),
+          sidebar_content: (_ctx?: unknown, _props?: unknown) => {
+            void signalGetVersion?.()
+            return (
+              <box flexDirection="column">
+                <LaneBoard lanes={laneReaders.lanes()} />
+                <SidebarPage spec={getLatest()} />
+              </box>
+            )
+          },
+          app_bottom: (_ctx?: unknown, _props?: unknown) => {
+            void signalGetVersion?.()
+            const base = <AppBottomStatus title={getLatest()?.title ?? null} />
+            const line = laneReaders.footerLine()
+            if (!line) return base
+            return (
+              <box flexDirection="column">
+                {base}
+                <LaneFooterStatus line={line} />
+              </box>
+            )
+          },
         },
       })
     }
@@ -228,6 +414,9 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
     // Slot registration is best-effort; the route below still works.
   }
 
+  // The omo-lanes route and palette command register on the V2 path in
+  // registerTuiWidgetV2 below (the documented Plugin.define setup entry);
+  // this legacy fallback keeps its single omo-page route and command.
   try {
     if (typeof api.route?.register === "function") {
       api.route.register([
@@ -346,6 +535,7 @@ export function sidebarClosedFor(closed: ReadonlySet<string>, sessionID: string)
 export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidgetOptions = {}): TuiWidgetHandle {
   const ctx: TuiV2ContextLike = isRecord(ctxInput) ? (ctxInput as TuiV2ContextLike) : {}
   const pagesDir = resolvePagesDir(options)
+  const laneReaders = createLaneSnapshotReaders(options)
   let currentSpecs: PageSpec[] = []
   try {
     currentSpecs = options.initialSpecs ? [...options.initialSpecs] : listPageArtifacts(pagesDir)
@@ -375,6 +565,11 @@ export function registerTuiWidgetV2(ctxInput: unknown, options: RegisterTuiWidge
       currentSpecs = specs
       latestValue = specs[0] ?? null
       try { signalSet?.(latestValue) } catch { /* plain-value fallback */ }
+      // Same bump the sidebar board reads: a pages change repaints the
+      // board and the footer line together, re-reading lane, guard, and
+      // loop state. bumpSidebar is declared below; this callback only
+      // runs on a later watcher event, after registration completes.
+      try { bumpSidebar() } catch { /* plain-value fallback */ }
     }, options.debounceMs !== undefined ? { debounceMs: options.debounceMs } : undefined)
   } catch {
     watcher = undefined
@@ -412,6 +607,8 @@ const glowTracker = createGlowTracker()
     pagesDir,
     latest: () => getLatest(),
     specs: () => [...currentSpecs],
+    doriDir: laneReaders.dirs.root,
+    laneSnapshots: () => laneReaders.lanes(),
     close(): void {
       if (closed) return
       closed = true
@@ -429,6 +626,14 @@ const glowTracker = createGlowTracker()
       try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
     }
   }
+  const openLanesPage = (): void => {
+    try {
+      const opened = ctx.ui?.panel?.open?.(TUI_LANES_PANEL_NAME)
+      if (!opened) ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_LANES_ROUTE_NAME, data: {} })
+    } catch {
+      try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_LANES_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
+    }
+  }
   const closePage = (): void => {
     try {
       const panelRaw: unknown = ctx.ui?.panel?.current?.()
@@ -439,7 +644,7 @@ const glowTracker = createGlowTracker()
     try { ctx.ui?.panel?.close?.() } catch { /* best-effort */ }
     try {
       const cur = ctx.ui?.router?.current?.() as unknown
-      if (isRecord(cur) && cur["type"] === "plugin" && cur["name"] === TUI_ROUTE_NAME) {
+      if (isRecord(cur) && cur["type"] === "plugin" && (cur["name"] === TUI_ROUTE_NAME || cur["name"] === TUI_LANES_ROUTE_NAME)) {
         const sid = lastSidebarSessionID
         ctx.ui?.router?.navigate?.(sid ? { type: "session", sessionID: sid } : { type: "home" })
       }
@@ -471,22 +676,40 @@ const glowTracker = createGlowTracker()
         void signalGetVersion?.()
         if (sessionID && sidebarClosedFor(closedSessions, sessionID)) return <Show when={false}><SidebarPage spec={null} /></Show>
         return (
-          <SidebarPage
-            spec={getLatest()}
-            glow={glowForSession(sessionID)}
-            onClose={() => {
-              const target = lastSidebarSessionID || sessionID
-              if (target) { closedSessions.add(target); bumpSidebar() }
-            }}
-          />
+          <box flexDirection="column">
+            <LaneBoard lanes={laneReaders.lanes()} />
+            <SidebarPage
+              spec={getLatest()}
+              glow={glowForSession(sessionID)}
+              onClose={() => {
+                const target = lastSidebarSessionID || sessionID
+                if (target) { closedSessions.add(target); bumpSidebar() }
+              }}
+            />
+          </box>
         )
       },
     })
   } catch { /* slot unavailable */ }
+  const renderFooterStatus = (sid: string) => {
+    // Track the same sidebar version signal as the board render above, so
+    // the pages watcher bump (and close-page bump) repaints this footer
+    // line too and re-reads lane, guard, and loop state via footerLine().
+    void signalGetVersion?.()
+    const base = <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(sid) ?? glowTracker.get()} />
+    const line = laneReaders.footerLine()
+    if (!line) return base
+    return (
+      <box flexDirection="column">
+        {base}
+        <LaneFooterStatus line={line} />
+      </box>
+    )
+  }
   try {
     ctx.ui?.slot?.({
       append: "home.footer.status",
-      render: (_input: unknown) => <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(lastSidebarSessionID) ?? glowTracker.get()} />,
+      render: (_input: unknown) => renderFooterStatus(lastSidebarSessionID),
     })
   try {
     ctx.ui?.slot?.({
@@ -494,7 +717,7 @@ const glowTracker = createGlowTracker()
       render: (input: unknown) => {
         const sid = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
         if (sid) lastSidebarSessionID = sid
-        return <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(sid) ?? glowTracker.get()} />
+        return renderFooterStatus(sid)
       },
     })
   } catch { /* slot unavailable */ }
@@ -516,9 +739,14 @@ const glowTracker = createGlowTracker()
       append: "session.panel",
       render: (panel: unknown) => {
         const name = isRecord(panel) ? panel["name"] : undefined
+        const isLanes = name === TUI_LANES_PANEL_NAME
         return (
-          <Show when={name === TUI_PANEL_NAME}>
-            <PageRoute spec={resolveRouteSpec(currentSpecs, {}, getLatest())} onClose={closePage} />
+          <Show when={name === TUI_PANEL_NAME || isLanes}>
+            {isLanes ? (
+              <OmoLanesPage lanes={laneReaders.lanes()} backlog={laneReaders.backlog()} receipts={laneReaders.receipts()} onClose={closePage} />
+            ) : (
+              <PageRoute spec={resolveRouteSpec(currentSpecs, {}, getLatest())} onClose={closePage} />
+            )}
           </Show>
         )
       },
@@ -529,6 +757,14 @@ const glowTracker = createGlowTracker()
       name: TUI_ROUTE_NAME,
       render: (input: { data?: Record<string, unknown> }) => (
         <PageRoute spec={resolveRouteSpec(currentSpecs, input?.data ?? {}, getLatest())} onClose={closePage} />
+      ),
+    })
+  } catch { /* router unavailable */ }
+  try {
+    ctx.ui?.router?.register?.({
+      name: TUI_LANES_ROUTE_NAME,
+      render: (_input: { data?: Record<string, unknown> }) => (
+        <OmoLanesPage lanes={laneReaders.lanes()} backlog={laneReaders.backlog()} receipts={laneReaders.receipts()} onClose={closePage} />
       ),
     })
   } catch { /* router unavailable */ }
@@ -553,6 +789,15 @@ const glowTracker = createGlowTracker()
           description: "Hide the OMO page sidebar widget for this session",
           palette: true,
           run: () => { closePage() },
+        },
+        {
+          id: TUI_LANES_COMMAND_VALUE,
+          title: TUI_LANES_COMMAND_TITLE,
+          group: "OMO",
+          description: "Open OMO lanes page",
+          palette: true,
+          slash: { name: "omo-lanes" },
+          run: () => { openLanesPage() },
         },
       ],
       bindings: [TUI_COMMAND_VALUE],
@@ -580,6 +825,8 @@ export function createTuiPluginV2(defaultOptions: RegisterTuiWidgetOptions = {})
         if (isRecord(ctxOptions)) {
           if (typeof ctxOptions["pagesDir"] === "string") merged.pagesDir = ctxOptions["pagesDir"]
           if (typeof ctxOptions["agentDir"] === "string") merged.agentDir = ctxOptions["agentDir"]
+          if (typeof ctxOptions["doriDir"] === "string") merged.doriDir = ctxOptions["doriDir"]
+          if (typeof ctxOptions["dataDir"] === "string") merged.dataDir = ctxOptions["dataDir"]
           if (typeof ctxOptions["debounceMs"] === "number") merged.debounceMs = ctxOptions["debounceMs"]
         }
         handle = registerTuiWidgetV2(ctx, merged)
@@ -595,6 +842,8 @@ export function createTuiPluginV2(defaultOptions: RegisterTuiWidgetOptions = {})
 export interface TuiPluginOptionsLike {
   pagesDir?: string
   agentDir?: string
+  doriDir?: string
+  dataDir?: string
   debounceMs?: number
   [key: string]: unknown
 }
@@ -617,6 +866,8 @@ export function createTuiPlugin(defaultOptions: RegisterTuiWidgetOptions = {}): 
         if (options && isRecord(options)) {
           if (typeof options.pagesDir === "string") merged.pagesDir = options.pagesDir
           if (typeof options.agentDir === "string") merged.agentDir = options.agentDir
+          if (typeof options.doriDir === "string") merged.doriDir = options.doriDir
+          if (typeof options.dataDir === "string") merged.dataDir = options.dataDir
           if (typeof options.debounceMs === "number") merged.debounceMs = options.debounceMs
         }
         registerTuiWidget(api, merged)

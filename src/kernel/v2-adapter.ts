@@ -444,21 +444,206 @@ function jsonSchemaForArgs(args: Record<string, unknown>): Record<string, unknow
   return { type: "object", properties, additionalProperties: true }
 }
 
-function clientFromV2(ctx: V2Context): HostClient {
+// Translate one V2 SessionMessageInfo (@opencode/client 2.5.1: flat
+// {type, text|content, finish, time, error}) into the V1 message shape the
+// microlith consumers read ({info:{role,finish,time,error}, parts:[{text}]}).
+// Already-V1 records (carrying an info record) pass through unchanged.
+function toV1Message(raw: unknown): Record<string, unknown> | undefined {
+  if (!isRecordValue(raw)) return undefined
+  if (isRecordValue(raw["info"])) return raw
+  const type = typeof raw["type"] === "string" ? raw["type"] : undefined
+  let parts: unknown[] = []
+  const content = raw["content"]
+  if (Array.isArray(content)) {
+    parts = content
+      .filter((p): p is Record<string, unknown> => isRecordValue(p))
+      .filter((p) => p["type"] === "text" && typeof p["text"] === "string")
+      .map((p) => ({ type: "text", text: p["text"] as string }))
+      .filter((p) => p.text.length > 0)
+  } else if (typeof raw["text"] === "string" && raw["text"].length > 0) {
+    parts = [{ type: "text", text: raw["text"] }]
+  } else if (Array.isArray(raw["parts"])) {
+    parts = raw["parts"]
+  }
+  const info: Record<string, unknown> = { ...raw, ...(type !== undefined ? { type } : {}), ...(type !== undefined ? { role: type } : {}) }
+  return { ...raw, info, parts }
+}
+
+// V1-shaped HostClient over the V2 session domain. The host surface is
+// SessionDomain (@opencode/plugin 2.5.1 promise/session.d.ts:216): flat
+// inputs {sessionID, title?, text:string, ...} for list/create/get/remove/
+// prompt/synthetic/interrupt/update/switchModel/context, and message
+// listing via session.context({sessionID}) -> SessionMessageInfo[] (the
+// generated client exposes message.list, which the plugin Context does not
+// pick). Every method the host actually provides is forwarded for real;
+// a method the host does not provide throws an explicit error - never an
+// empty-success stub (the previous messages()=({data:[]}) /
+// abort()=({}) stubs silently broke child-session execution: workflow-dag
+// could not create a child (no create), could not poll its messages, and
+// the orchestration ledger's runner failed every task with
+// "client.session.create is not a function").
+export function clientFromV2(ctx: V2Context): HostClient {
   const session = asRecord(ctx.session)
-  const prompt = session["prompt"]
-  const call = async (input: { path: { id: string }; body: Record<string, unknown> }): Promise<unknown> => {
-    if (typeof prompt === "function") {
-      return (prompt as (a: unknown) => Promise<unknown>)({ sessionID: input.path.id, ...input.body })
+  const messageDomain = asRecord(asRecord(ctx)["message"])
+  const bound = (owner: Record<string, unknown>, name: string): ((input: unknown) => Promise<unknown>) | undefined => {
+    const fn = owner[name]
+    if (typeof fn !== "function") return undefined
+    return (input: unknown) => (fn as (this: unknown, i: unknown) => Promise<unknown>).call(owner, input)
+  }
+  const notProvided = (name: string): never => {
+    throw new Error(`V2 host does not provide session.${name} (clientFromV2 cannot forward it)`)
+  }
+  const bodyOf = (input: unknown): Record<string, unknown> => {
+    const rec = isRecordValue(input) ? input : {}
+    return isRecordValue(rec["body"]) ? rec["body"] : rec
+  }
+  const sessionIDOf = (input: unknown): string => {
+    const rec = isRecordValue(input) ? input : {}
+    const path = isRecordValue(rec["path"]) ? rec["path"] : {}
+    const id = (typeof path["id"] === "string" ? path["id"] : undefined)
+      ?? (typeof rec["sessionID"] === "string" ? rec["sessionID"] : undefined)
+      ?? (typeof rec["id"] === "string" ? rec["id"] : undefined)
+    if (id === undefined || id.length === 0) throw new Error("V2 session forwarding: sessionID missing on V1-shaped input (expected path.id or sessionID)")
+    return id
+  }
+  const textOf = (body: Record<string, unknown>, input: unknown): string | undefined => {
+    if (typeof body["text"] === "string" && body["text"].length > 0) return body["text"]
+    if (Array.isArray(body["parts"])) {
+      const texts = body["parts"]
+        .filter((p): p is Record<string, unknown> => isRecordValue(p))
+        .map((p) => (typeof p["text"] === "string" ? p["text"] : undefined))
+        .filter((t): t is string => t !== undefined && t.length > 0)
+      if (texts.length > 0) return texts.join("")
     }
-    return {}
+    const promptField = body["prompt"]
+    if (typeof promptField === "string" && promptField.length > 0) return promptField
+    if (isRecordValue(promptField) && typeof promptField["text"] === "string" && promptField["text"].length > 0) return promptField["text"]
+    if (isRecordValue(input) && typeof input["text"] === "string" && input["text"].length > 0) return input["text"]
+    if (typeof body["system"] === "string" && body["system"].length > 0) return body["system"]
+    return undefined
+  }
+  const modelRefOf = (value: unknown): Record<string, unknown> => {
+    if (typeof value === "string" && value.length > 0) {
+      const slash = value.indexOf("/")
+      return slash > 0 ? { providerID: value.slice(0, slash), id: value.slice(slash + 1) } : { id: value }
+    }
+    if (isRecordValue(value)) {
+      const id = (typeof value["id"] === "string" ? value["id"] : undefined) ?? (typeof value["modelID"] === "string" ? value["modelID"] : undefined)
+      const providerID = typeof value["providerID"] === "string" ? value["providerID"] : undefined
+      const variant = typeof value["variant"] === "string" ? value["variant"] : undefined
+      if (id !== undefined) return { ...(providerID !== undefined ? { providerID } : {}), id, ...(variant !== undefined ? { variant } : {}) }
+    }
+    throw new Error("V2 session forwarding: model must be a \"provider/id\" string or an {id, providerID} record")
+  }
+  const promptArgs = (input: unknown): { body: Record<string, unknown>; sessionID: string; text: string } => {
+    const body = bodyOf(input)
+    const text = textOf(body, input)
+    if (text === undefined) throw new Error("V2 prompt forwarding: no text in V1 body (expected body.text or body.parts[].text)")
+    return { body, sessionID: sessionIDOf(input), text }
+  }
+  const doPrompt = async (input: unknown): Promise<unknown> => {
+    const promptFn = bound(session, "prompt")
+    if (!promptFn) return notProvided("prompt")
+    const { body, sessionID, text } = promptArgs(input)
+    const delivery = body["delivery"] === "steer" || body["delivery"] === "queue" ? body["delivery"] : undefined
+    const resume = typeof body["resume"] === "boolean" ? body["resume"] : undefined
+    const metadata = isRecordValue(body["metadata"]) ? body["metadata"] : undefined
+    const id = typeof body["id"] === "string" ? body["id"] : undefined
+    return promptFn({ sessionID, text, ...(id !== undefined ? { id } : {}), ...(delivery !== undefined ? { delivery } : {}), ...(resume !== undefined ? { resume } : {}), ...(metadata !== undefined ? { metadata } : {}) })
+  }
+  const doPromptAsync = async (input: unknown): Promise<unknown> => {
+    const body = bodyOf(input)
+    // PromptGate noReply injections are synthetic messages on V2
+    // (SessionSyntheticInput {sessionID, text, resume?}), not user turns.
+    if (body["noReply"] === true) {
+      const syntheticFn = bound(session, "synthetic")
+      if (syntheticFn) {
+        const { body: b, sessionID, text } = promptArgs(input)
+        const metadata = isRecordValue(b["metadata"]) ? b["metadata"] : undefined
+        const description = typeof b["description"] === "string" ? b["description"] : undefined
+        const resume = typeof b["resume"] === "boolean" ? b["resume"] : true
+        return syntheticFn({ sessionID, text, resume, ...(description !== undefined ? { description } : {}), ...(metadata !== undefined ? { metadata } : {}) })
+      }
+    }
+    return doPrompt(input)
   }
   return {
     session: {
-      prompt: call,
-      promptAsync: call,
-      messages: async () => ({ data: [] }),
-      abort: async () => ({}),
+      prompt: doPrompt,
+      promptAsync: doPromptAsync,
+      create: async (input: { body: Record<string, unknown> }) => {
+        const createFn = bound(session, "create")
+        if (!createFn) return notProvided("create")
+        const body = bodyOf(input)
+        const args: Record<string, unknown> = {}
+        for (const key of ["title", "parentID", "agent", "metadata", "permissions"]) {
+          if (body[key] !== undefined) args[key] = body[key]
+        }
+        if (typeof body["id"] === "string") args["id"] = body["id"]
+        if (body["model"] !== undefined) args["model"] = modelRefOf(body["model"])
+        if (isRecordValue(body["location"]) && typeof body["location"]["directory"] === "string") args["location"] = { directory: body["location"]["directory"] }
+        return createFn(args)
+      },
+      list: async (input?: Record<string, unknown>) => {
+        const listFn = bound(session, "list")
+        if (!listFn) return notProvided("list")
+        const src = isRecordValue(input) && isRecordValue(input["query"]) ? input["query"] : (isRecordValue(input) ? input : {})
+        const args: Record<string, unknown> = {}
+        for (const key of ["limit", "order", "search", "parentID", "directory", "project", "subpath", "cursor", "archived"]) {
+          if (src[key] !== undefined) args[key] = src[key]
+        }
+        return listFn(args)
+      },
+      get: async (input: { path: { id: string } }) => {
+        const getFn = bound(session, "get")
+        if (!getFn) return notProvided("get")
+        return getFn({ sessionID: sessionIDOf(input) })
+      },
+      update: async (input: { path: { id: string }; body: Record<string, unknown> }) => {
+        const body = bodyOf(input)
+        if (body["model"] !== undefined) {
+          const switchFn = bound(session, "switchModel")
+          if (!switchFn) return notProvided("switchModel (via session.update with body.model)")
+          return switchFn({ sessionID: sessionIDOf(input), model: modelRefOf(body["model"]) })
+        }
+        const updateFn = bound(session, "update")
+        if (!updateFn) return notProvided("update")
+        const args: Record<string, unknown> = { sessionID: sessionIDOf(input) }
+        if (typeof body["title"] === "string") args["title"] = body["title"]
+        if (isRecordValue(body["metadata"])) args["metadata"] = body["metadata"]
+        if (Array.isArray(body["permissions"])) args["permissions"] = body["permissions"]
+        if (typeof body["archived"] === "boolean") args["archived"] = body["archived"]
+        return updateFn(args)
+      },
+      remove: async (input: { path: { id: string } }) => {
+        const removeFn = bound(session, "remove")
+        if (!removeFn) return notProvided("remove")
+        return removeFn({ sessionID: sessionIDOf(input) })
+      },
+      messages: async (input: { path: { id: string } }) => {
+        const sessionID = sessionIDOf(input)
+        const listFn = bound(messageDomain, "list")
+        const contextFn = bound(session, "context")
+        const messagesFn = bound(session, "messages")
+        let raw: unknown
+        if (listFn) raw = await listFn({ sessionID })
+        else if (contextFn) raw = await contextFn({ sessionID })
+        else if (messagesFn) raw = await messagesFn({ sessionID })
+        else throw new Error("V2 host provides no session message list (no message.list, session.context, or session.messages on the host ctx; clientFromV2 cannot poll child sessions)")
+        const arr = Array.isArray(raw) ? raw
+          : isRecordValue(raw) && Array.isArray(raw["data"]) ? raw["data"]
+          : isRecordValue(raw) && Array.isArray(raw["messages"]) ? raw["messages"]
+          : undefined
+        if (arr === undefined) throw new Error("V2 host session message list returned a non-list shape (expected an array or {data: [...]})")
+        return { data: arr.map((m) => toV1Message(m)).filter((m): m is Record<string, unknown> => m !== undefined) }
+      },
+      abort: async (input: { path: { id: string } }) => {
+        const interruptFn = bound(session, "interrupt")
+        if (!interruptFn) return notProvided("interrupt (via session.abort)")
+        const body = bodyOf(input)
+        const resume = typeof body["resume"] === "boolean" ? body["resume"] : undefined
+        return interruptFn({ sessionID: sessionIDOf(input), ...(resume !== undefined ? { resume } : {}) })
+      },
     },
   }
 }

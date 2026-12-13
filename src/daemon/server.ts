@@ -1,11 +1,14 @@
 import { loadRegistry } from "./registry.ts"
 import { ackDelivery, enqueueDelivery, listDeliveries, pendingCount } from "./queue.ts"
+import { handleDoriDaemonRoute, type DoriTimersStatusSource } from "./dori-timers.ts"
+import { handlePushRoute } from "./push.ts"
 
 export interface StartDeviceDaemonOptions {
   agentDir: string
   port?: number
   host?: string
   allowLan?: boolean
+  timers?: unknown
 }
 
 export interface DeviceDaemonHandle {
@@ -44,7 +47,7 @@ function displayHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
 }
 
-async function handleRequest(req: Request, agentDir: string): Promise<Response> {
+async function handleRequest(req: Request, agentDir: string, timers?: unknown): Promise<Response> {
   const url = new URL(req.url)
   const path = url.pathname.length > 1 && url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname
   const method = req.method.toUpperCase()
@@ -95,6 +98,38 @@ async function handleRequest(req: Request, agentDir: string): Promise<Response> 
     return jsonResponse({ ok: true, id: id.endsWith(".json") ? id.slice(0, -".json".length) : id })
   }
 
+  if (path === "/dori/status" || path === "/dori/inbox" || path === "/mesh/status") {
+    let parsedBody: unknown
+    if (method === "POST") {
+      const text = await req.text()
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return errorResponse("body too large", 413)
+      try {
+        parsedBody = JSON.parse(text) as unknown
+      } catch {
+        return errorResponse("invalid JSON body", 400)
+      }
+    }
+    const routed = handleDoriDaemonRoute(path, method, { agentDir, timers: timers as DoriTimersStatusSource | undefined }, parsedBody)
+    if (routed !== undefined) return jsonResponse(routed.body, routed.status)
+  }
+
+  if (path === "/push/subscribe" || path === "/push/subscriptions") {
+    let parsedBody: unknown
+    if (method === "POST" || method === "DELETE") {
+      const text = await req.text()
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return errorResponse("body too large", 413)
+      if (text.trim() !== "") {
+        try {
+          parsedBody = JSON.parse(text) as unknown
+        } catch {
+          return errorResponse("invalid JSON body", 400)
+        }
+      }
+    }
+    const routed = handlePushRoute(path, method, agentDir, parsedBody)
+    if (routed !== undefined) return jsonResponse(routed.body, routed.status)
+  }
+
   return errorResponse("not found", 404)
 }
 
@@ -116,12 +151,13 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
     throw new Error("port must be an integer in 0..65535")
   }
   const agentDir = opts.agentDir
+  const timers = opts.timers
   const server = Bun.serve({
     hostname: host,
     port,
     async fetch(req: Request): Promise<Response> {
       try {
-        return await handleRequest(req, agentDir)
+        return await handleRequest(req, agentDir, timers)
       } catch (error) {
         return errorResponse(errorMessage(error), 500)
       }

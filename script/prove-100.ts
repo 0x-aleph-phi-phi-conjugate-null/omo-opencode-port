@@ -2,7 +2,8 @@
 // denominator in .omo/plans/omo-opencode-port/coverage-ledger.md) must be
 // present in THIS plugin, checked by execution. Exit 1 on any FAIL.
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -19,29 +20,39 @@ function check(label: string, ok: boolean, detail = ""): void {
 }
 const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex")
 
-// --- A. Microlith registry: exactly the 35 allowlisted microliths ---
+// --- A. Microlith registry: exactly the 46 allowlisted microliths ---
 // 28 original + 7 formerly excluded units implemented as microliths:
 // device-relay-protocol, device-bootstrap, cold-wake, desktop-toolkit,
-// browser-bridge, relay, remote-sessions. Missing microliths FAIL loudly
-// here until they are wired into the registry.
+// browser-bridge, relay, remote-sessions, plus lane-runtime and
+// term-gateway (W1), plus dori-lanes (W2), plus dori-gate and
+// dori-watchers (W3), plus dori-messenger (W4), plus mesh-pairing (W5),
+// plus remote-exec, fleet, bunshin, and mesh-vault (W6).
+// Missing microliths FAIL loudly here until they are wired into the registry.
 const mod = await import("../src/index.ts")
-const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions"]
+const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault"]
 const names = mod.createRegistry().names()
-check("A microlith registry == 35 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("A microlith registry == 46 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 
-// --- B. Composed tools: exactly the 101 allowlisted tools ---
+// --- B. Composed tools: exactly the 154 allowlisted tools ---
 // 69 host-proven tools plus the new microlith claims on disk (browser-bridge
 // 10, desktop-toolkit 9, remote-sessions 5, cold-wake 2, device-bootstrap 2,
-// device-relay-protocol 1, relay 3).
+// device-relay-protocol 1, relay 3, lane-runtime 3, term-gateway 5,
+// dori-lanes 6, dori-gate 5, dori-watchers 7, dori-messenger 3,
+// mesh-pairing 3, remote-exec 10, fleet 3, bunshin 4, mesh-vault 4).
 const { createFakeHost } = await import("../src/testing/fake-host.ts")
 const hooks = await mod.server({ client: createFakeHost(), directory: "/tmp", worktree: "/tmp" })
-const expectedTools = ["account_profiles", "account_status", "boulder_set_todos", "boulder_status", "browser_bridge_attach", "browser_bridge_click", "browser_bridge_evaluate", "browser_bridge_list_targets", "browser_bridge_navigate", "browser_bridge_screenshot", "browser_bridge_state", "browser_bridge_status", "browser_bridge_stop", "browser_bridge_type", "browser_status", "cold_wake", "cold_wake_status", "comment_check", "computer", "computer_resume", "computer_status", "computer_stop", "create_goal", "desktop_clipboard_read", "desktop_clipboard_write", "desktop_notify", "desktop_open", "desktop_show_html", "desktop_status", "desktop_toolkit", "desktop_window_activate", "desktop_windows", "device_bootstrap", "device_bootstrap_status", "device_relay_status", "doctor", "get_goal", "hashline_edit", "hashline_tag", "isolated_spawn", "kibitzer_drain", "kibitzer_enqueue", "kibitzer_grep", "kibitzer_memory_search", "kibitzer_nudge", "kibitzer_read", "kibitzer_session_entries", "kibitzer_status", "lsp_status", "memory_agreements", "memory_dream", "memory_facts", "memory_list", "memory_palace", "memory_people", "memory_recall", "memory_reflect", "memory_remember", "memory_search", "openclaw_dispatch", "relay_dispatch", "relay_result", "relay_status", "remote_create", "remote_interrupt", "remote_list", "remote_prompt", "remote_status", "setup_plan", "sync_approve", "sync_enable", "sync_pull", "sync_push", "sync_recover", "sync_status", "task_cancel", "task_create", "task_get", "task_list", "task_output", "task_send", "task_update", "team_create", "team_delete", "team_list", "team_send_message", "team_status", "team_task_create", "team_task_get", "team_task_list", "team_task_update", "telemetry_status", "tmux_capture", "tmux_send", "tmux_status", "ulw_execute", "ulw_loop", "ulw_research", "update_goal", "update_status", "workflow"]
+const expectedTools = ["account_profiles", "account_status", "backlog_add", "backlog_import", "backlog_list", "boulder_set_todos", "boulder_status", "browser_bridge_attach", "browser_bridge_click", "browser_bridge_evaluate", "browser_bridge_list_targets", "browser_bridge_navigate", "browser_bridge_screenshot", "browser_bridge_state", "browser_bridge_status", "browser_bridge_stop", "browser_bridge_type", "browser_status", "bunshin_fanout", "bunshin_mint_capability", "bunshin_policy", "bunshin_result", "cold_wake", "cold_wake_status", "comment_check", "computer", "computer_resume", "computer_status", "computer_stop", "create_goal", "desktop_clipboard_read", "desktop_clipboard_write", "desktop_notify", "desktop_open", "desktop_show_html", "desktop_status", "desktop_toolkit", "desktop_window_activate", "desktop_windows", "device_bootstrap", "device_bootstrap_status", "device_relay_status", "doctor", "duty_resume", "duty_status", "duty_stop", "fleet_fanout", "fleet_list", "fleet_stats", "file_fetch", "file_parse_ref", "get_goal", "hashline_edit", "hashline_tag", "isolated_spawn", "kibitzer_drain", "kibitzer_enqueue", "kibitzer_grep", "kibitzer_memory_search", "kibitzer_nudge", "kibitzer_read", "kibitzer_session_entries", "kibitzer_status", "lane_claim_done", "lane_checkpoint", "lane_done", "lane_merge", "lane_object_done", "lane_probe", "lane_read", "lane_ready", "lane_report", "lane_review", "lane_sessions", "lane_start", "lane_status", "lane_verify_pr", "loop_status", "lsp_status", "memory_agreements", "memory_dream", "memory_facts", "memory_list", "memory_palace", "memory_people", "memory_recall", "memory_reflect", "memory_remember", "memory_search", "mesh_pair", "mesh_revoke", "mesh_status", "messenger_send", "messenger_status", "messenger_transcribe", "net_close", "net_connect", "net_forward", "openclaw_dispatch", "relay_dispatch", "relay_result", "relay_status", "remote_create", "remote_exec", "remote_file_edit", "remote_file_list", "remote_file_read", "remote_file_write", "remote_interrupt", "remote_list", "remote_prompt", "remote_status", "restore_status", "setup_plan", "sync_approve", "sync_enable", "sync_pull", "sync_push", "sync_recover", "sync_status", "task_cancel", "task_create", "task_get", "task_list", "task_output", "task_send", "task_update", "team_create", "team_delete", "team_list", "team_send_message", "team_status", "team_task_create", "team_task_get", "team_task_list", "team_task_update", "telemetry_status", "term_list", "term_read", "term_run", "term_send", "term_wait", "tmux_capture", "tmux_send", "tmux_status", "ulw_execute", "ulw_loop", "ulw_research", "update_goal", "update_status", "vault_read", "vault_status", "vault_write", "workflow"]
 const actualTools = Object.keys(hooks.tool ?? {}).sort()
-check("B composed tools == 101 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
+check("B composed tools == 154 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
 
-// --- C. Skills: 27 staged, byte-identical to sources (20 shared + 7 senpi) ---
+// --- C. Skills: 31 staged (20 shared + 7 senpi byte-identical to their
+// sources, plus the own-source dori-mode and doriterm trio skills). Those
+// staged files ARE their sources (assets/skills/<name>/SKILL.md), so byte
+// equality would be self-comparison; instead this asserts the staged files
+// exist and the registry census claims them (via skills-runtime SKILL_NAMES).
 const sharedSkills = ["ast-grep", "browser", "coding-agent-sessions", "data-scientist", "debugging", "eval-integrity", "frontend", "git", "github", "init-deep", "lsp-setup", "programming", "refactor", "remove-ai-slops", "review-work", "ultimate-browsing", "ulw-execute", "ulw-plan", "ulw-research", "visual-qa"]
 const senpiSkills = ["visualize", "give-me-tips", "onboarding", "ultrawork", "ulw-loop", "mass-ulw", "hyperplan"]
+const ownSkills = ["dori-mode", "doriterm", "doriterm-setup", "doriterm-ultimate"]
 let skillsOk = true
 for (const n of sharedSkills) {
   const staged = join(PKG, "assets/skills", n, "SKILL.md")
@@ -53,7 +64,12 @@ for (const n of senpiSkills) {
   const source = join(REPO_PACKAGES, "omo-senpi/skills", n, "SKILL.md")
   if (!existsSync(staged) || sha(staged) !== sha(source)) { skillsOk = false; console.log(`  skill mismatch: ${n}`) }
 }
-check("C 27 skills staged byte-identical (20 shared + 7 senpi)", skillsOk)
+const censusSkills = mod.createRegistry().census().skills
+for (const n of ownSkills) {
+  const staged = join(PKG, "assets/skills", n, "SKILL.md")
+  if (!existsSync(staged) || !censusSkills.includes(n)) { skillsOk = false; console.log(`  own-source skill not staged+claimed: ${n}`) }
+}
+check("C 31 staged skills (20 shared + 7 senpi byte-identical, dori-mode + doriterm trio own-source staged + claimed)", skillsOk)
 
 // --- D. Ultrawork prompts: 6 files byte-identical to prompts-core ---
 let promptsOk = true
@@ -73,12 +89,12 @@ const census = mod.createRegistry().census()
 const allNames = [...census.features, ...census.tools, ...census.agents, ...census.commands, ...census.mcps, ...census.skills, ...actualTools]
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
 const FORBIDDEN_REMAINING = /^monitor($|_)|btw-side|btw_side|^btw$/
-check("E microlith registry == 35 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("E microlith registry == 46 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 check("E2 no legacy Senpi tool spellings (omo_desktop_toolkit/omo_browser_bridge/remote_attach/omo_remote)", ![...census.tools, ...actualTools].some((t) => LEGACY_TOOL_NAME.test(t)))
 check("E3 monitor/btw-side absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
 
 // --- F. Agents + commands registered ---
-check("F agents registered (planner/ulw-executor/ulw-researcher)", ["planner", "ulw-executor", "ulw-researcher"].every((a) => census.agents.includes(a)), census.agents.join(","))
+check("F agents registered (planner/ulw-executor/ulw-researcher/dori-lead/dori-reviewer)", ["planner", "ulw-executor", "ulw-researcher", "dori-lead", "dori-reviewer"].every((a) => census.agents.includes(a)), census.agents.join(","))
 check("F2 commands registered (/ulw-execute /ulw-research /dag ...)", census.commands.length >= 3, census.commands.join(","))
 
 // --- G. CLI verbs behave (doctor/setup/sync refusal) ---
@@ -109,6 +125,613 @@ const planFiles = ["contract.md", "PLAN.md", "ARCHITECTURE.md", "coverage-ledger
 check("J plan/evidence docs present", planFiles.every((f) => existsSync(join(PLAN_DIR, f))))
 const deepCount = readdirSync(join(PLAN_DIR, "research/deep")).filter((f) => f.endsWith(".md")).length
 check("J2 deep research files present (>=18)", deepCount >= 18, `${deepCount} files`)
+
+// --- K4. Binary absence (W1): absent hc refuses naming hc; lane local still answers ---
+try {
+  const { createTermGatewayFeature } = await import("../src/features/term-gateway.ts")
+  const { createLaneRuntimeFeature } = await import("../src/features/lane-runtime.ts")
+  type K4Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k4ToolCtx: Parameters<K4Tool["execute"]>[1] = { sessionID: "ses-k4", ask: async () => undefined, abort: () => {} }
+  const asRec = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [{ id: "ses-k4", title: "K4" }],
+    get: async () => ({ id: "ses-k4", title: "K4" }),
+    messages: async () => [{ info: { role: "assistant", finish: "stop" }, parts: [{ type: "text", text: "done" }] }],
+  }
+  const fakeInjector = { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false }
+
+  let termCalls = 0
+  const termFeature = createTermGatewayFeature({
+    whichFn: () => null,
+    runner: () => { termCalls++; return { status: 0, stdout: "[]", stderr: "" } },
+  })
+  type TermCtx = Parameters<typeof termFeature.init>[0]
+  const termReg = await termFeature.init({
+    log: () => {},
+    location: { directory: "/tmp", worktree: "/tmp" },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as TermCtx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: "/tmp", dataDir: "/tmp/k4-data", projectDir: "/tmp" },
+    injector: fakeInjector,
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const termTool = (termReg.tools as Record<string, K4Tool> | undefined)?.["term_list"]
+  const termResult = termTool !== undefined ? asRec(await termTool.execute({}, k4ToolCtx)) : {}
+  const termOk = termResult["ok"] === false && String(termResult["error"] ?? "").includes("hc") && termResult["missingBinary"] === "hc" && termCalls === 0
+
+  const laneFeature = createLaneRuntimeFeature({ whichFn: () => null })
+  type LaneCtx = Parameters<typeof laneFeature.init>[0]
+  const laneReg = await laneFeature.init({
+    log: () => {},
+    location: { directory: "/tmp", worktree: "/tmp" },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as LaneCtx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: "/tmp", dataDir: "/tmp/k4-data", projectDir: "/tmp" },
+    injector: fakeInjector,
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const laneTool = (laneReg.tools as Record<string, K4Tool> | undefined)?.["lane_probe"]
+  const laneResult = laneTool !== undefined ? asRec(await laneTool.execute({ sessionID: "ses-k4" }, k4ToolCtx)) : {}
+  const laneOk = laneResult["ok"] === true && laneResult["backend"] === "local" && laneResult["probe"] === "idle"
+
+  check(
+    "K4 binary absence: term_list refuses naming hc, lane_probe local still answers",
+    termOk && laneOk,
+    termOk && laneOk ? "hc absent refused, local probe idle" : `term=${JSON.stringify(termResult)} lane=${JSON.stringify(laneResult)} calls=${termCalls}`,
+  )
+} catch (err) {
+  check("K4 binary absence: term_list refuses naming hc, lane_probe local still answers", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K1. Lane lifecycle (W2): placement gate, evidence gate, clean done ---
+try {
+  const { createDoriLanesFeature } = await import("../src/features/dori-lanes.ts")
+  const { getLane } = await import("../src/features/dori-lane-store.ts")
+  type K1Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k1ToolCtx: Parameters<K1Tool["execute"]>[1] = { sessionID: "ses-k1", ask: async () => undefined, abort: () => {} }
+  const asRec = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir = mkdtempSync(join(tmpdir(), "k1-data-"))
+  const storeRoot = join(dataDir, "dori")
+  const feature = createDoriLanesFeature({
+    cwd: dataDir,
+    gitRunner: (argv) => argv[0] === "status" ? { status: 0, stdout: "" } : argv[0] === "rev-list" ? { status: 0, stdout: "0" } : { status: 0, stdout: "" },
+  })
+  type DoriCtx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const fakeInjector = { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as DoriCtx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir, projectDir: dataDir },
+    injector: fakeInjector,
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K1Tool> | undefined
+  const run = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const tool = tools?.[name]
+    return tool !== undefined ? asRec(await tool.execute(args, k1ToolCtx)) : {}
+  }
+  const noPlacement = await run("lane_start", { key: "k1-lane", placement: "web", brief: `# Brief
+
+No placement line.` })
+  const started = await run("lane_start", { key: "k1-lane", placement: "web", brief: `# Brief
+Placement: web
+
+Fix it.` })
+  const laneFileOk = existsSync(join(storeRoot, "lanes", "k1-lane.json"))
+  const readyNoEvidence = await run("lane_ready", { key: "k1-lane" })
+  const ready = await run("lane_ready", { key: "k1-lane", evidence: ["k1 proof"] })
+  const done = await run("lane_done", { key: "k1-lane" })
+  const storedStatus = getLane(storeRoot, "k1-lane")?.status
+  const ok = noPlacement["ok"] === false && started["ok"] === true && laneFileOk && readyNoEvidence["ok"] === false && ready["ok"] === true && done["ok"] === true && storedStatus === "done-claimed"
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K1 lane lifecycle: placement refusal, evidence refusal, clean done claims done",
+    ok,
+    ok ? "placement+evidence gates held, done-claimed stored" : `noPlacement=${JSON.stringify(noPlacement)} started=${JSON.stringify(started)} file=${laneFileOk} readyNoEvidence=${JSON.stringify(readyNoEvidence)} ready=${JSON.stringify(ready)} done=${JSON.stringify(done)} stored=${storedStatus ?? "missing"}`,
+  )
+} catch (err) {
+  check("K1 lane lifecycle: placement refusal, evidence refusal, clean done claims done", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K2. Gate discipline (W3): merge refuses without a receipt, a PASS
+// review writes a receipt at head, and a dry-run merge then succeeds ---
+try {
+  const { createDoriGateFeature } = await import("../src/features/dori-gate.ts")
+  type K2Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k2ToolCtx: Parameters<K2Tool["execute"]>[1] = { sessionID: "ses-k2", ask: async () => undefined, abort: () => {} }
+  const asRec = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir = mkdtempSync(join(tmpdir(), "k2-data-"))
+  const HEAD = "abc123head"
+  let mergeCalls = 0
+  const ghRunner = (argv: string[]) => {
+    if (argv[0] === "--version") return { status: 0, stdout: "gh version 2.0.0\n", stderr: "" }
+    if (argv[0] === "pr" && argv[1] === "view") {
+      return { status: 0, stdout: JSON.stringify({ headRefOid: HEAD, headRefName: "fix-login", baseRefName: "main", state: "OPEN" }), stderr: "" }
+    }
+    if (argv[0] === "pr" && argv[1] === "checks") {
+      return { status: 0, stdout: JSON.stringify([{ name: "ci", bucket: "pass", state: "SUCCESS" }]), stderr: "" }
+    }
+    if (argv[0] === "pr" && argv[1] === "merge") {
+      mergeCalls++
+      return { status: 0, stdout: "Merged\n", stderr: "" }
+    }
+    if (argv[0] === "run" && argv[1] === "list") {
+      return { status: 0, stdout: JSON.stringify([{ databaseId: 9, status: "completed", conclusion: "success", workflowName: "CI", event: "pull_request", headSha: HEAD }]), stderr: "" }
+    }
+    return { status: 1, stdout: "", stderr: `unexpected gh argv: ${argv.join(" ")}` }
+  }
+  const feature = createDoriGateFeature({
+    ghRunner,
+    gitRunner: () => ({ status: 0, stdout: "" }),
+    reviewerPort: async () => ({ text: "Checked the diff.\nVERDICT: PASS\n" }),
+  })
+  type GateCtx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const fakeInjector = { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as GateCtx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir, projectDir: dataDir },
+    injector: fakeInjector,
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K2Tool> | undefined
+  const run = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const tool = tools?.[name]
+    return tool !== undefined ? asRec(await tool.execute(args, k2ToolCtx)) : {}
+  }
+  const refused = await run("lane_merge", { pr: "42", dryRun: true })
+  const review = await run("lane_review", { pr: "42", headSha: HEAD })
+  const receiptPath = typeof review["receiptPath"] === "string" ? review["receiptPath"] : ""
+  const receiptExists = receiptPath !== "" && existsSync(receiptPath)
+  const dryMerge = await run("lane_merge", { pr: "42", dryRun: true })
+  const ok =
+    refused["ok"] === false && refused["result"] === "MERGE_REFUSED" &&
+    review["ok"] === true && review["verdict"] === "PASS" && review["receiptWritten"] === true && receiptExists &&
+    dryMerge["ok"] === true && dryMerge["result"] === "MERGE_OK" && dryMerge["dryRun"] === true && mergeCalls === 0
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K2 gate discipline: merge refuses without receipt, PASS review writes receipt, dry-run merge OK",
+    ok,
+    ok ? "no-receipt MERGE_REFUSED, receipt at head, MERGE_OK dryRun, gh merge never called" : `refused=${JSON.stringify(refused)} review=${JSON.stringify(review)} receipt=${receiptExists} dryMerge=${JSON.stringify(dryMerge)} mergeCalls=${mergeCalls}`,
+  )
+} catch (err) {
+  check("K2 gate discipline: merge refuses without receipt, PASS review writes receipt, dry-run merge OK", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K3. Ceremony split (W5): mesh_pair/mesh_revoke refuse in-plugin with
+// CLI guidance and no secret-shaped fields; mesh pair refuses without a
+// TTY; mesh status works non-TTY and reports degraded without doriface-host ---
+try {
+  const { createMeshPairingFeature } = await import("../src/features/mesh-pairing.ts")
+  const { runMeshCli } = await import("../src/cli/mesh.ts")
+  type K3Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k3ToolCtx: Parameters<K3Tool["execute"]>[1] = { sessionID: "ses-k3", ask: async () => undefined, abort: () => {} }
+  const asRec = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir = mkdtempSync(join(tmpdir(), "k3-data-"))
+  const SENTINEL = "k3-sentinel-secret-value"
+  const absentHost = () => ({ present: false })
+  const feature = createMeshPairingFeature({ hostProbe: absentHost, loadRegistry: () => [] })
+  type MeshCtx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const fakeInjector = { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as MeshCtx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir, projectDir: dataDir },
+    injector: fakeInjector,
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K3Tool> | undefined
+  const runTool = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const tool = tools?.[name]
+    return tool !== undefined ? asRec(await tool.execute(args, k3ToolCtx)) : {}
+  }
+  const pair = await runTool("mesh_pair", { deviceID: "dev-1", secret: SENTINEL, token: SENTINEL })
+  const revoke = await runTool("mesh_revoke", { deviceID: "dev-1", secret: SENTINEL })
+  const refusalKeys = new Set(["ok", "refused", "error", "guidance"])
+  const noSecretFields = [pair, revoke].every(
+    (result) => Object.keys(result).every((key) => refusalKeys.has(key)) && !JSON.stringify(result).includes(SENTINEL),
+  )
+  const pairOk = pair["ok"] === false && pair["refused"] === true && String(pair["guidance"] ?? "").includes("omo-port mesh pair")
+  const revokeOk = revoke["ok"] === false && revoke["refused"] === true && String(revoke["guidance"] ?? "").includes("omo-port mesh revoke")
+
+  let runnerCalls = 0
+  const pairCli = runMeshCli(["pair"], {
+    isTTY: false,
+    agentDir: dataDir,
+    hostProbe: absentHost,
+    loadRegistry: () => [],
+    runner: () => { runnerCalls++; return { status: 0, stdout: "", stderr: "" } },
+  })
+  const pairCliOk = pairCli.code !== 0 && pairCli.lines.join("\n").includes("TTY required") && runnerCalls === 0
+  const statusCli = runMeshCli(["status"], { isTTY: false, agentDir: dataDir, hostProbe: absentHost, loadRegistry: () => [] })
+  const statusOk = statusCli.code === 0 && statusCli.lines.join("\n").includes("degraded")
+
+  const ok = pairOk && revokeOk && noSecretFields && pairCliOk && statusOk
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K3 ceremony split: mesh_pair/mesh_revoke refuse in-plugin with CLI guidance and no secret fields, mesh pair refuses without TTY, mesh status degraded ok non-TTY",
+    ok,
+    ok ? "in-plugin refusals guided+secret-free, TTY gate held, status degraded code 0" : `pair=${JSON.stringify(pair)} revoke=${JSON.stringify(revoke)} noSecretFields=${noSecretFields} pairCli=${JSON.stringify(pairCli)} runnerCalls=${runnerCalls} statusCli=${JSON.stringify(statusCli)}`,
+  )
+} catch (err) {
+  check("K3 ceremony split: mesh_pair/mesh_revoke refuse in-plugin with CLI guidance and no secret fields, mesh pair refuses without TTY, mesh status degraded ok non-TTY", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K5. Remote-exec discipline (W6): shell strings and tilde writes
+// refuse before spawning; a file_fetch sha256 mismatch leaves the
+// pre-existing local file untouched ---
+try {
+  const { createRemoteExecFeature } = await import("../src/features/remote-exec.ts")
+  type RemoteExecSpawnPort = import("../src/features/remote-exec.ts").RemoteExecSpawnPort
+  type K5Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k5ToolCtx: Parameters<K5Tool["execute"]>[1] = { sessionID: "ses-k5", ask: async () => undefined, abort: () => {} }
+  const asRec5 = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir = mkdtempSync(join(tmpdir(), "k5-data-"))
+  const remoteFiles = new Map<string, Uint8Array>([["dir/note.txt", new TextEncoder().encode("tampered bytes")]])
+  let spawnCalls = 0
+  const spawn: RemoteExecSpawnPort = (binary, args, options) => {
+    spawnCalls++
+    void binary
+    void options
+    const remoteArgv = args[0] === "exec" ? args.slice(args.indexOf("--") + 1) : args.slice(2)
+    const cmd = remoteArgv[0] ?? ""
+    const rest = remoteArgv.slice(1)
+    if (cmd === "cat") {
+      const data = remoteFiles.get(rest[0] ?? "")
+      return data === undefined ? { status: 1, stdout: "", stderr: "no such file" } : { status: 0, stdout: new Uint8Array(data), stderr: "" }
+    }
+    if (cmd === "stat") {
+      const data = remoteFiles.get(rest[2] ?? "")
+      return data === undefined ? { status: 1, stdout: "", stderr: "no such file" } : { status: 0, stdout: `${data.length}\n`, stderr: "" }
+    }
+    if (cmd === "dd") {
+      const ifArg = rest.find((arg) => arg.startsWith("if=")) ?? ""
+      const skip = Number.parseInt(rest.find((arg) => arg.startsWith("skip="))?.slice("skip=".length) ?? "0", 10)
+      const count = Number.parseInt(rest.find((arg) => arg.startsWith("count="))?.slice("count=".length) ?? "0", 10)
+      const data = remoteFiles.get(ifArg.slice("if=".length))
+      return data === undefined ? { status: 1, stdout: "", stderr: "no such file" } : { status: 0, stdout: data.slice(skip, skip + count), stderr: "" }
+    }
+    return { status: 0, stdout: "", stderr: "" }
+  }
+  const feature = createRemoteExecFeature({
+    spawn,
+    whichFn: (name) => `/fake/bin/${name}`,
+    remotes: [{ name: "alpha", kind: "ssh", host: "user@alpha.internal" }],
+  })
+  type K5Ctx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as K5Ctx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir, projectDir: dataDir },
+    injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K5Tool> | undefined
+  const run5 = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const tool = tools?.[name]
+    return tool !== undefined ? asRec5(await tool.execute(args, k5ToolCtx)) : {}
+  }
+  const shellString = await run5("remote_exec", { remote: "alpha", argv: "echo hi; rm -rf /" })
+  const callsAfterShell = spawnCalls
+  const tildeWrite = await run5("remote_file_write", { remote: "alpha", path: "~/evil.txt", content: "x" })
+  const callsAfterTilde = spawnCalls
+  const localPath = join(dataDir, "out.txt")
+  writeFileSync(localPath, "sentinel-original", "utf8")
+  const honestSha = createHash("sha256").update("honest bytes", "utf8").digest("hex")
+  const fetchResult = await run5("file_fetch", { ref: `doriterm://file/alpha/dir/note.txt?sha256=${honestSha}`, localPath })
+  const localUntouched = readFileSync(localPath, "utf8") === "sentinel-original"
+  const dirEntries = readdirSync(dataDir)
+  const ok =
+    shellString["ok"] === false && shellString["code"] === "shell_string_refused" && callsAfterShell === 0 &&
+    tildeWrite["ok"] === false && tildeWrite["code"] === "tilde_path" && callsAfterTilde === 0 &&
+    fetchResult["ok"] === false && fetchResult["code"] === "sha256_mismatch" && localUntouched && dirEntries.includes("out.txt") && !dirEntries.some((entry) => entry.includes(".part"))
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K5 remote-exec discipline: shell-string refused, tilde write refused, sha mismatch leaves local file untouched",
+    ok,
+    ok ? "shell+tilde refused pre-spawn, sha mismatch refused, local sentinel intact" : `shell=${JSON.stringify(shellString)} tilde=${JSON.stringify(tildeWrite)} fetch=${JSON.stringify(fetchResult)} calls=${callsAfterShell}/${callsAfterTilde} untouched=${localUntouched}`,
+  )
+} catch (err) {
+  check("K5 remote-exec discipline: shell-string refused, tilde write refused, sha mismatch leaves local file untouched", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K6. Fleet classification (W6): mixed fanout tallies are exact and a
+// signal flipped mid-fanout reports cancelled with the rest skipped ---
+try {
+  const { createFleetFeature } = await import("../src/features/fleet.ts")
+  type FleetExecutorPort = import("../src/features/fleet.ts").FleetExecutorPort
+  type FleetProbePort = import("../src/features/fleet.ts").FleetProbePort
+  type K6Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k6ToolCtx: Parameters<K6Tool["execute"]>[1] = { sessionID: "ses-k6", ask: async () => undefined, abort: () => {} }
+  const asRec6 = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir = mkdtempSync(join(tmpdir(), "k6-data-"))
+  const remotes = [
+    { name: "alpha", kind: "ssh" as const, host: "user@alpha.internal" },
+    { name: "beta", kind: "ssh" as const, host: "user@beta.internal" },
+    { name: "gamma", kind: "hc" as const, host: "gamma-host" },
+    { name: "delta", kind: "ssh" as const, host: "user@delta.internal" },
+  ]
+  const signal = { aborted: false }
+  let flipArmed = false
+  const execCalls: string[] = []
+  const executorPort: FleetExecutorPort = async (input) => {
+    execCalls.push(input.remote)
+    if (flipArmed && input.remote === "alpha") signal.aborted = true
+    return input.remote === "beta"
+      ? { ok: false, code: "remote_exit", error: "beta exploded", exitStatus: 3 }
+      : { ok: true, exitStatus: 0 }
+  }
+  const probePort: FleetProbePort = (input) => (input.remote === "gamma" ? "offline" : "online")
+  const feature = createFleetFeature({ remotes, executorPort, probePort })
+  type K6Ctx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as K6Ctx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir, projectDir: dataDir },
+    injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K6Tool> | undefined
+  const fanoutTool = tools?.["fleet_fanout"]
+  const mixed = fanoutTool !== undefined
+    ? asRec6(await fanoutTool.execute({ targets: ["alpha", "beta", "gamma", "delta", "alpha"], op: { argv: ["deploy", "--check"] } }, k6ToolCtx))
+    : {}
+  const mixedTallies = asRec6(mixed["tallies"])
+  const mixedOk = mixed["ok"] === true && mixed["cancelled"] === false && mixed["total"] === 5 &&
+    mixedTallies["fulfilled"] === 2 && mixedTallies["rejected"] === 1 && mixedTallies["skipped"] === 2 &&
+    JSON.stringify(execCalls) === JSON.stringify(["alpha", "beta", "delta"])
+  flipArmed = true
+  const callsBeforeCancel = execCalls.length
+  const cancelled = fanoutTool !== undefined
+    ? asRec6(await fanoutTool.execute({ targets: ["alpha", "beta", "gamma"], op: { argv: ["deploy"] }, signal }, k6ToolCtx))
+    : {}
+  const cancelledTallies = asRec6(cancelled["tallies"])
+  const cancelOk = cancelled["cancelled"] === true && cancelledTallies["fulfilled"] === 1 && cancelledTallies["skipped"] === 2 &&
+    execCalls.length === callsBeforeCancel + 1 && execCalls[execCalls.length - 1] === "alpha"
+  const ok = mixedOk && cancelOk
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K6 fleet classification: mixed fanout tallies exact, mid-fanout cancel reports cancelled",
+    ok,
+    ok ? "fulfilled 2 rejected 1 skipped 2, cancel flipped mid-fanout" : `mixed=${JSON.stringify(mixed)} calls=${JSON.stringify(execCalls)} cancelled=${JSON.stringify(cancelled)}`,
+  )
+} catch (err) {
+  check("K6 fleet classification: mixed fanout tallies exact, mid-fanout cancel reports cancelled", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K7. Bunshin idempotency (W6): a timed-out (indeterminate) step is
+// recorded and never re-runs on replay; an out-of-scope token refuses ---
+try {
+  const { generateCapabilityKeyPair } = await import("../src/features/bunshin-core.ts")
+  const { createBunshinFeature } = await import("../src/features/bunshin.ts")
+  type BunshinExecutorPort = import("../src/features/fleet.ts").FleetExecutorPort
+  type K7Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k7ToolCtx: Parameters<K7Tool["execute"]>[1] = { sessionID: "ses-k7", ask: async () => undefined, abort: () => {} }
+  const asRec7 = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const outcomesOf = (result: Record<string, unknown>): Array<Record<string, unknown>> =>
+    Array.isArray(result["outcomes"]) ? (result["outcomes"] as unknown[]).map(asRec7) : []
+  const dataDir = mkdtempSync(join(tmpdir(), "k7-data-"))
+  const pair = generateCapabilityKeyPair()
+  const privatePath = join(dataDir, "private.pem")
+  writeFileSync(privatePath, pair.privateKeyPem, { mode: 0o600 })
+  chmodSync(privatePath, 0o600)
+  const NOW7 = 1_700_000_000_000
+  let execCount = 0
+  const executorPort: BunshinExecutorPort = async (input) => {
+    execCount++
+    return input.argv[0] === "hang"
+      ? { ok: false, timedOut: true, code: "timeout", error: "timed out after budget" }
+      : { ok: true, exitStatus: 0, stdout: "ran" }
+  }
+  const feature = createBunshinFeature({
+    executorPort,
+    privateKeyRef: `file:${privatePath}`,
+    publicKeyPem: pair.publicKeyPem,
+    journalDir: join(dataDir, "journal"),
+    now: NOW7,
+  })
+  type K7Ctx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as K7Ctx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir, projectDir: dataDir },
+    injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K7Tool> | undefined
+  const run7 = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const tool = tools?.[name]
+    return tool !== undefined ? asRec7(await tool.execute(args, k7ToolCtx)) : {}
+  }
+  const minted = await run7("bunshin_mint_capability", { sub: "operator", scope: ["bunshin.exec"], ttlMs: 60_000 })
+  const token = typeof minted["token"] === "string" ? minted["token"] : ""
+  const fanoutArgs = {
+    taskId: "k7-task",
+    steps: [
+      { stepId: "hang", argv: ["hang"] },
+      { stepId: "after", argv: ["echo", "hi"] },
+    ],
+    targets: ["alpha"],
+    capabilityToken: token,
+  }
+  const first = await run7("bunshin_fanout", fanoutArgs)
+  const firstHang = outcomesOf(first)[0] ?? {}
+  const callsAfterFirst = execCount
+  const replay = await run7("bunshin_fanout", fanoutArgs)
+  const replayHang = outcomesOf(replay)[0] ?? {}
+  const readMinted = await run7("bunshin_mint_capability", { sub: "operator", scope: ["bunshin.read"], ttlMs: 60_000 })
+  const readToken = typeof readMinted["token"] === "string" ? readMinted["token"] : ""
+  const scoped = await run7("bunshin_fanout", { ...fanoutArgs, taskId: "k7-scope", capabilityToken: readToken })
+  const ok =
+    minted["ok"] === true && token !== "" &&
+    firstHang["status"] === "indeterminate" && firstHang["replayed"] === false && callsAfterFirst === 2 &&
+    replayHang["status"] === "indeterminate" && replayHang["replayed"] === true && execCount === 2 &&
+    scoped["ok"] === false && scoped["reason"] === "out_of_scope" && execCount === 2
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K7 bunshin idempotency: replay never re-runs indeterminate step, out-of-scope token refused with zero calls",
+    ok,
+    ok ? "indeterminate recorded once, replay skipped execution, scope refusal held" : `minted=${JSON.stringify(minted)} first=${JSON.stringify(first)} replay=${JSON.stringify(replay)} scoped=${JSON.stringify(scoped)} execCount=${execCount}`,
+  )
+} catch (err) {
+  check("K7 bunshin idempotency: replay never re-runs indeterminate step, out-of-scope token refused with zero calls", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K8. Vault secret hygiene (W6): a literal secret write refuses and
+// no vault tool result contains the sentinel attempted through it ---
+try {
+  const { createMeshVaultFeature } = await import("../src/features/mesh-vault.ts")
+  type K8Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k8ToolCtx: Parameters<K8Tool["execute"]>[1] = { sessionID: "ses-k8", ask: async () => undefined, abort: () => {} }
+  const asRec8 = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir = mkdtempSync(join(tmpdir(), "k8-data-"))
+  const SENTINEL8 = "SENTINEL-SECRET-VALUE-7f3a9c51-do-not-echo"
+  const feature = createMeshVaultFeature({})
+  type K8Ctx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as K8Ctx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir: join(dataDir, "data"), projectDir: dataDir },
+    injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const tools = reg.tools as Record<string, K8Tool> | undefined
+  const run8 = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const tool = tools?.[name]
+    return tool !== undefined ? asRec8(await tool.execute(args, k8ToolCtx)) : {}
+  }
+  const writeLiteral = await run8("vault_write", { refId: "api-key", secretRef: SENTINEL8 })
+  const writeExtra = await run8("vault_write", { refId: "api-key", secretRef: "env:MY_TOKEN", token: SENTINEL8 })
+  const writeOk = await run8("vault_write", { refId: "api-key", secretRef: "env:MY_TOKEN" })
+  const readOk = await run8("vault_read", { refId: "api-key" })
+  const readSecret = await run8("vault_read", { refId: "api-key", password: SENTINEL8 })
+  const status = await run8("vault_status", {})
+  const restore = await run8("restore_status", {})
+  const restoreEnroll = await run8("restore_status", { action: "enroll", secret: SENTINEL8 })
+  const allResults = [writeLiteral, writeExtra, writeOk, readOk, readSecret, status, restore, restoreEnroll]
+  const sentinelFree = allResults.every((result) => !JSON.stringify(result).includes(SENTINEL8))
+  const ok =
+    writeLiteral["ok"] === false && writeLiteral["reason"] === "literal_secret" &&
+    writeExtra["ok"] === false && writeExtra["reason"] === "secret_arg" &&
+    writeOk["ok"] === true && readOk["ok"] === true && readOk["metadataOnly"] === true &&
+    restore["readOnly"] === true && sentinelFree
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K8 vault hygiene: literal secret refused, sentinel absent from every vault tool result",
+    ok,
+    ok ? "literal+secret_arg refused, ref write/read metadata only, sentinel nowhere" : `writeLiteral=${JSON.stringify(writeLiteral)} writeExtra=${JSON.stringify(writeExtra)} writeOk=${JSON.stringify(writeOk)} readOk=${JSON.stringify(readOk)} restore=${JSON.stringify(restore)} sentinelFree=${sentinelFree}`,
+  )
+} catch (err) {
+  check("K8 vault hygiene: literal secret refused, sentinel absent from every vault tool result", false, err instanceof Error ? err.message : String(err))
+}
 
 console.log(`\nPROOF RESULT: ${pass} PASS, ${fail} FAIL`)
 process.exit(fail > 0 ? 1 : 0)

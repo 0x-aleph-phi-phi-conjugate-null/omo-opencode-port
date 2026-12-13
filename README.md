@@ -81,6 +81,26 @@ Relay and bunshin work goes through the companion daemon queue in `src/daemon/`.
 
 Pages land in `~/.omo/agent/pages/` as an HTML file and a JSON spec. The TUI plugin watches that directory and puts the latest page in the sidebar as terminal text, so a chart or table stays readable while work continues. The `omo-page` route opens the full page, with a terminal image when the spec carries one and the text view when it does not. The command palette entry is "OMO: open page".
 
+## Dori compatibility
+
+Dori lanes, gates, watchers, messenger, mesh, and the terminal substrate now run as microliths in this plugin on OpenCode surfaces. The waves landed in this order:
+
+- **W0 guardrails:** the license gate is recorded in `DORI-LICENSE-GATE.md`. Doctor probes for `hc`, `herdr`, `doriface-host`, and `gh` reporting a missing binary as a warning instead of crashing, plus kernel helpers for typed errors and atomic file writes.
+- **W1 lane-runtime and term-gateway:** `lane-runtime` probes local, remote, and tmux sessions behind one status vocabulary. `term-gateway` wraps the `hc` CLI for list, run, read, send, and wait. When `hc` is absent the term tools refuse and name the missing binary.
+- **W2 dori-lanes:** lane registry, briefs, reports, checkpoints, and inbox files live under the agent data directory. `lane_start` refuses a brief without placement, `lane_ready` refuses without evidence, and `lane_done` checks the lane is ready and clean before it claims done.
+- **W3 gate, watchers, and TUI:** `dori-gate` pins review receipts to an exact PR head and re-reads `Done =` signals at their sources before trusting them. `dori-watchers` runs the duty and hourly ticks from the companion daemon, with backlog and host guard predicates. The TUI lane board and footer status render from snapshot files.
+- **W4 messenger and prompts:** `dori-messenger` sends through one dispatch tool for Telegram, Slack, and Discord, and tokens stay in token files, never in tool arguments. The dori prompts and the `dori-mode` skill are rewritten own assets. `/dori` is the entry command.
+- **W5 mesh, push, and hardening:** `mesh_pair` and `mesh_revoke` refuse inside the plugin and point at the TTY CLI, which drives stock `doriface-host`. Push subscriptions live in the daemon. Hardening added session migrate and the one-tool `doriterm` MCP claim.
+- **W6 remote substrate:** `remote-exec` runs argv-only commands and hash-checked file transfers. `fleet`, `bunshin`, and `mesh-vault` add fanout classification, idempotent executor steps, and secret-ref-only vault reads.
+
+Current counts: 46 microliths, 154 tools, 5 agents, 18 commands, 2 MCPs (`lsp` and `doriterm`), and 31 staged skills. `bun run script/prove-100.ts` reports 28 PASS and 0 FAIL against those counts.
+
+License gate: see `DORI-LICENSE-GATE.md` in this package. Dori-superagent material is reimplemented here under SUL-1.0 terms. Doriterm code is AGPL-3.0-only and is not vendored into this plugin: `hc` and `doriface-host` run as external user-installed binaries, driven by CLI or loopback.
+
+Honest limits: 39 of the 162 mapped Dori capabilities are impossible on OpenCode surfaces by design and stay out. They are app shells, pane and window layouts, VT rendering, message-stream chrome, embedded browser panes, push receiver UI, and similar host-owned surfaces. A refusal that names an absent `hc` or `doriface-host` binary is correct behavior on a machine without those binaries, not a broken tool. Live dogfood against a real host is the next phase; see `DOGFOOD-PLAN.md` in the port plan directory. Test status at the final integrator run: 1538 pass and 1 known failure in the doctor staged-skill count test, being fixed in a separate lane.
+
+Quickstart: start a lane with `lane_start` using a brief that names its placement, then `lane_report` as work lands, `lane_ready` only when evidence exists, and the gate tools for review and merge. Type `/dori` in chat for the command surface. Watcher control runs through the `duty_status`, `duty_stop`, and `duty_resume` tools. From a terminal, use `omo-port mesh` for pairing ceremonies and the `omo-port heavy` and `omo-port build` groups for heavy slots and build gates.
+
 ## Develop
 
 ```bash

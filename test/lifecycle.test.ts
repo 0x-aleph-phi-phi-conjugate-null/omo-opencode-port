@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import { runCli } from "../src/cli/main.ts"
-import { CHECKS, createLifecycleFeature, runDoctor, setupPlan, updatePlan, type DoctorDeps, type DoctorReport } from "../src/features/lifecycle.ts"
+import { CHECKS, computeDefaultDoctorDeps, createLifecycleFeature, DOCTOR_BINARY_NAMES, MESSENGER_TOKEN_ENV_NAMES, messengerTokenRefStatuses, probeDoctorBinaries, runDoctor, setupPlan, updatePlan, type DoctorDeps, type DoctorReport } from "../src/features/lifecycle.ts"
 import type { FeatureContext } from "../src/kernel/micro-feature.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
 
@@ -129,7 +129,8 @@ describe("lifecycle companion CLI", () => {
     const parsed = JSON.parse(result.lines.join("\n")) as DoctorReport
     expect(result.code).toBe(0)
     expect(parsed.ok).toBe(true)
-    expect(parsed.checks).toHaveLength(5)
+    // 5 core checks plus 4 binary probes, terminal-runtime, and messenger-token-refs from the real default deps.
+    expect(parsed.checks).toHaveLength(11)
   })
 
   it("#given no TTY #when runCli runs setup --dry-run #then plan prints; without dry-run it refuses", () => {
@@ -152,5 +153,163 @@ describe("lifecycle companion CLI", () => {
     const account = runCli(["account", "status"], {})
     expect(account.lines.join("\n")).toContain("signed-in: false")
     expect(runCli(["thread", "list"], {}).lines).toEqual(["upstream sessions via opencode session list"])
+  })
+})
+
+describe("lifecycle doctor binary probes", () => {
+  const allPresentPaths: Record<string, string> = {
+    hc: "/fake/bin/hc",
+    herdr: "/fake/bin/herdr",
+    "doriface-host": "/fake/bin/doriface-host",
+    gh: "/fake/bin/gh",
+  }
+  const allVersions: Record<string, string> = {
+    hc: "hc 0.1.23",
+    herdr: "herdr 2.0.0",
+    "doriface-host": "doriface-host 1.4.0",
+    gh: "gh version 2.61.0",
+  }
+
+  function fakeWhich(paths: Record<string, string>): (name: string) => string | null {
+    return (name) => paths[name] ?? null
+  }
+
+  function fakeVersion(versions: Record<string, string>): (name: string) => string | null {
+    return (name) => versions[name] ?? null
+  }
+
+  function probedDeps(overrides: Partial<DoctorDeps>): DoctorDeps {
+    return { ...passingDeps, env: {}, ...overrides }
+  }
+
+  it("#given fake probes reporting every binary present with versions #when runDoctor runs #then each binary check passes with its version and herdr is the selected runtime", () => {
+    const report = runDoctor(probedDeps({ which: fakeWhich(allPresentPaths), binaryVersion: fakeVersion(allVersions) }))
+    for (const name of DOCTOR_BINARY_NAMES) {
+      expect(checkById(report, `binary-${name}`).status).toBe("pass")
+    }
+    expect(checkById(report, "binary-hc").detail).toContain("0.1.23")
+    expect(checkById(report, "binary-doriface-host").detail).toContain("1.4.0")
+    expect(checkById(report, "binary-gh").detail).toContain("2.61.0")
+    expect(checkById(report, "terminal-runtime").status).toBe("pass")
+    expect(checkById(report, "terminal-runtime").detail).toContain("herdr selected")
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given fake probes reporting every binary absent #when runDoctor runs #then each binary check warns, the runtime warns none, and ok stays true", () => {
+    const report = runDoctor(probedDeps({ which: fakeWhich({}), binaryVersion: fakeVersion({}) }))
+    for (const name of DOCTOR_BINARY_NAMES) {
+      const check = checkById(report, `binary-${name}`)
+      expect(check.status).toBe("warn")
+      expect(check.detail).toContain(name)
+    }
+    expect(checkById(report, "terminal-runtime").status).toBe("warn")
+    expect(checkById(report, "terminal-runtime").detail).toContain("none selected")
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given only hc and gh present #when runDoctor runs #then hc and gh pass, herdr and doriface-host warn, and hc is the selected runtime", () => {
+    const report = runDoctor(probedDeps({
+      which: fakeWhich({ hc: "/fake/bin/hc", gh: "/fake/bin/gh" }),
+      binaryVersion: fakeVersion(allVersions),
+    }))
+    expect(checkById(report, "binary-hc").status).toBe("pass")
+    expect(checkById(report, "binary-gh").status).toBe("pass")
+    expect(checkById(report, "binary-herdr").status).toBe("warn")
+    expect(checkById(report, "binary-doriface-host").status).toBe("warn")
+    expect(checkById(report, "terminal-runtime").detail).toContain("hc selected")
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given a present binary whose version probe throws #when runDoctor runs #then the check passes with version unknown instead of crashing", () => {
+    const report = runDoctor(probedDeps({
+      which: fakeWhich({ hc: "/fake/bin/hc" }),
+      binaryVersion: () => {
+        throw new Error("version probe boom")
+      },
+    }))
+    const hc = checkById(report, "binary-hc")
+    expect(hc.status).toBe("pass")
+    expect(hc.detail).toContain("version unknown")
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given a which probe that throws #when runDoctor runs #then binaries warn and doctor still returns a report", () => {
+    const report = runDoctor(probedDeps({
+      which: () => {
+        throw new Error("which boom")
+      },
+      binaryVersion: fakeVersion(allVersions),
+    }))
+    expect(checkById(report, "binary-hc").status).toBe("warn")
+    expect(checkById(report, "terminal-runtime").status).toBe("warn")
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given fake which and version fns #when probeDoctorBinaries runs #then results carry name, present, path, and sanitized version", () => {
+    const probes = probeDoctorBinaries(fakeWhich({ gh: "/fake/bin/gh" }), fakeVersion({ gh: "gh version 2.61.0 (2024)" }))
+    expect(probes.map((probe) => probe.name)).toEqual([...DOCTOR_BINARY_NAMES])
+    expect(probes.find((probe) => probe.name === "gh")).toEqual({ name: "gh", present: true, path: "/fake/bin/gh", version: "2.61.0" })
+    expect(probes.find((probe) => probe.name === "hc")).toEqual({ name: "hc", present: false })
+  })
+
+  it("#given fake absent probes #when runCli runs doctor #then warn lines render and exit stays 0", () => {
+    const result = runCli(["doctor"], {
+      doctorDeps: { ...passingDeps, which: () => null, binaryVersion: () => null, env: {} },
+    })
+    expect(result.code).toBe(0)
+    const out = result.lines.join("\n")
+    expect(out).toContain("binary-hc: warn")
+    expect(out).toContain("binary-doriface-host: warn")
+    expect(out).toContain("terminal-runtime: warn")
+    expect(out).toContain("messenger-token-refs: warn")
+  })
+})
+
+describe("lifecycle doctor messenger token refs", () => {
+  it("#given a telegram token file env var set to a secret value #when runDoctor runs #then the check reports configured booleans by env name and never the value", () => {
+    const secret = "super-secret-token-value-do-not-print"
+    const report = runDoctor({ ...passingDeps, env: { DORI_TELEGRAM_TOKEN_FILE: secret } })
+    const check = checkById(report, "messenger-token-refs")
+    expect(check.status).toBe("pass")
+    expect(check.detail).toContain("DORI_TELEGRAM_TOKEN_FILE configured")
+    expect(check.detail).toContain("DORI_SLACK_TOKEN_FILE not configured")
+    expect(check.detail).toContain("DORI_DISCORD_TOKEN_FILE not configured")
+    expect(JSON.stringify(report)).not.toContain(secret)
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given no messenger token env vars #when runDoctor runs #then messenger-token-refs warns by name and ok stays true", () => {
+    const report = runDoctor({ ...passingDeps, env: {} })
+    const check = checkById(report, "messenger-token-refs")
+    expect(check.status).toBe("warn")
+    for (const name of MESSENGER_TOKEN_ENV_NAMES) {
+      expect(check.detail).toContain(`${name} not configured`)
+    }
+    expect(report.ok).toBe(true)
+  })
+
+  it("#given a blank telegram token file env var #when messengerTokenRefStatuses runs #then it reports not configured for every ref", () => {
+    expect(messengerTokenRefStatuses({ DORI_TELEGRAM_TOKEN_FILE: "  " })).toEqual([
+      { name: "DORI_TELEGRAM_TOKEN_FILE", configured: false },
+      { name: "DORI_SLACK_TOKEN_FILE", configured: false },
+      { name: "DORI_DISCORD_TOKEN_FILE", configured: false },
+    ])
+  })
+})
+
+describe("lifecycle computeDefaultDoctorDeps probe wiring", () => {
+  it("#given fake which, version, and env options #when computeDefaultDoctorDeps runs #then the returned deps drive the probe checks without real binaries", () => {
+    const deps = computeDefaultDoctorDeps({
+      env: { DORI_SLACK_TOKEN_FILE: "/fake/slack-token" },
+      which: (name) => (name === "herdr" ? "/fake/bin/herdr" : null),
+      binaryVersion: (name) => (name === "herdr" ? "herdr 3.1.4" : null),
+    })
+    const report = runDoctor({ ...passingDeps, which: deps.which, binaryVersion: deps.binaryVersion, env: deps.env })
+    expect(checkById(report, "binary-herdr").status).toBe("pass")
+    expect(checkById(report, "binary-herdr").detail).toContain("3.1.4")
+    expect(checkById(report, "binary-hc").status).toBe("warn")
+    expect(checkById(report, "terminal-runtime").detail).toContain("herdr selected")
+    expect(checkById(report, "messenger-token-refs").detail).toContain("DORI_SLACK_TOKEN_FILE configured")
+    expect(JSON.stringify(report)).not.toContain("/fake/slack-token")
   })
 })

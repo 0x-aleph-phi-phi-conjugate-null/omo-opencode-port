@@ -34,6 +34,12 @@ export const SKILL_NAMES: readonly string[] = Object.freeze([
   "ulw-loop",
   "mass-ulw",
   "hyperplan",
+  // Own-source rewritten skill (assets/skills/dori-mode), staged in place.
+  "dori-mode",
+  // Own-source rewritten doriterm teaching skills, staged in place (Wave 6).
+  "doriterm",
+  "doriterm-setup",
+  "doriterm-ultimate",
 ])
 
 // Phase 0 decision (recorded): the shared git skill body replaces the builtin

@@ -8,6 +8,14 @@ export interface HostClient {
     promptAsync(input: { path: { id: string }; body: Record<string, unknown> }): Promise<unknown>
     messages(input: { path: { id: string } }): Promise<unknown>
     abort(input: { path: { id: string } }): Promise<unknown>
+    // Optional V1-shaped session methods. The V2 adapter's clientFromV2
+    // forwards these to the host's flat session domain when present and
+    // throws an explicit "not provided by host" error when absent.
+    create?(input: { body: Record<string, unknown> }): Promise<unknown>
+    list?(input?: Record<string, unknown>): Promise<unknown>
+    get?(input: { path: { id: string } }): Promise<unknown>
+    update?(input: { path: { id: string }; body: Record<string, unknown> }): Promise<unknown>
+    remove?(input: { path: { id: string } }): Promise<unknown>
   }
   [key: string]: unknown
 }

@@ -142,8 +142,15 @@ describe("computer tool gating", () => {
 })
 
 describe("computer status and control tools", () => {
-  test("#given the default unavailable engine #when computer_status probes #then it reports the D7 reason", async () => {
-    const { tools } = await setup()
+  test("#given no engine in an empty agent dir #when computer_status probes #then it reports the D7 reason", async () => {
+    const { tools } = await setupWithDeps({
+      engineOptions: {
+        env: {},
+        agentDir: makeTempDir("omo-computer-agent-"),
+        homeDir: makeTempDir("omo-computer-home-"),
+        destDir: makeTempDir("omo-computer-dest-"),
+      },
+    })
     const status = await call(tools["computer_status"]!, {}, makeToolCtx("main"))
     expect(status.available).toBe(false)
     expect(status.reason).toBe(UNAVAILABLE_ENGINE_REASON)

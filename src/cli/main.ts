@@ -1,14 +1,21 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs"
+import { accessSync, existsSync, statSync } from "node:fs"
+import { X_OK } from "node:constants"
 import { createInterface } from "node:readline/promises"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { canonicalAgentDir } from "../kernel/paths.ts"
+import { loadDurableConfig } from "../kernel/config.ts"
 import { daemonSocketPath } from "../features/device-bootstrap.ts"
 import { ensureDeviceKeys, pullNoteSync, pushNoteSync, readE2eeStatus } from "../features/sync-e2ee.ts"
 import { findDevice, loadRegistry, upsertDevice } from "../daemon/registry.ts"
 import { pendingCount } from "../daemon/queue.ts"
 import { wakeDevice, type WakeDeviceOptions, type WakeResult, type WakeRunner, type WakeVia } from "../daemon/wake.ts"
 import { startDeviceDaemon } from "../daemon/server.ts"
+import { startDoriTimers, type DoriTimersHandle } from "../daemon/dori-timers.ts"
+import { startMessengerLoops, type MessengerLoopsHandle } from "../daemon/messenger-loops.ts"
+import { MESSENGER_PLATFORMS, type MessengerPlatform } from "../features/dori-messenger.ts"
+import { dutyTick, hourlyTick, type GhRunner } from "../features/dori-watchers.ts"
+import type { TermGatewayPort, TermGatewayRunner, TermWhichFn } from "../features/term-gateway.ts"
 import {
   computeDefaultDoctorDeps,
   runDoctor,
@@ -29,6 +36,13 @@ import {
   type SyncReadLine,
   type SyncSubcommand,
 } from "../features/sync-ceremonies.ts"
+import { MESH_JOIN_PROMPT, MESH_PAIR_PROMPT, hasMeshSecretCliArg, runMeshCli } from "./mesh.ts"
+import { MIGRATE_USAGE, runMigrateCli, type MigrateCliDeps } from "./migrate.ts"
+import { TERM_USAGE, TERM_USAGE_EXIT, runTermCli, type TermCliDeps } from "./term.ts"
+import { runDutyCli, type DutyCliDeps } from "./duty.ts"
+import { DORI_EXT_COMMANDS, DORI_EXT_USAGE, runDoriExtCli } from "./dori-ext.ts"
+import { MIGRATE_EXIT, type MigrateInboxPort, type MigrateKind, type MigrateLanePort } from "../features/dori-migrate.ts"
+import { getLane, listInbox } from "../features/dori-lane-store.ts"
 
 // Companion CLI for the lifecycle microlith. Pure entry: runCli(argv, deps)
 // returns { code, lines }; the import.meta.main guard at the bottom is the
@@ -44,6 +58,7 @@ export interface DaemonServeResult {
   baseUrl: string
   port: number
   socketPath?: string
+  lines?: string[]
   close?: () => Promise<void> | void
 }
 
@@ -87,6 +102,19 @@ export interface CliDeps {
   wakeRunner?: WakeRunner
   daemonWakeUnit?: string
   daemonDeviceID?: string
+  meshAgentDir?: string
+  meshReadSecretLine?: (prompt: string) => string
+  migrateAgentDir?: string
+  migrateJournalDir?: string
+  termPort?: TermGatewayPort
+  termRunner?: TermGatewayRunner
+  termWhichFn?: TermWhichFn
+  termAgentDir?: string
+  termDataDir?: string
+  dutyDataDir?: string
+  dutyDoriRoot?: string
+  dutyAgentDir?: string
+  dutyGhRunner?: GhRunner
 }
 
 export interface CliResult {
@@ -101,7 +129,7 @@ export const DAEMON_SUBCOMMANDS = ["serve", "devices", "pair", "wake", "status"]
 export type DaemonSubcommand = (typeof DAEMON_SUBCOMMANDS)[number]
 const USAGE: string[] = [
   "usage: omo-port <command> [options]",
-  "commands: doctor [--json] | setup [--dry-run] | update [--apply] | account status | sync enable|approve|recover|ownership|status|push|pull | daemon serve|devices|pair|wake|status | thread list",
+  "commands: doctor [--json] | setup [--dry-run] | update [--apply] | account status | sync enable|approve|recover|ownership|status|push|pull | daemon serve|devices|pair|wake|status | mesh status|pair|join|revoke | term list|run|read|send|wait|kill|remove | duty status|stop|resume | backlog list|decide|drop|import | loop status | migrate [--dry-run] --lane <key> --to <herdr|hc|opencode> | heavy status|start|finish | build pass|handoff|status | agents status | host verify|update|install|uninstall | host service status | crash status | resume status | thread list",
 ]
 
 function normalizeArgv(argv: string[]): string[] {
@@ -203,16 +231,107 @@ function daemonServePendingLines(agentDir: string, port: number | undefined, sta
   ]
 }
 
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+// Messenger daemon config resolution (opt-in): the loops parser reads the
+// platforms.<p>.{tokenRef,ownerIds,channels} shape (see
+// parseDoriMessengerConfig); the section may live at the durable top level
+// ("dori-messenger" or "messenger") or inside the freeform [opencode]
+// block. Enabled means an explicit true: section.enabled === true (all
+// platforms), section.enabled.<platform> === true, or
+// section.platforms.<platform>.enabled === true. Anything else is off.
+function resolveMessengerDaemonConfig(durable: Record<string, unknown>): {
+  config?: Record<string, unknown>
+  enabled: boolean | Partial<Record<MessengerPlatform, boolean>>
+} {
+  const opencodeBlock = isRecordValue(durable["opencode"]) ? durable["opencode"] : undefined
+  const sectionRaw =
+    durable["dori-messenger"] ?? durable["messenger"] ?? opencodeBlock?.["dori-messenger"] ?? opencodeBlock?.["messenger"]
+  const section = isRecordValue(sectionRaw) ? sectionRaw : undefined
+  if (section === undefined) return { enabled: false }
+  const enabledRaw = section["enabled"]
+  if (enabledRaw === true) return { config: section, enabled: true }
+  const perPlatform: Partial<Record<MessengerPlatform, boolean>> = {}
+  if (isRecordValue(enabledRaw)) {
+    for (const platform of MESSENGER_PLATFORMS) {
+      if (enabledRaw[platform] === true) perPlatform[platform] = true
+    }
+    return { config: section, enabled: perPlatform }
+  }
+  const platformsRaw = section["platforms"]
+  if (isRecordValue(platformsRaw)) {
+    for (const platform of MESSENGER_PLATFORMS) {
+      const platformRaw = platformsRaw[platform]
+      if (isRecordValue(platformRaw) && platformRaw["enabled"] === true) perPlatform[platform] = true
+    }
+  }
+  return { config: section, enabled: perPlatform }
+}
+
 async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServeResult> {
+  const dataDir = join(opts.agentDir, "opencode-port")
+  let timers: DoriTimersHandle | undefined
+  let messengerLoops: MessengerLoopsHandle | undefined
+  const lines: string[] = []
+  try {
+    timers = startDoriTimers({
+      agentDir: opts.agentDir,
+      dataDir,
+      watchers: {
+        dutyTick: (deps) => dutyTick({ ...deps, dataDir }),
+        hourlyTick: (deps) => hourlyTick({ ...deps, dataDir }),
+      },
+    })
+    lines.push("dori timers: running")
+  } catch (error) {
+    lines.push(`dori timers unavailable: ${errorLine(error)}`)
+  }
+  try {
+    const durable = await loadDurableConfig({ cwd: opts.agentDir }).catch(() => ({}))
+    const messengerConfig = resolveMessengerDaemonConfig(durable)
+    messengerLoops = startMessengerLoops({
+      agentDir: opts.agentDir,
+      dataDir,
+      ...(messengerConfig.config !== undefined ? { config: messengerConfig.config } : {}),
+      enabled: messengerConfig.enabled,
+      fetchFn: fetch,
+    })
+    const status = messengerLoops.status()
+    const active = MESSENGER_PLATFORMS.filter((platform) => status.platforms[platform].mode !== "not_configured")
+    lines.push(
+      active.length > 0
+        ? `messenger loops: running (${active.map((platform) => `${platform}=${status.platforms[platform].mode}`).join(", ")})`
+        : "messenger loops: not_configured (opt-in)",
+    )
+  } catch (error) {
+    messengerLoops = undefined
+    lines.push(`messenger loops unavailable: ${errorLine(error)}`)
+  }
   const handle = await startDeviceDaemon({
     agentDir: opts.agentDir,
     ...(opts.port !== undefined ? { port: opts.port } : {}),
+    ...(timers !== undefined ? { timers } : {}),
   })
   return {
     baseUrl: handle.baseUrl,
     port: handle.port,
     socketPath: handle.socketPath ?? daemonSocketPath(opts.agentDir),
-    close: handle.close,
+    lines,
+    close: async () => {
+      try {
+        messengerLoops?.stop()
+      } catch {
+        // Messenger stop is best effort; the daemon close below still runs.
+      }
+      try {
+        timers?.stop()
+      } catch {
+        // Timer stop is best effort; the daemon close below still runs.
+      }
+      await handle.close()
+    },
   }
 }
 
@@ -236,7 +355,7 @@ export async function runDaemonServeCli(deps: CliDeps, argsAfterServe: readonly 
   const serveFn = deps.daemonServe ?? defaultDaemonServe
   try {
     const result = await serveFn({ agentDir, port, status })
-    return { code: 0, lines: formatDaemonServeLines(result, agentDir, status), close: result.close }
+    return { code: 0, lines: [...formatDaemonServeLines(result, agentDir, status), ...(result.lines ?? [])], close: result.close }
   } catch (error) {
     return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
   }
@@ -266,7 +385,7 @@ function runDaemonServe(argsAfterServe: readonly string[], deps: CliDeps): CliRe
       )
       return { code: 0, lines: daemonServePendingLines(agentDir, port, status) }
     }
-    return { code: 0, lines: formatDaemonServeLines(maybe, agentDir, status) }
+    return { code: 0, lines: [...formatDaemonServeLines(maybe, agentDir, status), ...(maybe.lines ?? [])] }
   } catch (error) {
     return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
   }
@@ -485,6 +604,127 @@ function runSyncTransfer(sub: "push" | "pull", argsAfterSub: readonly string[], 
   }
 }
 
+// Migrate CLI wiring (async entry only; the sync runCli below never fakes a
+// run). Lane records carry no stored backend kind, so resolveLaneKind maps a
+// lane with a sessionID to "opencode" (the local host session it points at)
+// and declines (undefined) otherwise, which sends runMigrateCli down its
+// honest lane-not-found exit. The lane port adapts the session-runtime shape
+// honestly for the CLI context: probe answers from the lane store (opencode)
+// or a PATH presence scan (hc/herdr), while deliver/executeStep/rollbackStep
+// throw because no host-side delivery port exists in this process, so a real
+// run fails at the first delivery step with journal evidence instead of
+// pretending success. The inbox port reads queued entries from the lane
+// store; moveForwardMarker honestly reports moved:false because the store
+// has no forward-marker repoint API (the filesystem-default port is not used
+// here so lane-store state is never silently bypassed).
+function findBinaryOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  const pathValue = typeof env["PATH"] === "string" ? env["PATH"] : ""
+  if (pathValue === "") return undefined
+  const candidates = process.platform === "win32" ? [name, `${name}.exe`] : [name]
+  for (const dir of pathValue.split(delimiter)) {
+    if (dir === "") continue
+    for (const candidate of candidates) {
+      const full = join(dir, candidate)
+      try {
+        if (!statSync(full).isFile()) continue
+        if (process.platform !== "win32") accessSync(full, X_OK)
+        return full
+      } catch {
+        continue
+      }
+    }
+  }
+  return undefined
+}
+
+function buildMigrateDeps(deps: CliDeps, argsAfterMigrate: readonly string[]): MigrateCliDeps {
+  const { flags } = parseTransferArgs(argsAfterMigrate)
+  const agentDir =
+    flagValue(flags, "agent-dir") ??
+    deps.migrateAgentDir ??
+    deps.daemonAgentDir ??
+    deps.syncAgentDir ??
+    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir(deps.env ?? process.env))
+  const env = deps.env ?? process.env
+  const dataDir = join(agentDir, "opencode-port")
+  const storeRoot = join(dataDir, "dori")
+  const journalDir = deps.migrateJournalDir ?? join(dataDir, "dori", "migrations")
+  const safeGetLane = (laneKey: string) => {
+    try {
+      return getLane(storeRoot, laneKey)
+    } catch {
+      return undefined
+    }
+  }
+  const deliveryUnavailable = (step: string): never => {
+    throw new Error(`backend delivery not available in CLI context for step ${step}`)
+  }
+  const lanePort: MigrateLanePort = {
+    resolve: ({ laneKey }) => safeGetLane(laneKey) ?? null,
+    probe: async ({ laneKey, kind }: { laneKey: string; kind: MigrateKind }) => {
+      if (kind === "opencode") {
+        const lane = safeGetLane(laneKey)
+        if (lane === undefined) return { available: false, reason: `lane "${laneKey}" not found in lane store` }
+        return lane.sessionID !== undefined
+          ? { available: true }
+          : { available: false, reason: `lane "${laneKey}" has no local opencode sessionID` }
+      }
+      const binary = kind === "hc" ? "hc" : "herdr"
+      return findBinaryOnPath(binary, env) !== undefined
+        ? { available: true }
+        : { available: false, reason: `${binary} binary not found on PATH` }
+    },
+    deliver: async (input) => deliveryUnavailable(input.step),
+    executeStep: async (input) => deliveryUnavailable(input.step),
+    rollbackStep: async (input) => deliveryUnavailable(input.step),
+  }
+  const inboxPort: MigrateInboxPort = {
+    listQueued: (laneKey) => {
+      try {
+        return listInbox(storeRoot, laneKey, { state: "queued" }).map((entry) => ({ ...entry }))
+      } catch {
+        return []
+      }
+    },
+    moveForwardMarker: async ({ entries }) => ({ moved: false, count: entries.length }),
+    restoreForwardMarker: async () => ({ moved: false }),
+  }
+  return {
+    resolveLaneKind: (laneKey) => (safeGetLane(laneKey)?.sessionID !== undefined ? "opencode" : undefined),
+    lanePort,
+    inboxPort,
+    journalDir,
+    dataDir,
+  }
+}
+
+function buildTermCliDeps(deps: CliDeps): TermCliDeps {
+  return {
+    ...(deps.termPort !== undefined ? { port: deps.termPort } : {}),
+    ...(deps.termRunner !== undefined ? { runner: deps.termRunner } : {}),
+    ...(deps.termWhichFn !== undefined ? { whichFn: deps.termWhichFn } : {}),
+    ...(deps.termAgentDir !== undefined ? { termAgentDir: deps.termAgentDir } : {}),
+    ...(deps.termDataDir !== undefined ? { dataDir: deps.termDataDir } : {}),
+    ...(deps.daemonAgentDir !== undefined ? { daemonAgentDir: deps.daemonAgentDir } : {}),
+    ...(deps.syncAgentDir !== undefined ? { syncAgentDir: deps.syncAgentDir } : {}),
+    ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+  }
+}
+
+function buildDutyCliDeps(deps: CliDeps): DutyCliDeps {
+  return {
+    ...(deps.dutyDataDir !== undefined ? { dataDir: deps.dutyDataDir } : {}),
+    ...(deps.dutyDoriRoot !== undefined ? { doriRoot: deps.dutyDoriRoot } : {}),
+    ...(deps.dutyAgentDir !== undefined ? { dutyAgentDir: deps.dutyAgentDir } : {}),
+    ...(deps.dutyGhRunner !== undefined ? { ghRunner: deps.dutyGhRunner } : {}),
+    ...(deps.daemonAgentDir !== undefined ? { daemonAgentDir: deps.daemonAgentDir } : {}),
+    ...(deps.syncAgentDir !== undefined ? { syncAgentDir: deps.syncAgentDir } : {}),
+    ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+  }
+}
+
 export function runCli(argv: string[], deps: CliDeps = {}): CliResult {
   const args = normalizeArgv(argv)
   const [command, ...rest] = args
@@ -575,6 +815,53 @@ export function runCli(argv: string[], deps: CliDeps = {}): CliResult {
     return runDaemonWake(argsAfterSub, deps, isTTY)
   }
 
+  if (command === "mesh") {
+    return runMeshCli(rest, {
+      isTTY,
+      ...(deps.meshAgentDir !== undefined ? { meshAgentDir: deps.meshAgentDir } : {}),
+      ...(deps.daemonAgentDir !== undefined ? { daemonAgentDir: deps.daemonAgentDir } : {}),
+      ...(deps.syncAgentDir !== undefined ? { syncAgentDir: deps.syncAgentDir } : {}),
+      ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+      ...(deps.env !== undefined ? { env: deps.env } : {}),
+      ...(deps.meshReadSecretLine !== undefined ? { readSecretLine: deps.meshReadSecretLine } : {}),
+    })
+  }
+
+  if (command === "term") {
+    // The term-gateway port methods are async, so the real CLI entry
+    // awaits runTermCli in the main guard below (like migrate). This sync
+    // dispatch never fakes a run. No secret pre-read is needed for these
+    // verbs; send text is operator terminal text by design.
+    return {
+      code: TERM_USAGE_EXIT,
+      lines: ["term: async CLI entry required; run omo-port term list|run|read|send|wait|kill|remove ... from the terminal entrypoint", ...TERM_USAGE],
+    }
+  }
+
+  if (command === "duty" || command === "backlog" || command === "loop") {
+    return runDutyCli([command, ...rest], buildDutyCliDeps(deps))
+  }
+
+  if (command === "migrate") {
+    // migrate_run is async (lane-port probes and journaling); the real CLI
+    // entry awaits runMigrateCli in the main guard below. This sync dispatch
+    // never fakes a run.
+    return {
+      code: MIGRATE_EXIT.usage,
+      lines: ["migrate: async CLI entry required; run omo-port migrate [--dry-run] --lane <key> --to <kind> from the terminal entrypoint", ...MIGRATE_USAGE],
+    }
+  }
+
+  if ((DORI_EXT_COMMANDS as readonly string[]).includes(command)) {
+    // Wave 6 extensions are async (the host runner may answer
+    // asynchronously); the real CLI entry awaits runDoriExtCli in the main
+    // guard below, like migrate. This sync dispatch never fakes a run.
+    return {
+      code: 64,
+      lines: [`${command}: async CLI entry required; run omo-port ${command} ... from the terminal entrypoint`, ...DORI_EXT_USAGE],
+    }
+  }
+
   if (command === "thread") {
     if (rest[0] !== "list") return { code: 1, lines: [`unknown thread subcommand: ${rest[0] ?? ""}`, ...USAGE] }
     return { code: 0, lines: ["upstream sessions via opencode session list"] }
@@ -603,6 +890,48 @@ if (import.meta.main) {
       }
       process.exit(0)
     }
+    if (normalized[0] === "migrate") {
+      const outcome = await runMigrateCli(normalized.slice(1), buildMigrateDeps({}, normalized.slice(1)))
+      for (const line of outcome.lines) console.log(line)
+      process.exit(outcome.code)
+    }
+    if (normalized[0] === "term") {
+      const outcome = await runTermCli(normalized.slice(1), buildTermCliDeps({ env: process.env }))
+      for (const line of outcome.lines) console.log(line)
+      process.exit(outcome.code)
+    }
+    if ((DORI_EXT_COMMANDS as readonly string[]).includes(normalized[0] ?? "")) {
+      // No default hostRunner: host install/update/service actions stay
+      // plan-only until a runner is injected by a caller that owns one.
+      const outcome = await runDoriExtCli(normalized, {
+        dataDir: join(canonicalAgentDir(), "opencode-port"),
+        env: process.env,
+        isTTY,
+      })
+      for (const line of outcome.lines) console.log(line)
+      process.exit(outcome.code)
+    }
+    const meshSub = normalized[1]
+    const wantsMeshSecret =
+      isTTY &&
+      normalized[0] === "mesh" &&
+      (meshSub === "pair" || meshSub === "join") &&
+      !hasMeshSecretCliArg(normalized.slice(1))
+    let meshSecretLine: string | undefined
+    if (wantsMeshSecret) {
+      // Pre-read the one secret line here (async readline) and inject it as
+      // the synchronous reader runMeshCli expects; it never enters argv.
+      const rl = createInterface({ input: process.stdin, output: process.stderr })
+      try {
+        meshSecretLine = await rl.question(meshSub === "pair" ? MESH_PAIR_PROMPT : MESH_JOIN_PROMPT)
+      } catch {
+        // Stdin closed before a line arrived; mesh refuses with an empty-secret refusal.
+        meshSecretLine = undefined
+      } finally {
+        rl.close()
+      }
+    }
+    const preReadSecret = meshSecretLine
     const sub = normalized[1]
     const wantsPhrasePrompt =
       isTTY &&
@@ -621,7 +950,10 @@ if (import.meta.main) {
         rl.close()
       }
     }
-    const result = runCli(argv, { isTTY })
+    const result = runCli(argv, {
+      isTTY,
+      ...(preReadSecret !== undefined ? { meshReadSecretLine: () => preReadSecret } : {}),
+    })
     for (const line of result.lines) console.log(line)
     process.exit(result.code)
   })()

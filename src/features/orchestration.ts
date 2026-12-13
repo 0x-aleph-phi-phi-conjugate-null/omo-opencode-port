@@ -4,10 +4,10 @@ import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel
 export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled"
 export interface TaskRecord {
   id: string; title: string; status: TaskStatus; prompt: string
-  sessionID?: string; result?: string; createdAt: number; updatedAt: number
+  sessionID?: string; parentSessionID?: string; result?: string; createdAt: number; updatedAt: number
   dependsOn: string[]; messages: string[]; steerDegraded: boolean
 }
-export interface CreateTaskInput { title: string; prompt: string; dependsOn?: string[]; id?: string; sessionID?: string }
+export interface CreateTaskInput { title: string; prompt: string; dependsOn?: string[]; id?: string; sessionID?: string; parentSessionID?: string }
 export interface TaskOutput { id: string; status: TaskStatus; result: string | null; messages: string[]; steerDegraded: boolean }
 export interface OrchestrationConfig { maxConcurrent: number }
 
@@ -37,6 +37,7 @@ export interface SessionRunnerInput {
   prompt: string
   text: string
   sessionID?: string
+  parentSessionID?: string
   dependsOn: string[]
   signal?: AbortSignal
 }
@@ -178,7 +179,7 @@ export class TaskLedger {
     if (this.tasks.has(id)) throw new Error(`task already exists: ${id}`)
     const t = this.now()
     const task: TaskRecord = {
-      id, title, status: "queued", prompt, ...(input.sessionID ? { sessionID: input.sessionID } : {}),
+      id, title, status: "queued", prompt, ...(input.sessionID ? { sessionID: input.sessionID } : {}), ...(input.parentSessionID ? { parentSessionID: input.parentSessionID } : {}),
       createdAt: t, updatedAt: t, dependsOn: [...(input.dependsOn ?? [])], messages: [], steerDegraded: false,
     }
     this.tasks.set(id, task); this.kick(); this.notify(); return this.clone(this.require(id))
@@ -264,6 +265,7 @@ export class TaskLedger {
         id: raw["id"], title: raw["title"], status,
         prompt: typeof raw["prompt"] === "string" ? raw["prompt"] : "",
         ...(typeof raw["sessionID"] === "string" ? { sessionID: raw["sessionID"] } : {}),
+        ...(typeof raw["parentSessionID"] === "string" ? { parentSessionID: raw["parentSessionID"] } : {}),
         ...(typeof raw["result"] === "string" ? { result: raw["result"] } : {}),
         createdAt: typeof raw["createdAt"] === "number" ? raw["createdAt"] : this.now(),
         updatedAt: typeof raw["updatedAt"] === "number" ? raw["updatedAt"] : this.now(),
@@ -307,6 +309,7 @@ export class TaskLedger {
       taskId: task.id, id: task.id, title: task.title, prompt: task.prompt, text: task.prompt,
       dependsOn: [...task.dependsOn], signal: controller.signal,
       ...(task.sessionID ? { sessionID: task.sessionID } : {}),
+      ...(task.parentSessionID ? { parentSessionID: task.parentSessionID } : {}),
     }
     const run = async (): Promise<void> => {
       try {
@@ -378,11 +381,16 @@ export function createOrchestrationFeature(defaultRunner?: SessionRunnerPort): M
         task_create: {
           description: "Create a task in the ledger. When a session-runner service is available the prompt really executes through it once a slot is free (maxConcurrent) and all dependsOn tasks completed; the task then ends completed (with the runner result) or failed. Without a session runner the task stays queued (never fake-running) until a terminal status is set manually or a runner appears.",
           args: { ...obj, properties: { title: { type: "string" }, prompt: { type: "string" }, sessionID: { type: "string" }, dependsOn: { type: "array", items: { type: "string" } } }, required: ["title", "prompt"] },
-          execute: async (args) => run(() => {
+          execute: async (args, toolCtx) => run(() => {
+            // Lineage (distinct from sessionID, which names an existing
+            // target session): the calling session becomes the task's
+            // parent so a runner-created child can link via parentID.
+            const parentSessionID = toolCtx && typeof toolCtx.sessionID === "string" && toolCtx.sessionID.length > 0 ? toolCtx.sessionID : undefined
             const sessionID = strField(args, "sessionID")
             return ledger.create({
               title: strField(args, "title"), prompt: strField(args, "prompt"),
               ...(sessionID ? { sessionID } : {}),
+              ...(parentSessionID ? { parentSessionID } : {}),
               dependsOn: Array.isArray(args["dependsOn"]) ? args["dependsOn"].filter((d): d is string => typeof d === "string") : undefined,
             })
           }),

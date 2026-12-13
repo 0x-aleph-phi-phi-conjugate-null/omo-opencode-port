@@ -15,6 +15,10 @@ const SENPI_SKILLS_SOURCE = join(PACKAGES_DIR, "omo-senpi/skills")
 // relay is user-excluded; init-deep/ulw-plan/ulw-research senpi variants skipped
 // because the shared skills of the same name already ship).
 const SENPI_SKILLS = ["visualize", "give-me-tips", "onboarding", "ultrawork", "ulw-loop", "mass-ulw", "hyperplan"]
+// Own-source skills already live at their staged destination
+// (assets/skills/<name>/SKILL.md is both source and dest). Check mode
+// proves the staged file exists; copy mode skips the self-copy.
+const OWN_SKILLS = ["dori-mode", "doriterm", "doriterm-setup", "doriterm-ultimate"]
 
 interface Asset {
   label: string
@@ -61,7 +65,15 @@ function collectSenpiSkills(): Asset[] {
   }))
 }
 
-const skills = [...collectSkills(), ...collectSenpiSkills()]
+function collectOwnSkills(): Asset[] {
+  return OWN_SKILLS.map((name) => ({
+    label: `skills/${name}/SKILL.md`,
+    source: join(SKILLS_DEST, name, "SKILL.md"),
+    dest: join(SKILLS_DEST, name, "SKILL.md"),
+  }))
+}
+
+const skills = [...collectSkills(), ...collectSenpiSkills(), ...collectOwnSkills()]
 const assets: Asset[] = [...prompts, ...skills]
 const checkMode = process.argv.includes("--check")
 
@@ -95,6 +107,7 @@ if (checkMode) {
   )
 } else {
   for (const asset of assets) {
+    if (asset.source === asset.dest) continue
     mkdirSync(dirname(asset.dest), { recursive: true })
     copyFileSync(asset.source, asset.dest)
   }

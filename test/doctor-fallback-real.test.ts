@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runCli } from "../src/cli/main.ts"
-import { computeDefaultDoctorDeps, DEFAULT_DOCTOR_DEPS, runDoctor } from "../src/features/lifecycle.ts"
+import { computeDefaultDoctorDeps, DEFAULT_DOCTOR_DEPS, EXPECTED_STAGED_SKILL_COUNT, runDoctor } from "../src/features/lifecycle.ts"
 import {
   createFallbackFeature,
   createHostModelSwitcher,
@@ -85,17 +85,17 @@ describe("computeDefaultDoctorDeps real probes", () => {
     expect(deps.skillsStaged).toBe(false)
   })
 
-  test("#given 27 staged SKILL.md files #when computeDefaultDoctorDeps runs #then skillsStaged is true", () => {
+  test("#given EXPECTED_STAGED_SKILL_COUNT staged SKILL.md files #when computeDefaultDoctorDeps runs #then skillsStaged is true", () => {
     // given
     const root = tmpRoot()
-    stageSkills(root, 27)
+    stageSkills(root, EXPECTED_STAGED_SKILL_COUNT)
     // when
     const deps = computeDefaultDoctorDeps({ root, homeDir: root })
     // then
     expect(deps.skillsStaged).toBe(true)
   })
 
-  test("#given the real package root #when computeDefaultDoctorDeps runs #then the shipped 27 skills are seen staged", () => {
+  test("#given the real package root #when computeDefaultDoctorDeps runs #then the shipped staged skills are seen staged", () => {
     // given
     const packageRoot = join(import.meta.dir, "..")
     // when

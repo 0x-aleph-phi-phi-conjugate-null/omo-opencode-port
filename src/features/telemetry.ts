@@ -10,9 +10,17 @@ import type { FeatureContext, MicroFeature } from "../kernel/micro-feature.ts"
 // injected transport: emit returns true only when the transport accepts the
 // sanitized event (does not throw and does not return false). With no
 // transport injected, emit returns false and nothing is recorded anywhere.
+// Dori lane lifecycle signals are part of the same frozen list and are
+// delivered through the same injected transport (file transport only; no
+// network transport is added here).
+
+export const DORI_TELEMETRY_SIGNALS = Object.freeze(
+  ["lane_started", "lane_ready", "review_completed", "merge_decided", "duty_summary"] as const,
+)
+export type DoriTelemetrySignal = (typeof DORI_TELEMETRY_SIGNALS)[number]
 
 export const TELEMETRY_SIGNALS = Object.freeze(
-  ["plugin_loaded", "feature_registered", "tool_executed"] as const,
+  ["plugin_loaded", "feature_registered", "tool_executed", ...DORI_TELEMETRY_SIGNALS] as const,
 )
 export type TelemetrySignal = (typeof TELEMETRY_SIGNALS)[number]
 

@@ -1,11 +1,16 @@
 // given / when / then
-import { describe, expect, test } from "bun:test"
-import { existsSync } from "node:fs"
+import { afterEach, describe, expect, test } from "bun:test"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createComputerUseFeature } from "../src/features/computer-use.ts"
 import type { FeatureContext } from "../src/kernel/micro-feature.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
 
 const REAL_BIN = process.env.OMO_PORT_REAL_ENGINE_BIN ?? ""
+const tempDirs: string[] = []
+function makeTempDir(prefix: string): string { const dir = mkdtempSync(join(tmpdir(), prefix)); tempDirs.push(dir); return dir }
+afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 function ctx(): FeatureContext {
   return {
@@ -20,9 +25,16 @@ function ctx(): FeatureContext {
 }
 
 describe("computer real-engine RPC", () => {
-  test("#given no real binary env #when protocol=real feature probes #then honest D7 unavailable (not a silent skip)", async () => {
-    if (REAL_BIN && existsSync(REAL_BIN)) return // covered by next test when env set
-    const reg = await createComputerUseFeature({ protocol: "real" }).init(ctx())
+  test("#given no engine in an empty agent dir #when protocol=real feature probes #then honest D7 unavailable (not a silent skip)", async () => {
+    const reg = await createComputerUseFeature({
+      protocol: "real",
+      engineOptions: {
+        env: {},
+        agentDir: makeTempDir("omo-computer-agent-"),
+        homeDir: makeTempDir("omo-computer-home-"),
+        destDir: makeTempDir("omo-computer-dest-"),
+      },
+    }).init(ctx())
     const status = reg.tools?.["computer_status"] as { execute(a: Record<string, unknown>): Promise<unknown> }
     const out = await status.execute({})
     expect(JSON.stringify(out)).toContain("engine binary not provisioned; first-use download required (D7)")

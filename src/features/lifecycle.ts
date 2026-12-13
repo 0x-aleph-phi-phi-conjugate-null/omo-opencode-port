@@ -1,9 +1,12 @@
-import { existsSync, readFileSync, readdirSync, statSync, type Dirent } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { accessSync, existsSync, readFileSync, readdirSync, statSync, type Dirent } from "node:fs"
+import { X_OK } from "node:constants"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defineFeature, type MicroFeature } from "../kernel/micro-feature.ts"
 import { LocalEngineLocator } from "./computer-use.ts"
+import { SKILL_NAMES } from "./skills-runtime.ts"
 
 // lifecycle: doctor/setup/update microlith. Checks are pure data-in/data-out;
 // the companion CLI in src/cli/main.ts renders them. Update is print-only:
@@ -11,8 +14,31 @@ import { LocalEngineLocator } from "./computer-use.ts"
 // REAL probes (computeDefaultDoctorDeps): staged skills are counted on disk,
 // the engine is locator-candidate existence only (no spawn), and the durable
 // config is parsed when present. Tests inject deps to stay hermetic.
+// External binary probes (hc, herdr, doriface-host, gh) scan PATH for
+// presence and spawn a present binary argv-only for --version (then -V);
+// probe checks run only when deps carry probe fns or an env snapshot, so
+// hermetic deps without probes keep exactly the core check set. Absence is
+// always a warn, never a throw: doctor continues and stays ok.
 
 export type DoctorCheckStatus = "pass" | "warn" | "fail"
+export const DOCTOR_BINARY_NAMES = ["hc", "herdr", "doriface-host", "gh"] as const
+export type DoctorBinaryName = (typeof DOCTOR_BINARY_NAMES)[number]
+/** Resolve a binary name to its path on PATH, or null when absent. */
+export type DoctorWhichFn = (name: string) => string | null | undefined
+/** Report a present binary's version text, or null when undetectable. */
+export type DoctorVersionFn = (name: string, path: string) => string | null | undefined
+export interface DoctorBinaryProbeResult {
+  name: DoctorBinaryName
+  present: boolean
+  path?: string
+  version?: string
+}
+/** Env vars holding messenger token file references (never token values). */
+export const MESSENGER_TOKEN_ENV_NAMES = ["DORI_TELEGRAM_TOKEN_FILE", "DORI_SLACK_TOKEN_FILE", "DORI_DISCORD_TOKEN_FILE"] as const
+export interface MessengerTokenRefStatus {
+  name: string
+  configured: boolean
+}
 export interface DoctorDeps {
   censusNames: string[]
   skillsStaged: boolean
@@ -20,6 +46,9 @@ export interface DoctorDeps {
   configValid: boolean
   credentialStoreAvailable?: boolean
   configNote?: string
+  which?: DoctorWhichFn
+  binaryVersion?: DoctorVersionFn
+  env?: NodeJS.ProcessEnv
 }
 export interface DoctorCheckResult { id: string; status: DoctorCheckStatus; detail: string }
 export interface DoctorCheck { id: string; run(deps: DoctorDeps): DoctorCheckResult }
@@ -58,6 +87,157 @@ export const CHECKS: DoctorCheck[] = [
   },
 ]
 
+const BINARY_VERSION_TIMEOUT_MS = 1000
+
+function sanitizeVersionText(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined
+  const firstLine = raw.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "")
+  if (firstLine === undefined) return undefined
+  const semver = firstLine.match(/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?/)
+  const text = semver !== null ? semver[0] : firstLine.replace(/\s+/g, " ").slice(0, 80)
+  return text === "" ? undefined : text
+}
+
+function createPathWhich(env: NodeJS.ProcessEnv): DoctorWhichFn {
+  return (name: string): string | null => {
+    try {
+      const pathValue = typeof env["PATH"] === "string" ? env["PATH"] : ""
+      if (pathValue === "") return null
+      const candidates = process.platform === "win32" ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`] : [name]
+      for (const dir of pathValue.split(delimiter)) {
+        if (dir === "") continue
+        for (const candidateName of candidates) {
+          const candidate = join(dir, candidateName)
+          try {
+            if (!statSync(candidate).isFile()) continue
+            if (process.platform !== "win32") accessSync(candidate, X_OK)
+            return candidate
+          } catch {
+            continue
+          }
+        }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+}
+
+function runBinaryVersionArg(path: string, arg: string): { version?: string; timedOut: boolean } {
+  try {
+    const result = spawnSync(path, [arg], {
+      encoding: "utf8",
+      timeout: BINARY_VERSION_TIMEOUT_MS,
+      maxBuffer: 65536,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    if (result.error) return { timedOut: (result.error as NodeJS.ErrnoException).code === "ETIMEDOUT" }
+    if (result.status !== 0) return { timedOut: false }
+    const version = sanitizeVersionText(String(result.stdout ?? "")) ?? sanitizeVersionText(String(result.stderr ?? ""))
+    return { ...(version !== undefined ? { version } : {}), timedOut: false }
+  } catch {
+    return { timedOut: false }
+  }
+}
+
+function defaultBinaryVersion(_name: string, path: string): string | null {
+  const first = runBinaryVersionArg(path, "--version")
+  if (first.version !== undefined) return first.version
+  if (first.timedOut) return null
+  return runBinaryVersionArg(path, "-V").version ?? null
+}
+
+function probeDoctorBinary(name: DoctorBinaryName, which: DoctorWhichFn, versionFn: DoctorVersionFn | undefined): DoctorBinaryProbeResult {
+  let foundPath: string | undefined
+  try {
+    const resolved = which(name)
+    if (typeof resolved === "string" && resolved.trim() !== "") foundPath = resolved.trim()
+  } catch {
+    foundPath = undefined
+  }
+  if (foundPath === undefined) return { name, present: false }
+  let version: string | undefined
+  if (versionFn !== undefined) {
+    try {
+      version = sanitizeVersionText(versionFn(name, foundPath))
+    } catch {
+      version = undefined
+    }
+  }
+  return { name, present: true, path: foundPath, ...(version !== undefined ? { version } : {}) }
+}
+
+export function probeDoctorBinaries(which: DoctorWhichFn, versionFn?: DoctorVersionFn): DoctorBinaryProbeResult[] {
+  return DOCTOR_BINARY_NAMES.map((name) => probeDoctorBinary(name, which, versionFn))
+}
+
+function doctorBinaryCheck(probe: DoctorBinaryProbeResult): DoctorCheckResult {
+  const id = `binary-${probe.name}`
+  if (!probe.present) {
+    return { id, status: "warn", detail: `${probe.name}: not found on PATH (optional external binary; doctor continues)` }
+  }
+  const versionText = probe.version !== undefined ? `version ${probe.version}` : "version unknown"
+  const pathText = probe.path !== undefined ? ` at ${probe.path}` : ""
+  return { id, status: "pass", detail: `${probe.name}: present${pathText} (${versionText})` }
+}
+
+function terminalRuntimeCheck(probes: DoctorBinaryProbeResult[]): DoctorCheckResult {
+  const byName = new Map(probes.map((probe) => [probe.name, probe]))
+  const herdrPresent = byName.get("herdr")?.present === true
+  const hcPresent = byName.get("hc")?.present === true
+  if (herdrPresent) {
+    return {
+      id: "terminal-runtime",
+      status: "pass",
+      detail: hcPresent
+        ? "terminal runtime: herdr selected (herdr and hc present; herdr preferred over hc)"
+        : "terminal runtime: herdr selected (herdr present, hc absent)",
+    }
+  }
+  if (hcPresent) {
+    return { id: "terminal-runtime", status: "pass", detail: "terminal runtime: hc selected (hc present, herdr absent)" }
+  }
+  return { id: "terminal-runtime", status: "warn", detail: "terminal runtime: none selected (neither herdr nor hc found on PATH)" }
+}
+
+export function messengerTokenRefStatuses(env: NodeJS.ProcessEnv): MessengerTokenRefStatus[] {
+  return MESSENGER_TOKEN_ENV_NAMES.map((name) => {
+    const value = env[name]
+    return { name, configured: typeof value === "string" && value.trim() !== "" }
+  })
+}
+
+function messengerTokenRefCheck(env: NodeJS.ProcessEnv): DoctorCheckResult {
+  const refs = messengerTokenRefStatuses(env)
+  const anyConfigured = refs.some((ref) => ref.configured)
+  return {
+    id: "messenger-token-refs",
+    status: anyConfigured ? "pass" : "warn",
+    detail: `messenger token refs: ${refs.map((ref) => `${ref.name} ${ref.configured ? "configured" : "not configured"}`).join(", ")}`,
+  }
+}
+
+function probeDoctorChecks(deps: DoctorDeps): DoctorCheckResult[] {
+  if (typeof deps.which !== "function" && deps.env === undefined) return []
+  const out: DoctorCheckResult[] = []
+  try {
+    if (typeof deps.which === "function") {
+      const probes = probeDoctorBinaries(deps.which, deps.binaryVersion)
+      for (const probe of probes) out.push(doctorBinaryCheck(probe))
+      out.push(terminalRuntimeCheck(probes))
+    }
+  } catch {
+    out.push({ id: "binary-probes", status: "warn", detail: "external binary probes failed; doctor continues" })
+  }
+  try {
+    if (isRecord(deps.env)) out.push(messengerTokenRefCheck(deps.env))
+  } catch {
+    out.push({ id: "messenger-token-refs", status: "warn", detail: "messenger token refs: presence could not be read" })
+  }
+  return out
+}
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 // src/features (dev) and dist/ (bundle) layouts differ by one level; pick the
 // first root that actually has staged assets so doctor probes work in both.
@@ -68,7 +248,10 @@ function pickPackageRoot(): string {
 }
 const PACKAGE_ROOT = pickPackageRoot()
 
-export const EXPECTED_STAGED_SKILL_COUNT = 27
+// Derived from SKILL_NAMES (src/features/skills-runtime.ts) so the doctor
+// threshold tracks the staged manifest instead of a magic number that drifts
+// when skills are added.
+export const EXPECTED_STAGED_SKILL_COUNT = SKILL_NAMES.length
 
 export interface ComputeDefaultDoctorDepsOptions {
   root?: string
@@ -84,6 +267,8 @@ export interface ComputeDefaultDoctorDepsOptions {
   engineCandidatePaths?: readonly string[]
   candidatePaths?: readonly string[]
   pathExists?: (path: string) => boolean
+  which?: DoctorWhichFn
+  binaryVersion?: DoctorVersionFn
 }
 
 function isFileAt(path: string): boolean {
@@ -199,14 +384,18 @@ export function computeDefaultDoctorDeps(options: ComputeDefaultDoctorDepsOption
   const assetsDir = options.assetsDir ?? options.assetsRoot ?? join(packageRoot, "assets")
   const skillsDir = options.skillsDir ?? options.skillsRoot ?? join(assetsDir, "skills")
   const homeDir = options.homeDir ?? homedir()
+  const env = options.env ?? process.env
   const config = probeDurableConfig(options.configPath, homeDir)
   return {
     censusNames: options.censusNames ?? [],
     skillsStaged: countStagedSkills(skillsDir) >= EXPECTED_STAGED_SKILL_COUNT,
-    engineAvailable: probeEngineAvailable({ ...options, homeDir }),
+    engineAvailable: probeEngineAvailable({ ...options, homeDir, env }),
     configValid: config.valid,
     ...(config.note ? { configNote: config.note } : {}),
     credentialStoreAvailable: false,
+    which: options.which ?? createPathWhich(env),
+    binaryVersion: options.binaryVersion ?? defaultBinaryVersion,
+    env,
   }
 }
 
@@ -216,7 +405,7 @@ export function computeDefaultDoctorDeps(options: ComputeDefaultDoctorDepsOption
 export const DEFAULT_DOCTOR_DEPS: DoctorDeps = computeDefaultDoctorDeps()
 
 export function runDoctor(deps: DoctorDeps): DoctorReport {
-  const checks = CHECKS.map((check) => check.run(deps))
+  const checks = [...CHECKS.map((check) => check.run(deps)), ...probeDoctorChecks(deps)]
   return { checks, ok: checks.every((check) => check.status !== "fail") }
 }
 
@@ -275,6 +464,15 @@ function doctorDepsFrom(value: unknown): Partial<DoctorDeps> {
   if (typeof value["engineAvailable"] === "boolean") out.engineAvailable = value["engineAvailable"]
   if (typeof value["configValid"] === "boolean") out.configValid = value["configValid"]
   if (typeof value["configNote"] === "string") out.configNote = value["configNote"]
+  if (typeof value["which"] === "function") out.which = value["which"] as DoctorWhichFn
+  if (typeof value["binaryVersion"] === "function") out.binaryVersion = value["binaryVersion"] as DoctorVersionFn
+  if (isRecord(value["env"])) {
+    const env: NodeJS.ProcessEnv = {}
+    for (const [key, entry] of Object.entries(value["env"])) {
+      if (typeof entry === "string") env[key] = entry
+    }
+    out.env = env
+  }
   for (const key of ["credentialStoreAvailable", "hasCredentialStore", "keystoreAvailable", "credentialStore"]) {
     if (typeof value[key] === "boolean") { out.credentialStoreAvailable = value[key]; break }
   }
@@ -310,7 +508,7 @@ export function createLifecycleFeature(): MicroFeature {
       return {
         tools: {
           doctor: {
-            description: "Run lifecycle doctor checks: config, credential store, engine, staged skills, exclusions.",
+            description: "Run lifecycle doctor checks: config, credential store, engine, staged skills, exclusions, external binaries (hc, herdr, doriface-host, gh), messenger token refs, terminal runtime.",
             args: {},
             async execute(args: Record<string, unknown>) {
               return runDoctor(resolveDoctorDeps(ctx.services, doctorDepsFrom(args)))

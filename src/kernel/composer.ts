@@ -74,7 +74,16 @@ export async function composeFeatures(
   const applyConfig = async (cfg: HostConfig): Promise<void> => {
     const reg = registrations.get("skills-runtime")
     const skills = (reg?.skills ?? {}) as Record<string, unknown>
-    const mcp = (registrations.get("lsp")?.mcps ?? {}) as Record<string, unknown>
+    // Merge mcps registrations from every composed feature (registration
+    // order; later features win on a key collision). Entry values are
+    // spread as-is, so the lsp entry stays byte-for-byte identical to the
+    // previous lsp-only merge; the doriterm entry from term-gateway joins
+    // it declaratively (its local command is served by the host config,
+    // not by an in-process entrypoint registered here).
+    const mcp: Record<string, unknown> = {}
+    for (const featureReg of registrations.values()) {
+      Object.assign(mcp, (featureReg.mcps ?? {}) as Record<string, unknown>)
+    }
     if (Object.keys(skills).length > 0 && cfg.agent && typeof cfg.agent === "object") {
       Object.assign(cfg.agent, skills)
     }

@@ -63,11 +63,11 @@ function handlerOf(registration: Registration, slot: string): HandlerLike {
   return hook.handler as unknown as HandlerLike
 }
 describe("skills-runtime", () => {
-  test("#given frozen manifest #when listed #then 27 names (20 shared + 7 senpi-native), repo fallback has SKILL.md", () => {
+  test("#given frozen manifest #when listed #then 31 names (20 shared + 7 senpi-native + own-source dori-mode and 3 doriterm skills), repo fallback has SKILL.md", () => {
     expect(Object.isFrozen(SKILL_NAMES)).toBe(true)
-    expect(SKILL_NAMES.join(",")).toBe("ast-grep,browser,coding-agent-sessions,data-scientist,debugging,eval-integrity,frontend,git,github,init-deep,lsp-setup,programming,refactor,remove-ai-slops,review-work,ultimate-browsing,ulw-execute,ulw-plan,ulw-research,visual-qa,visualize,give-me-tips,onboarding,ultrawork,ulw-loop,mass-ulw,hyperplan")
+    expect(SKILL_NAMES.join(",")).toBe("ast-grep,browser,coding-agent-sessions,data-scientist,debugging,eval-integrity,frontend,git,github,init-deep,lsp-setup,programming,refactor,remove-ai-slops,review-work,ultimate-browsing,ulw-execute,ulw-plan,ulw-research,visual-qa,visualize,give-me-tips,onboarding,ultrawork,ulw-loop,mass-ulw,hyperplan,dori-mode,doriterm,doriterm-setup,doriterm-ultimate")
     const listed = listStagedSkills()
-    expect(listed).toHaveLength(27)
+    expect(listed).toHaveLength(31)
     expect(listed.map((entry) => entry.name)).toEqual([...SKILL_NAMES])
     for (const entry of listed) {
       expect(entry.hasSkillMd).toBe(true)
