@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { clientFromV2, createV2PluginDef, type V2Context } from "../src/kernel/v2-adapter.ts"
-import { MicroFeatureRegistry } from "../src/kernel/composer.ts"
+import { MicroFeatureRegistry, composeFeatures, slotToV1Hook } from "../src/kernel/composer.ts"
+import { createFakeHost } from "../src/testing/fake-host.ts"
 import { defineFeature, type MicroFeature } from "../src/kernel/micro-feature.ts"
 import { createRegistry } from "../src/index.ts"
 import pluginDefault from "../src/index.ts"
@@ -1027,6 +1028,283 @@ describe("V2 context delivery (typed host contract)", () => {
       }
     } finally {
       rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+})
+
+// ---- V2 raw-messages context slot (request.context.rawMessages) ----
+// Host "context" hook input mutations reach the model (live probe), so a
+// raw handler mutates the REAL input.messages in place: prepend a
+// synthetic system boundary message, then the messages/system delta
+// slots fold on top of that mutated base. The fake host mirrors the
+// typed contract above (hostMessageTexts / hostSystemTexts read the
+// same input object after the callback).
+const RAW_BOUNDARY_TEXT = "<btw-boundary>parent snapshot</btw-boundary>"
+
+function rawBoundaryMessage(): Record<string, unknown> {
+  return { role: "system", content: [{ type: "text", text: RAW_BOUNDARY_TEXT }] }
+}
+
+function prependingRawFeature(opts: { name?: string; throwAfterPrepend?: boolean; onRun?: (messages: unknown[]) => void } = {}) {
+  return defineFeature<Record<string, unknown>>({
+    name: opts.name ?? "test-raw-prepend",
+    apiVersion: 1,
+    init() {
+      return {
+        hooks: [
+          {
+            slot: "request.context.rawMessages",
+            mode: "open" as const,
+            handler: async (...args: unknown[]) => {
+              const raw = args[1] as { messages: unknown[] }
+              opts.onRun?.(raw.messages)
+              raw.messages.unshift(rawBoundaryMessage())
+              if (opts.throwAfterPrepend) throw new Error("boom after raw prepend")
+            },
+          },
+        ],
+      }
+    },
+  })
+}
+
+function observingDeltaFeature(seen: string[][][], opts: { text?: string; onRun?: () => void } = {}) {
+  return defineFeature({
+    name: "test-raw-delta-observer",
+    apiVersion: 1,
+    init() {
+      return {
+        hooks: [
+          {
+            slot: "request.context.messages",
+            mode: "open" as const,
+            handler: async (...args: unknown[]) => {
+              opts.onRun?.()
+              const output = args[1] as { messages: Array<{ parts: Array<Record<string, unknown>> }> }
+              seen.push(output.messages.map((m) => m.parts.map((p) => String(p["text"] ?? ""))))
+              const last = output.messages[output.messages.length - 1]!
+              last.parts.push({ type: "text", text: opts.text ?? "delta-after-raw" })
+            },
+          },
+        ],
+      }
+    },
+  })
+}
+
+function appendingSystemFeature(text: string) {
+  return defineFeature({
+    name: "test-raw-system-append",
+    apiVersion: 1,
+    init() {
+      return {
+        hooks: [
+          {
+            slot: "request.context.system",
+            mode: "open" as const,
+            handler: async (...args: unknown[]) => {
+              const output = args[1] as { system: unknown[] }
+              output.system.push(text)
+            },
+          },
+        ],
+      }
+    },
+  })
+}
+
+async function setupRawSlot(
+  fake: TypedFake,
+  features: unknown[],
+): Promise<{ cleanup: () => Promise<void>; announced: string[] }> {
+  const announced: string[] = []
+  const def = createV2PluginDef({
+    id: "omo-opencode-port",
+    registry: new MicroFeatureRegistry(features as never[]),
+    announce: (m) => announced.push(m),
+    options: {},
+    durableConfig: {},
+  })
+  const cleanup = await def.setup(fake.ctx)
+  return { cleanup, announced }
+}
+
+describe("V2 rawMessages context slot", () => {
+  test("#given a raw handler prepending a boundary #when the context hook runs #then host messages[0] is the boundary on the same array, the delta slot sees it in its V1 view, and it is not re-folded as a delta", async () => {
+    // given
+    const order: string[] = []
+    const seen: string[][][] = []
+    let rawArray: unknown
+    const fake = typedFakeCtx()
+    const { cleanup, announced } = await setupRawSlot(fake, [
+      prependingRawFeature({ onRun: (messages) => { order.push("raw"); rawArray = messages } }),
+      observingDeltaFeature(seen, { onRun: () => { order.push("messages") } }),
+    ])
+    try {
+      // then (registration folds into the single context hook)
+      expect([...fake.hooks.keys()]).toEqual(["context"])
+      expect(announced.join(" ")).toContain("1 bridged hooks (context)")
+      const input = typedContextInput("ses-raw-1")
+      const messagesRef = input["messages"]
+      // when
+      await fake.hooks.get("context")!(input)
+      // then (host consumed the SAME array, boundary first)
+      expect(input["messages"]).toBe(messagesRef)
+      expect(rawArray).toBe(messagesRef)
+      expect(((input["messages"] as Array<Record<string, unknown>>)[0])?.["role"]).toBe("system")
+      expect(hostMessageTexts(input)).toEqual([RAW_BOUNDARY_TEXT, "working"])
+      // raw ran first; the delta handler saw the boundary in its V1 parts view
+      expect(order).toEqual(["raw", "messages"])
+      expect(seen[0]?.[0]).toEqual([RAW_BOUNDARY_TEXT])
+      expect(seen[0]?.[1]).toEqual(["working"])
+      // the delta still folds into system, and the boundary is not re-folded there
+      expect(hostSystemTexts(input)).toContain("delta-after-raw")
+      expect(hostSystemTexts(input)).not.toContain(RAW_BOUNDARY_TEXT)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("#given a raw handler that prepends then throws #when the context hook runs #then the hook completes, the prepend stays, and the later messages/system slots still run", async () => {
+    // given
+    const fake = typedFakeCtx()
+    const { cleanup } = await setupRawSlot(fake, [
+      prependingRawFeature({ throwAfterPrepend: true }),
+      appendingMessagesFeature("delta-after-raw-throw"),
+      appendingSystemFeature("system-after-raw-throw"),
+    ])
+    try {
+      const input = typedContextInput("ses-raw-throw")
+      // when
+      await fake.hooks.get("context")!(input)
+      // then
+      expect(hostMessageTexts(input)[0]).toBe(RAW_BOUNDARY_TEXT)
+      expect(hostSystemTexts(input)).toContain("delta-after-raw-throw")
+      expect(hostSystemTexts(input)).toContain("system-after-raw-throw")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("#given no raw handlers #when setup and the context hook run #then registration and announce are unchanged and the host messages are untouched", async () => {
+    // given
+    const fake = typedFakeCtx()
+    const { cleanup, announced } = await setupRawSlot(fake, [appendingMessagesFeature("no-raw-delta")])
+    try {
+      // then (existing pin: one context hook plus the compaction hook the feature registers)
+      expect([...fake.hooks.keys()].sort()).toEqual(["compaction", "context"])
+      expect(announced.join(" ")).toContain("2 bridged hooks (context,compaction)")
+      const input = typedContextInput("ses-no-raw")
+      const messagesRef = input["messages"]
+      // when
+      await fake.hooks.get("context")!(input)
+      // then
+      expect(input["messages"]).toBe(messagesRef)
+      expect(hostMessageTexts(input)).toEqual(["working"])
+      expect(hostSystemTexts(input)).toContain("no-raw-delta")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("#given a buffered delta and a raw handler #when compaction fires before the next request #then the buffer stays cleared and the raw prepend still lands on the writable request", async () => {
+    // given
+    const fake = typedFakeCtx()
+    const { cleanup } = await setupRawSlot(fake, [
+      prependingRawFeature(),
+      appendingMessagesFeature("buffered-rawslot-text", { once: true }),
+    ])
+    try {
+      const frozen = typedContextInput("ses-raw-buffered")
+      const msg = (frozen["messages"] as Array<Record<string, unknown>>)[0]!
+      Object.freeze((msg["content"] as unknown[]))
+      Object.freeze(msg)
+      Object.freeze(frozen["messages"] as unknown[])
+      frozen["system"] = Object.freeze([{ type: "text", text: "BASE SYSTEM" }])
+      Object.freeze(frozen)
+      // when (frozen: raw prepend throws internally and is contained; the delta buffers)
+      await fake.hooks.get("context")!(frozen)
+      // then (host view unchanged)
+      expect(hostSystemTexts(frozen)).toEqual(["BASE SYSTEM"])
+      expect(hostMessageTexts(frozen)).toEqual(["working"])
+      // when compaction clears the buffer before the next request
+      const compact = fake.hooks.get("compaction")
+      expect(compact).toBeDefined()
+      await compact!({ sessionID: "ses-raw-buffered" })
+      const writable = typedContextInput("ses-raw-buffered")
+      await fake.hooks.get("context")!(writable)
+      // then (no buffered retry; the one-shot delta did not refire; raw prepend landed)
+      expect(hostSystemTexts(writable)).toEqual(["BASE SYSTEM"])
+      expect(hostMessageTexts(writable)).toEqual([RAW_BOUNDARY_TEXT, "working"])
+    } finally {
+      await cleanup()
+    }
+  })
+})
+
+describe("composer V1 mapping for request.context.rawMessages", () => {
+  test("#given the slot table #when mapped #then rawMessages resolves to the messages transform hook", () => {
+    // then
+    expect(slotToV1Hook("request.context.rawMessages")).toBe("experimental.chat.messages.transform")
+  })
+
+  test("#given a composed raw handler #when the V1 transform hook runs #then raw.messages aliases output.messages and the prepend lands in the host output, not the input view", async () => {
+    // given
+    const composed = await composeFeatures(new MicroFeatureRegistry([prependingRawFeature({ name: "test-raw-v1-prepend" })]), {
+      client: createFakeHost(), directory: "/tmp", worktree: "/tmp",
+    })
+    try {
+      const hook = composed.hooks["experimental.chat.messages.transform"]!
+      const inputMessages: Array<Record<string, unknown>> = [{ info: { role: "user" }, parts: [{ type: "text", text: "input-side" }] }]
+      const outputMessages: Array<Record<string, unknown>> = [{ info: { role: "user" }, parts: [{ type: "text", text: "working" }] }]
+      // when
+      await hook({ sessionID: "ses-v1-raw", messages: inputMessages } as never, { messages: outputMessages } as never)
+      // then
+      expect(outputMessages).toHaveLength(2)
+      expect(outputMessages[0]?.["role"]).toBe("system")
+      expect(outputMessages[0]?.["content"]).toEqual([{ type: "text", text: RAW_BOUNDARY_TEXT }])
+      expect(outputMessages[1]?.["parts"]).toEqual([{ type: "text", text: "working" }])
+      expect(inputMessages).toHaveLength(1)
+    } finally {
+      await composed.dispose()
+    }
+  })
+
+  test("#given a raw handler replacing raw.messages wholesale #when the V1 transform hook runs #then the replacement is written back to output.messages", async () => {
+    // given
+    const replacing = defineFeature<Record<string, unknown>>({
+      name: "test-raw-v1-replace",
+      apiVersion: 1,
+      init() {
+        return {
+          hooks: [
+            {
+              slot: "request.context.rawMessages",
+              mode: "open" as const,
+              handler: async (...args: unknown[]) => {
+                const raw = args[1] as { messages: unknown[] }
+                raw.messages = [rawBoundaryMessage(), ...raw.messages]
+              },
+            },
+          ],
+        }
+      },
+    })
+    const composed = await composeFeatures(new MicroFeatureRegistry([replacing]), {
+      client: createFakeHost(), directory: "/tmp", worktree: "/tmp",
+    })
+    try {
+      const hook = composed.hooks["experimental.chat.messages.transform"]!
+      const original: Record<string, unknown> = { info: { role: "user" }, parts: [{ type: "text", text: "working" }] }
+      const output: { messages: Array<Record<string, unknown>> } = { messages: [original] }
+      // when
+      await hook({ sessionID: "ses-v1-raw-replace", messages: [] } as never, output as never)
+      // then
+      expect(output.messages).toHaveLength(2)
+      expect(output.messages[0]?.["content"]).toEqual([{ type: "text", text: RAW_BOUNDARY_TEXT }])
+      expect(output.messages[1]).toBe(original)
+    } finally {
+      await composed.dispose()
     }
   })
 })

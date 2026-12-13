@@ -33,6 +33,7 @@ import {
   createRemoteExecFeature,
   createFleetFeature,
   createBunshinFeature,
+  createBtwSideFeature,
   createMeshVaultFeature,
   createMonitorFeature,
   createLspFeature,
@@ -115,6 +116,7 @@ export function allMicroFeatures(): MicroFeature[] {
     rec(createBunshinFeature()),
     rec(createMeshVaultFeature()),
     rec(createMonitorFeature()),
+    rec(createBtwSideFeature()),
   ]
 }
 

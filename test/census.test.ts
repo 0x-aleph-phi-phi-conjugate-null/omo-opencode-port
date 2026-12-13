@@ -9,13 +9,16 @@ import { createRegistry, allMicroFeatures } from "../src/index.ts"
 // (W2), dori-gate and dori-watchers (W3), dori-messenger (W4),
 // mesh-pairing (W5), remote-exec, fleet, bunshin, and mesh-vault (W6), and
 // monitor (census ban lifted for monitor only by the TRUE-completeness
-// directive; btw stays banned). Registry names must equal this list exactly.
+// directive), and btw-side (ban lifted for btw-side only; a registration
+// named exactly btw stays banned). Registry names must equal this list
+// exactly.
 const EXPECTED_MICROLITHS = [
   "account",
   "boulder",
   "browser",
   "bunshin",
   "browser-bridge",
+  "btw-side",
   "cold-wake",
   "comment-checker",
   "computer-use",
@@ -239,7 +242,7 @@ const EXPECTED_AGENTS = [
 ]
 
 // Command allowlist: the memory/ulw/dag/relay commands plus /dori from
-// dori-lanes.
+// dori-lanes and /side from btw-side.
 const EXPECTED_COMMANDS = [
   "/agreements",
   "/dag",
@@ -257,6 +260,7 @@ const EXPECTED_COMMANDS = [
   "/relay",
   "/remember",
   "/search",
+  "/side",
   "/ulw-execute",
   "/ulw-research",
 ]
@@ -316,13 +320,14 @@ const EXPECTED_SKILLS = [
 // Residual bans only. Legacy Senpi tool spellings stay banned as TOOL names;
 // the bare desktop_toolkit / browser_bridge_* names are the legitimate
 // tools of the new microliths and are intentionally not matched. Monitor
-// was unbanned deliberately (TRUE-completeness directive, monitor only);
-// btw-side remains an excluded surface in every registration category.
+// and btw-side were unbanned deliberately (TRUE-completeness directive);
+// only a registration named exactly btw stays banned (the slash primary
+// is /side and upstream owns /btw).
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
-const FORBIDDEN_REMAINING = /btw-side|btw_side|^btw$/
+const FORBIDDEN_REMAINING = /^btw$/
 
 describe("registration census", () => {
-  test("#given full registry #when census #then exactly the 47 allowlisted microliths", () => {
+  test("#given full registry #when census #then exactly the 48 allowlisted microliths", () => {
     const registry = createRegistry()
     const c = registry.census()
     expect(c.features).toHaveLength(allMicroFeatures().length)
@@ -357,7 +362,7 @@ describe("registration census", () => {
     expect([...c.skills].sort()).toEqual([...EXPECTED_SKILLS].sort())
   })
 
-  test("#then no legacy Senpi tool spellings and no btw-side names anywhere", () => {
+  test("#then no legacy Senpi tool spellings and no exactly-btw names anywhere", () => {
     const c = createRegistry().census()
     for (const tool of c.tools) {
       expect(tool).not.toMatch(LEGACY_TOOL_NAME)

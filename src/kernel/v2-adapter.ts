@@ -16,6 +16,25 @@
 //   that DO mutate output parts (appended text parts, a changed first part,
 //   or a synthetic/injected-marker part) have only the delta folded into
 //   input.prompt.text; the original user text is never re-appended.
+// - slot "request.context.rawMessages" -> folded into the same "context"
+//   hook, FIRST (before messages/system/params folding): handlers receive
+//   (input, raw) where input is the original host input object and
+//   raw = {messages: input.messages} (the SAME array reference; an array
+//   is created and assigned back when the host carried none). In-place
+//   mutations (unshift/splice/push, element replacement) therefore land
+//   directly in the host-consumed input with no stripped-V1-view round
+//   trip, and a wholesale raw.messages reassignment is synced back to
+//   input.messages after each handler - this is the slot a btw injector
+//   uses to PREPEND a synthetic system message carrying a parent
+//   snapshot to side sessions. Raw handlers run on the real input BEFORE
+//   outputV1 is built, so the messages slot's V1 snapshot (and its delta
+//   folding) is seeded from the possibly-mutated messages: prepended or
+//   appended raw content is the base and is never re-folded as a delta.
+//   A raw handler throw is caught and logged and the remaining slots
+//   still run - the context hook never breaks on a raw handler.
+//   Registering raw handlers folds into the single "context" bridged
+//   hook (announce count unchanged), exactly like the other context
+//   slots.
 // - slot "request.context.messages" -> hook "context": handlers receive
 //   (v2Input, {messages:[{parts}]}) built from input.messages. Text parts a
 //   handler appends (memory pin, kibitzer nudge drain) are diffed per handler
@@ -36,8 +55,9 @@
 //   input.options (SessionRequestOptions); after each handler the mutated
 //   options are merged back into the original input.options record
 //   (top-level keys set/deleted), preserving its identity for the host.
-//   The "context" hook registers once if ANY of messages/system/params
-//   handlers exist, and runs the slots in that order.
+//   The "context" hook registers once if ANY of
+//   rawMessages/messages/system/params handlers exist, and runs the
+//   slots in that order (rawMessages first).
 // - slot "session.compacting" -> hook "compaction": handlers receive
 //   (v2Input, {context:[]}); kibitzer drops held nudges for the session.
 // - slot "event" -> ctx.event.subscribe({signal}) when the host exposes it:
@@ -994,6 +1014,7 @@ export function createV2PluginDef(deps: {
         })
       }
 
+      const rawMessagesHandlers = handlersForSlot(composed.registrations, "request.context.rawMessages")
       const contextHandlers = handlersForSlot(composed.registrations, "request.context.messages")
       const systemHandlers = handlersForSlot(composed.registrations, "request.context.system")
       const paramsHandlers = handlersForSlot(composed.registrations, "request.context.params")
@@ -1080,9 +1101,44 @@ export function createV2PluginDef(deps: {
         pendingContextTexts.set(sessionID, held)
         logContextDelivery("buffered context texts for next-request retry (no writable host channel)", { sessionID, texts: texts.length, buffered: held.length })
       }
-      if (contextHandlers.length > 0 || systemHandlers.length > 0 || paramsHandlers.length > 0) {
+      if (rawMessagesHandlers.length > 0 || contextHandlers.length > 0 || systemHandlers.length > 0 || paramsHandlers.length > 0) {
         await registerBridgedHook("context", async (input) => {
           const sessionID = typeof input["sessionID"] === "string" && input["sessionID"].length > 0 ? input["sessionID"] : undefined
+          // request.context.rawMessages handlers FIRST, on the real host
+          // input (see header): raw.messages aliases input.messages, so
+          // prepends/appends land directly in the host-consumed array.
+          // outputV1 is built below AFTER this loop from the possibly
+          // mutated input.messages, making raw content the delta base
+          // for the messages slot. A throw is caught and logged; the
+          // remaining slots still run (and mutations made before the
+          // throw stay, since they already landed in the raw array).
+          if (rawMessagesHandlers.length > 0) {
+            const seedRawMessages = (): unknown[] => {
+              const current = input["messages"]
+              if (Array.isArray(current)) return current as unknown[]
+              const created: unknown[] = []
+              try { input["messages"] = created } catch { /* host input record is read-only; raw still carries the created array */ }
+              return created
+            }
+            const raw: Record<string, unknown> = { messages: seedRawMessages() }
+            for (const handler of rawMessagesHandlers) {
+              // Refresh from the host input so a previous handler that
+              // reassigned input.messages directly is seen by the next.
+              const current = input["messages"]
+              if (Array.isArray(current)) raw["messages"] = current
+              try {
+                await handler(input, raw)
+              } catch (e) {
+                logContextDelivery("rawMessages handler threw; continuing with the remaining context slots", { sessionID: sessionID ?? "", error: e instanceof Error ? e.message : String(e) })
+              }
+              // Sync a wholesale raw.messages reassignment back into the
+              // host-consumed input; in-place mutations already share
+              // the array reference and need no write-back.
+              if (Array.isArray(raw["messages"]) && raw["messages"] !== input["messages"]) {
+                try { input["messages"] = raw["messages"] } catch { /* host input record is read-only */ }
+              }
+            }
+          }
           if (sessionID) {
             const buffered = pendingContextTexts.get(sessionID)
             if (buffered && buffered.length > 0) {

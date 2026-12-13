@@ -126,7 +126,36 @@ export async function composeFeatures(
         const prev = hooks[key] as ((...a: never[]) => unknown) | undefined
         hooks[key] = (async (...args: never[]) => {
           if (h.mode === "guard" && prev) await prev(...(args as never[]))
-          const r = await h.handler(...args)
+          let r: unknown
+          if (h.slot === "request.context.rawMessages") {
+            // V1 adaptation for the raw-messages slot (mirrors the
+            // "request.context.messages" mapping to the same V1 hook):
+            // V1 transform handlers receive (input{sessionID,messages},
+            // output{messages}) and the host consumes output.messages
+            // after the hook, so the raw contract aliases
+            // raw.messages := output.messages (same array reference;
+            // input.messages is only the seed when the host left
+            // output.messages unset). In-place raw mutations therefore
+            // land directly in the host-consumed output, and a handler
+            // that replaces raw.messages wholesale has the replacement
+            // written back to output.messages after it runs.
+            const inputArg: unknown = args[0]
+            const outputArg: unknown = args[1]
+            const inputRec = inputArg && typeof inputArg === "object" ? (inputArg as Record<string, unknown>) : undefined
+            const outputRec = outputArg && typeof outputArg === "object" ? (outputArg as Record<string, unknown>) : undefined
+            const seeded = Array.isArray(outputRec?.["messages"])
+              ? outputRec["messages"]
+              : Array.isArray(inputRec?.["messages"])
+                ? inputRec["messages"]
+                : outputRec?.["messages"]
+            const raw: Record<string, unknown> = { messages: seeded }
+            r = await h.handler(args[0], raw as unknown as never)
+            if (outputRec && Array.isArray(raw["messages"]) && raw["messages"] !== outputRec["messages"]) {
+              outputRec["messages"] = raw["messages"]
+            }
+          } else {
+            r = await h.handler(...args)
+          }
           if (h.mode === "open" && prev) await prev(...(args as never[]))
           return r
         }) as never
@@ -152,6 +181,7 @@ export function slotToV1Hook(slot: string): string | undefined {
   const map: Record<string, string> = {
     "prompt.admission": "chat.message",
     "request.context.messages": "experimental.chat.messages.transform",
+    "request.context.rawMessages": "experimental.chat.messages.transform",
     "request.context.system": "experimental.chat.system.transform",
     "request.context.params": "chat.params",
     "request.headers": "chat.headers",

@@ -9,6 +9,24 @@ import {
   watchPageArtifacts,
   type PageSpec,
 } from "./artifact-store.ts"
+import {
+  BTW_CLOSE_COMMAND_ID,
+  BTW_CLOSE_COMMAND_TITLE,
+  BTW_OPEN_COMMAND_ID,
+  BTW_OPEN_COMMAND_TITLE,
+  BTW_TOGGLE_COMMAND_ID,
+  BTW_TOGGLE_COMMAND_TITLE,
+  SideFooterStatus,
+  boundaryMessageIdOf,
+  buildBtwSideCreateBody,
+  footerSideLine,
+  listSideSessionsForParent,
+  parseSideMeta,
+  pickerOptionsForSideSessions,
+  sessionIDOf,
+  sessionTitleOf,
+  type BtwSideMeta,
+} from "./btw.tsx"
 import { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
 import { createGlowTracker, detectKeywordGlow, glowBadgeFor, type KeywordGlow } from "./glow.ts"
 import {
@@ -39,6 +57,40 @@ export {
   tableToTextLines,
   watchPageArtifacts,
 } from "./artifact-store.ts"
+export {
+  BTW_CLOSE_COMMAND_ID,
+  BTW_CLOSE_COMMAND_TITLE,
+  BTW_OPEN_COMMAND_ID,
+  BTW_OPEN_COMMAND_TITLE,
+  BTW_SIDE_METADATA_KEY,
+  BTW_SIDE_METADATA_VERSION,
+  BTW_TOGGLE_COMMAND_ID,
+  BTW_TOGGLE_COMMAND_TITLE,
+  SideFooterStatus,
+  boundaryMessageIdOf,
+  buildBtwSideCreateBody,
+  footerSideLine,
+  isSideSession,
+  listSideSessionsForParent,
+  parseBtwSideMeta,
+  parseSideMeta,
+  pickerOptionsForSideSessions,
+  sessionIDOf,
+  sessionTitleOf,
+  sessionUpdatedAtOf,
+  shortSessionID,
+  sideTitleFor,
+} from "./btw.tsx"
+export type {
+  BtwSessionLike,
+  BtwSideCreateBody,
+  BtwTuiCreateBody,
+  BtwSideMeta,
+  BtwSideMetadata,
+  BuildBtwSideCreateBodyInput,
+  SideFooterStatusProps,
+  SidePickerOption,
+} from "./btw.tsx"
 export { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
 export type { PageChartSpec, PageSpec, PageTableSpec } from "./artifact-store.ts"
 export {
@@ -417,6 +469,9 @@ export function registerTuiWidget(apiInput: unknown, options: RegisterTuiWidgetO
   // The omo-lanes route and palette command register on the V2 path in
   // registerTuiWidgetV2 below (the documented Plugin.define setup entry);
   // this legacy fallback keeps its single omo-page route and command.
+  // BTW side commands are V2-only for the same reason: the legacy route
+  // and command arrays are pinned by test/tui-widget.test.ts, and V2 has
+  // the ctx.client / ctx.data / dialog surfaces the flow needs.
   try {
     if (typeof api.route?.register === "function") {
       api.route.register([
@@ -518,7 +573,16 @@ export interface TuiV2ContextLike {
       current?: () => unknown
     }
     toast?: { show?: (input: Record<string, unknown>) => void }
+    dialog?: { select?: (options: Record<string, unknown>) => Promise<unknown> }
   }
+  // BTW side flow surfaces (structural, all guarded at call sites):
+  // ctx.client.session.{create,get,list,remove} per @opencode/client
+  // SessionCreateInput/Session{Get,List,Remove}Input, plus the synchronous
+  // ctx.data.session.{get,list} and ctx.data.session.message.list caches.
+  // A root ctx.session domain, when a host exposes one, is a fallback.
+  client?: { session?: Record<string, unknown> }
+  data?: { session?: Record<string, unknown> }
+  session?: Record<string, unknown>
   keymap?: {
     layer?: (factory: () => Record<string, unknown>) => unknown
     dispatch?: (id: string, input?: string) => unknown
@@ -600,6 +664,273 @@ const glowTracker = createGlowTracker()
       }
     } catch { return null }
     return null
+  }
+
+  // BTW side flow (palette-first MVP; see src/tui/btw.tsx). Every ctx API
+  // use below is guarded: an absent surface degrades to a toast or a no-op,
+  // mirroring the glow guards above. Deletion happens only in the explicit
+  // close command; navigating away from a side retains it. V2 has no
+  // session_prompt takeover, so navigation replaces the legacy prompt flow.
+  const sideMetaCache = new Map<string, BtwSideMeta>()
+  const rememberSideSession = (sessionLike: unknown): BtwSideMeta | undefined => {
+    const meta = parseSideMeta(sessionLike)
+    const id = sessionIDOf(sessionLike)
+    if (id && meta) sideMetaCache.set(id, meta)
+    return meta
+  }
+  const showBtwToast = (message: string, variant: "info" | "success" | "warning" | "error" = "info"): void => {
+    try { ctx.ui?.toast?.show?.({ message, variant }) } catch { /* toast unavailable */ }
+  }
+  const lookupFn = (root: unknown, path: string[]): { owner: Record<string, unknown>; fn: (...args: unknown[]) => unknown } | undefined => {
+    let owner: unknown = root
+    for (let index = 0; index < path.length - 1; index++) {
+      if (!isRecord(owner)) return undefined
+      owner = owner[path[index] ?? ""]
+    }
+    if (!isRecord(owner)) return undefined
+    const fn: unknown = owner[path[path.length - 1] ?? ""]
+    return typeof fn === "function" ? { owner, fn: fn as (...args: unknown[]) => unknown } : undefined
+  }
+  const unwrapSessionValue = (value: unknown): unknown => {
+    if (isRecord(value)) {
+      if (isRecord(value["data"]) && (sessionIDOf(value["data"]).length > 0 || parseSideMeta(value["data"]))) return value["data"]
+      if (isRecord(value["info"]) && sessionIDOf(value["info"]).length > 0) return value["info"]
+    }
+    return value
+  }
+  const unwrapListValue = (value: unknown): unknown[] | undefined => {
+    if (Array.isArray(value)) return value
+    if (isRecord(value)) {
+      if (Array.isArray(value["data"])) return value["data"]
+      if (Array.isArray(value["sessions"])) return value["sessions"]
+      if (Array.isArray(value["items"])) return value["items"]
+    }
+    return undefined
+  }
+  interface DomainAttempt { attempted: boolean; ok: boolean; value?: unknown }
+  const tryDomainCall = async (domain: unknown, path: string[], args: unknown[]): Promise<DomainAttempt> => {
+    const found = lookupFn(domain, path)
+    if (!found) return { attempted: false, ok: false }
+    try {
+      return { attempted: true, ok: true, value: await Reflect.apply(found.fn, found.owner, args) }
+    } catch {
+      return { attempted: true, ok: false }
+    }
+  }
+  const resolveSessionLike = async (sessionID: string): Promise<unknown> => {
+    if (!sessionID) return undefined
+    const attempts: Array<{ domain: unknown; path: string[]; args: unknown[] }> = [
+      { domain: ctx.data?.session, path: ["get"], args: [sessionID] },
+      { domain: ctx.client?.session, path: ["get"], args: [{ sessionID }] },
+      { domain: ctx.session, path: ["get"], args: [{ sessionID }] },
+    ]
+    for (const attempt of attempts) {
+      const result = await tryDomainCall(attempt.domain, attempt.path, attempt.args)
+      if (result.ok && result.value !== undefined && result.value !== null) {
+        const session = unwrapSessionValue(result.value)
+        rememberSideSession(session)
+        return session
+      }
+    }
+    return undefined
+  }
+  const listAllSessions = async (): Promise<unknown[]> => {
+    const attempts: Array<{ domain: unknown; path: string[]; args: unknown[] }> = [
+      { domain: ctx.client?.session, path: ["list"], args: [{}] },
+      { domain: ctx.session, path: ["list"], args: [{}] },
+      { domain: ctx.data?.session, path: ["list"], args: [] },
+    ]
+    for (const attempt of attempts) {
+      const result = await tryDomainCall(attempt.domain, attempt.path, attempt.args)
+      if (result.ok) {
+        const list = unwrapListValue(result.value)
+        if (list) {
+          for (const entry of list) rememberSideSession(entry)
+          return list
+        }
+      }
+    }
+    return []
+  }
+  const getMessagesForSession = async (sessionID: string): Promise<unknown[]> => {
+    const attempts: Array<{ domain: unknown; path: string[]; args: unknown[] }> = [
+      { domain: ctx.data?.session, path: ["message", "list"], args: [sessionID] },
+      { domain: ctx.client?.session, path: ["context"], args: [{ sessionID }] },
+      { domain: ctx.session, path: ["context"], args: [{ sessionID }] },
+    ]
+    for (const attempt of attempts) {
+      const result = await tryDomainCall(attempt.domain, attempt.path, attempt.args)
+      if (result.ok) {
+        const list = unwrapListValue(result.value)
+        if (list) return list
+      }
+    }
+    return []
+  }
+  const createSideSession = async (body: Record<string, unknown>): Promise<unknown> => {
+    const domains: unknown[] = [ctx.client?.session, ctx.session, ctx.data?.session]
+    for (const domain of domains) {
+      const result = await tryDomainCall(domain, ["create"], [body])
+      if (result.ok) {
+        const session = unwrapSessionValue(result.value)
+        rememberSideSession(session)
+        return session
+      }
+    }
+    return undefined
+  }
+  const removeSideSession = async (sessionID: string): Promise<{ attempted: boolean; ok: boolean }> => {
+    await tryDomainCall(ctx.client?.session, ["interrupt"], [{ sessionID }])
+    await tryDomainCall(ctx.session, ["interrupt"], [{ sessionID }])
+    let attempted = false
+    const domains: unknown[] = [ctx.client?.session, ctx.session, ctx.data?.session]
+    for (const domain of domains) {
+      const found = lookupFn(domain, ["remove"])
+      if (!found) continue
+      attempted = true
+      for (const args of [[{ sessionID }], [sessionID]] as unknown[][]) {
+        try {
+          await Reflect.apply(found.fn, found.owner, args)
+          return { attempted: true, ok: true }
+        } catch {
+          // Try the next argument shape, then the next domain.
+        }
+      }
+    }
+    return { attempted, ok: false }
+  }
+  const currentRouteSessionID = (): string => {
+    try {
+      const route: unknown = ctx.ui?.router?.current?.()
+      if (isRecord(route)) {
+        if (route["type"] === "session") {
+          const sid = typeof route["sessionID"] === "string" ? route["sessionID"] : typeof route["id"] === "string" ? route["id"] : ""
+          if (sid) return sid
+        }
+        if (typeof route["type"] === "string") return ""
+      }
+    } catch { /* router probe best-effort */ }
+    return lastSidebarSessionID
+  }
+  const navigateToSession = (sessionID: string): void => {
+    if (!sessionID) return
+    try { ctx.ui?.router?.navigate?.({ type: "session", sessionID }) } catch { /* best-effort */ }
+  }
+  const metaForSessionID = async (sessionID: string): Promise<BtwSideMeta | undefined> => {
+    if (!sessionID) return undefined
+    const cached = sideMetaCache.get(sessionID)
+    if (cached) return cached
+    const session = await resolveSessionLike(sessionID)
+    return parseSideMeta(session) ?? sideMetaCache.get(sessionID)
+  }
+  const sideFooterLineFor = (sessionID: string): string => {
+    if (!sessionID) return ""
+    try {
+      let meta: BtwSideMeta | undefined = sideMetaCache.get(sessionID)
+      if (!meta) {
+        const found = lookupFn(ctx.data?.session, ["get"])
+        if (found) {
+          const value: unknown = Reflect.apply(found.fn, found.owner, [sessionID])
+          const thenable = (isRecord(value) || typeof value === "function") && typeof (value as Record<string, unknown>)["then"] === "function"
+          if (thenable) {
+            void Promise.resolve(value).catch(() => undefined)
+          } else {
+            meta = rememberSideSession(unwrapSessionValue(value))
+          }
+        }
+      }
+      return footerSideLine(meta)
+    } catch {
+      return ""
+    }
+  }
+  const openSideSession = async (): Promise<void> => {
+    try {
+      const currentID = currentRouteSessionID()
+      if (!currentID) {
+        showBtwToast("OMO side: open a session first", "warning")
+        return
+      }
+      const currentSession = await resolveSessionLike(currentID)
+      const currentMeta = parseSideMeta(currentSession) ?? sideMetaCache.get(currentID)
+      if (currentMeta) {
+        navigateToSession(currentMeta.parent_session_id)
+        return
+      }
+      const messages = await getMessagesForSession(currentID)
+      const record = isRecord(currentSession) ? currentSession : {}
+      const body = buildBtwSideCreateBody({
+        parentSessionID: currentID,
+        boundaryMessageID: boundaryMessageIdOf(messages),
+        parentTitle: sessionTitleOf(currentSession),
+        agent: record["agent"],
+        model: record["model"],
+      })
+      const created = await createSideSession(body as unknown as Record<string, unknown>)
+      const newID = sessionIDOf(created)
+      if (!newID) {
+        showBtwToast("OMO side: could not create a side session", "error")
+        return
+      }
+      navigateToSession(newID)
+    } catch {
+      showBtwToast("OMO side: could not create a side session", "error")
+    }
+  }
+  const openSidePicker = async (): Promise<void> => {
+    try {
+      const currentID = currentRouteSessionID()
+      let parentID = currentID
+      if (currentID) {
+        const meta = await metaForSessionID(currentID)
+        if (meta) parentID = meta.parent_session_id
+      }
+      if (!parentID) {
+        showBtwToast("no side sessions for this session", "warning")
+        return
+      }
+      const sessions = await listAllSessions()
+      const sides = listSideSessionsForParent<unknown>(sessions, parentID)
+      if (sides.length === 0) {
+        showBtwToast("no side sessions for this session", "warning")
+        return
+      }
+      const found = lookupFn(ctx.ui?.dialog, ["select"])
+      if (!found) {
+        showBtwToast("OMO side: picker unavailable on this host", "warning")
+        return
+      }
+      const options = pickerOptionsForSideSessions(sides, parentID)
+      const selected: unknown = await Reflect.apply(found.fn, found.owner, [{ title: "OMO side sessions", options }])
+      if (typeof selected === "string" && selected.length > 0) navigateToSession(selected)
+    } catch {
+      showBtwToast("OMO side: picker unavailable on this host", "warning")
+    }
+  }
+  const closeSideSession = async (): Promise<void> => {
+    try {
+      const currentID = currentRouteSessionID()
+      if (!currentID) {
+        showBtwToast("OMO side: open a side session first", "warning")
+        return
+      }
+      const meta = await metaForSessionID(currentID)
+      if (!meta) {
+        showBtwToast("OMO side: current session is not a side session", "warning")
+        return
+      }
+      const result = await removeSideSession(currentID)
+      if (result.attempted && !result.ok) {
+        showBtwToast("OMO side: could not close side session", "error")
+        return
+      }
+      if (!result.attempted) {
+        showBtwToast("OMO side: remove unavailable on this host", "warning")
+      }
+      navigateToSession(meta.parent_session_id)
+    } catch {
+      showBtwToast("OMO side: could not close side session", "error")
+    }
   }
 
   let closed = false
@@ -698,11 +1029,13 @@ const glowTracker = createGlowTracker()
     void signalGetVersion?.()
     const base = <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(sid) ?? glowTracker.get()} />
     const line = laneReaders.footerLine()
-    if (!line) return base
+    const sideLine = sideFooterLineFor(sid)
+    if (!line && !sideLine) return base
     return (
       <box flexDirection="column">
         {base}
-        <LaneFooterStatus line={line} />
+        {line ? <LaneFooterStatus line={line} /> : null}
+        {sideLine ? <SideFooterStatus line={sideLine} /> : null}
       </box>
     )
   }
@@ -798,6 +1131,36 @@ const glowTracker = createGlowTracker()
           palette: true,
           slash: { name: "omo-lanes" },
           run: () => { openLanesPage() },
+        },
+        // BTW side commands are palette-first on purpose: no keybinding is
+        // added, and no "/btw" slash is registered (the host builtin owns
+        // that name; the server microlith claims "/side"). V2 has no
+        // session_prompt takeover, so these navigate between sessions
+        // instead of steering a prompt slot. Close deletes; open toggle
+        // and navigate-away never do.
+        {
+          id: BTW_OPEN_COMMAND_ID,
+          title: BTW_OPEN_COMMAND_TITLE,
+          group: "OMO",
+          description: "Open a side session for the current session",
+          palette: true,
+          run: () => openSideSession(),
+        },
+        {
+          id: BTW_TOGGLE_COMMAND_ID,
+          title: BTW_TOGGLE_COMMAND_TITLE,
+          group: "OMO",
+          description: "Pick a retained side session for this session",
+          palette: true,
+          run: () => openSidePicker(),
+        },
+        {
+          id: BTW_CLOSE_COMMAND_ID,
+          title: BTW_CLOSE_COMMAND_TITLE,
+          group: "OMO",
+          description: "Close and delete the current side session",
+          palette: true,
+          run: () => closeSideSession(),
         },
       ],
       bindings: [TUI_COMMAND_VALUE],

@@ -20,19 +20,20 @@ function check(label: string, ok: boolean, detail = ""): void {
 }
 const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex")
 
-// --- A. Microlith registry: exactly the 47 allowlisted microliths ---
+// --- A. Microlith registry: exactly the 48 allowlisted microliths ---
 // 28 original + 7 formerly excluded units implemented as microliths:
 // device-relay-protocol, device-bootstrap, cold-wake, desktop-toolkit,
 // browser-bridge, relay, remote-sessions, plus lane-runtime and
 // term-gateway (W1), plus dori-lanes (W2), plus dori-gate and
 // dori-watchers (W3), plus dori-messenger (W4), plus mesh-pairing (W5),
-// plus remote-exec, fleet, bunshin, and mesh-vault (W6), plus monitor
-// (census ban lifted for monitor only; btw stays banned).
+// plus remote-exec, fleet, bunshin, and mesh-vault (W6), plus monitor,
+// plus btw-side (census bans lifted for monitor and btw-side; a
+// registration named exactly btw stays banned).
 // Missing microliths FAIL loudly here until they are wired into the registry.
 const mod = await import("../src/index.ts")
-const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault", "monitor"]
+const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault", "monitor", "btw-side"]
 const names = mod.createRegistry().names()
-check("A microlith registry == 47 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("A microlith registry == 48 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 
 // --- B. Composed tools: exactly the 158 allowlisted tools ---
 // 69 host-proven tools plus the new microlith claims on disk (browser-bridge
@@ -86,15 +87,16 @@ check("D ultrawork prompts byte-identical (6 files)", promptsOk)
 // The 7 formerly excluded units are allowlisted microliths now (see A). What
 // stays banned: legacy Senpi tool spellings as TOOL names (the bare
 // desktop_toolkit / browser_bridge_* names are legitimate new tools), and
-// btw-side in every registration category. The monitor ban is lifted
-// deliberately (TRUE-completeness directive, monitor only); btw stays banned.
+// a registration named exactly btw. The monitor and btw-side bans are
+// lifted deliberately (TRUE-completeness directive); exactly btw stays
+// banned (the slash primary is /side and upstream owns /btw).
 const census = mod.createRegistry().census()
 const allNames = [...census.features, ...census.tools, ...census.agents, ...census.commands, ...census.mcps, ...census.skills, ...actualTools]
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
-const FORBIDDEN_REMAINING = /btw-side|btw_side|^btw$/
-check("E microlith registry == 47 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+const FORBIDDEN_REMAINING = /^btw$/
+check("E microlith registry == 48 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 check("E2 no legacy Senpi tool spellings (omo_desktop_toolkit/omo_browser_bridge/remote_attach/omo_remote)", ![...census.tools, ...actualTools].some((t) => LEGACY_TOOL_NAME.test(t)))
-check("E3 btw-side absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
+check("E3 exactly-btw registration absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
 
 // --- F. Agents + commands registered ---
 check("F agents registered (planner/ulw-executor/ulw-researcher/dori-lead/dori-reviewer)", ["planner", "ulw-executor", "ulw-researcher", "dori-lead", "dori-reviewer"].every((a) => census.agents.includes(a)), census.agents.join(","))
@@ -734,6 +736,88 @@ try {
   )
 } catch (err) {
   check("K8 vault hygiene: literal secret refused, sentinel absent from every vault tool result", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K9. Btw-side boundary + guard: the raw context handler prepends a
+// system boundary snapshot carrying a parent canary line, the tool.before
+// guard blocks task in the side session (throw), and the same tool passes
+// in a non-side session ---
+try {
+  const { createBtwSideFeature, BTW_BOUNDARY_SENTINEL } = await import("../src/features/btw-side.ts")
+  type K9Handler = (...args: unknown[]) => Promise<unknown>
+  const dataDir = mkdtempSync(join(tmpdir(), "k9-data-"))
+  const sideId9 = "ses-k9-side"
+  const parentId9 = "ses-k9-parent"
+  const mainId9 = "ses-k9-main"
+  const CANARY9 = "k9 canary parent line"
+  const feature = createBtwSideFeature()
+  type K9Ctx = Parameters<typeof feature.init>[0]
+  const fakeSession: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async (input: unknown) => {
+      const rec9 = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {}
+      const path9 = typeof rec9["path"] === "object" && rec9["path"] !== null ? (rec9["path"] as Record<string, unknown>) : {}
+      const id9 = typeof path9["id"] === "string" ? path9["id"] : ""
+      return id9 === sideId9
+        ? { id: sideId9, metadata: { omo_btw_side: { version: 1, parent_session_id: parentId9, boundary_message_id: null } } }
+        : { id: id9 }
+    },
+    messages: async () => ({ data: [{ role: "user", content: [{ type: "text", text: CANARY9 }] }] }),
+  }
+  const reg = await feature.init({
+    log: () => {},
+    location: { directory: dataDir, worktree: dataDir },
+    options: {},
+    config: {},
+    client: { session: fakeSession } as unknown as K9Ctx["client"],
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    paths: { agentDir: dataDir, dataDir: join(dataDir, "data"), projectDir: dataDir },
+    injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+    services: new Map<string, unknown>(),
+    deferStartupWork: () => {},
+  })
+  const hooks9 = reg.hooks ?? []
+  const rawHandler9 = hooks9.find((h) => h.slot === "request.context.rawMessages")?.handler as K9Handler | undefined
+  const guardHandler9 = hooks9.find((h) => h.slot === "tool.before")?.handler as K9Handler | undefined
+  const rawInput9: Record<string, unknown> = {
+    sessionID: sideId9,
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  }
+  if (rawHandler9 !== undefined) await rawHandler9(rawInput9, {})
+  const messages9 = Array.isArray(rawInput9["messages"]) ? (rawInput9["messages"] as Array<Record<string, unknown>>) : []
+  const first9 = messages9[0] ?? {}
+  const content9 = Array.isArray(first9["content"]) ? (first9["content"] as Array<Record<string, unknown>>) : []
+  const block9 = typeof content9[0]?.["text"] === "string" ? (content9[0]!["text"] as string) : ""
+  const snapshotOk = first9["role"] === "system" && block9.startsWith(BTW_BOUNDARY_SENTINEL) && block9.includes(CANARY9)
+  let sideBlocked9 = false
+  if (guardHandler9 !== undefined) {
+    try {
+      await guardHandler9({ tool: "task", sessionID: sideId9 }, { args: {} })
+    } catch {
+      sideBlocked9 = true
+    }
+  }
+  let mainPassed9 = false
+  if (guardHandler9 !== undefined) {
+    try {
+      await guardHandler9({ tool: "task", sessionID: mainId9 }, { args: {} })
+      mainPassed9 = true
+    } catch {
+      mainPassed9 = false
+    }
+  }
+  const ok = snapshotOk && sideBlocked9 && mainPassed9 && messages9.length === 2
+  rmSync(dataDir, { recursive: true, force: true })
+  check(
+    "K9 btw-side boundary+guard: system boundary with canary injected, task blocked in side, task passes in main",
+    ok,
+    ok ? "boundary sentinel+canary at index 0, side task threw, main task passed" : `snapshot=${snapshotOk} block=${JSON.stringify(block9)} sideBlocked=${sideBlocked9} mainPassed=${mainPassed9} len=${messages9.length}`,
+  )
+} catch (err) {
+  check("K9 btw-side boundary+guard: system boundary with canary injected, task blocked in side, task passes in main", false, err instanceof Error ? err.message : String(err))
 }
 
 console.log(`\nPROOF RESULT: ${pass} PASS, ${fail} FAIL`)
