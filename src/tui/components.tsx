@@ -58,6 +58,8 @@ export function AppBottomStatus(props: AppBottomStatusProps) {
 export interface PageRouteProps {
   spec?: PageSpec | null
   imagePath?: string | null
+  /** Close the page view (panel/route) — rendered as a clickable [x] line. */
+  onClose?: () => void
 }
 
 export function PageRoute(props: PageRouteProps) {
@@ -67,6 +69,7 @@ export function PageRoute(props: PageRouteProps) {
   if (imagePath) {
     return (
       <box title={title} flexDirection="column">
+        {props.onClose ? <text onMouseDown={props.onClose}>[x] close</text> : null}
         <image source={imagePath} />
         <text>OMO page</text>
       </box>
@@ -76,6 +79,7 @@ export function PageRoute(props: PageRouteProps) {
     return (
       <box title="OMO page" flexDirection="column">
         <text>No page yet</text>
+        {props.onClose ? <text onMouseDown={props.onClose}>[x] close</text> : null}
       </box>
     )
   }
@@ -87,6 +91,7 @@ export function PageRoute(props: PageRouteProps) {
       ))}
       {spec.htmlPath ? <text>{spec.htmlPath}</text> : null}
       <text>Text view: open the HTML file in a browser for the full page</text>
+      {props.onClose ? <text onMouseDown={props.onClose}>[x] close</text> : null}
     </box>
   )
 }

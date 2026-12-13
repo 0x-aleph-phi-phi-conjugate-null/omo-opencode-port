@@ -321,6 +321,7 @@ export interface TuiV2ContextLike {
     router?: {
       register?: (page: { name: string; render: (input: { data?: Record<string, unknown> }) => unknown }) => unknown
       navigate?: (destination: unknown) => void
+      current?: () => unknown
     }
     panel?: {
       open?: (name: string, options?: { presentation?: string }) => boolean
@@ -428,6 +429,22 @@ const glowTracker = createGlowTracker()
       try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
     }
   }
+  const closePage = (): void => {
+    try {
+      const panelRaw: unknown = ctx.ui?.panel?.current?.()
+      const panel = isRecord(panelRaw) ? panelRaw : undefined
+      const sid = (panel && typeof panel["sessionID"] === "string" ? panel["sessionID"] : "") || lastSidebarSessionID
+      if (sid) { closedSessions.add(sid); bumpSidebar() }
+    } catch { /* panel probe best-effort */ }
+    try { ctx.ui?.panel?.close?.() } catch { /* best-effort */ }
+    try {
+      const cur = ctx.ui?.router?.current?.() as unknown
+      if (isRecord(cur) && cur["type"] === "plugin" && cur["name"] === TUI_ROUTE_NAME) {
+        const sid = lastSidebarSessionID
+        ctx.ui?.router?.navigate?.(sid ? { type: "session", sessionID: sid } : { type: "home" })
+      }
+    } catch { /* best-effort */ }
+  }
   const closedSessions = new Set<string>()
   let sidebarVersion = 0
   const bumpSidebar = (): void => {
@@ -476,6 +493,7 @@ const glowTracker = createGlowTracker()
       append: "prompt.footer.status",
       render: (input: unknown) => {
         const sid = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
+        if (sid) lastSidebarSessionID = sid
         return <AppBottomStatus title={getLatest()?.title ?? null} glow={glowForSession(sid) ?? glowTracker.get()} />
       },
     })
@@ -486,6 +504,7 @@ const glowTracker = createGlowTracker()
       append: "session.composer.top",
       render: (input: unknown) => {
         const sid = isRecord(input) && typeof input["sessionID"] === "string" ? input["sessionID"] : lastSidebarSessionID
+        if (sid) lastSidebarSessionID = sid
         const glow = glowForSession(sid) ?? glowTracker.get()
         if (!glow) return <Show when={false}><text> </text></Show>
         return <text fg={glow.color}>{`▶ ${glowBadgeFor(glow.label)} active`}</text>
@@ -499,7 +518,7 @@ const glowTracker = createGlowTracker()
         const name = isRecord(panel) ? panel["name"] : undefined
         return (
           <Show when={name === TUI_PANEL_NAME}>
-            <PageRoute spec={resolveRouteSpec(currentSpecs, {}, getLatest())} />
+            <PageRoute spec={resolveRouteSpec(currentSpecs, {}, getLatest())} onClose={closePage} />
           </Show>
         )
       },
@@ -509,7 +528,7 @@ const glowTracker = createGlowTracker()
     ctx.ui?.router?.register?.({
       name: TUI_ROUTE_NAME,
       render: (input: { data?: Record<string, unknown> }) => (
-        <PageRoute spec={resolveRouteSpec(currentSpecs, input?.data ?? {}, getLatest())} />
+        <PageRoute spec={resolveRouteSpec(currentSpecs, input?.data ?? {}, getLatest())} onClose={closePage} />
       ),
     })
   } catch { /* router unavailable */ }
@@ -533,9 +552,7 @@ const glowTracker = createGlowTracker()
           group: "OMO",
           description: "Hide the OMO page sidebar widget for this session",
           palette: true,
-          run: () => {
-            if (lastSidebarSessionID) { closedSessions.add(lastSidebarSessionID); bumpSidebar() }
-          },
+          run: () => { closePage() },
         },
       ],
       bindings: [TUI_COMMAND_VALUE],
