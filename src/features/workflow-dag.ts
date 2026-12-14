@@ -224,6 +224,7 @@ function classifyLastAssistant(messages: readonly unknown[]): AssistantVerdict {
     const err = errorText(info["error"]) ?? errorText(raw["error"])
     if (err) return { kind: "error", error: err }
     const finish = info["finish"] ?? raw["finish"]
+    if (typeof finish === "string" && ["tool-calls", "tool_call", "tool_calls", "tool-use", "function-calling"].includes(finish.trim().toLowerCase())) return { kind: "pending" }
     const time = isRecord(info["time"]) ? info["time"] : isRecord(raw["time"]) ? raw["time"] : undefined
     const completedAt = info["completedAt"] ?? raw["completedAt"]
     const completed = info["completed"] ?? raw["completed"]

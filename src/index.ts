@@ -109,7 +109,7 @@ export function allMicroFeatures(): MicroFeature[] {
     rec(createDoriLanesFeature()),
     rec(createDoriGateFeature()),
     rec(createDoriWatchersFeature()),
-    rec(createDoriMessengerFeature()),
+    rec(createDoriMessengerFeature({ fetchFn: fetch })),
     rec(createMeshPairingFeature()),
     rec(createRemoteExecFeature()),
     rec(createFleetFeature()),

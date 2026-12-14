@@ -567,6 +567,53 @@ describe("createWorkflowDagFeature default session-runner", () => {
     })
   })
 
+  describe("#given a child session whose first assistant step finishes with tool-calls and time.completed, then stops", () => {
+    describe("#when the default runner polls the child session", () => {
+      test("#then the preamble step is not terminal and the node completes with the final stop output after one sleep", async () => {
+        let polls = 0
+        const fake = makeHostCtx({
+          messages: async () => {
+            polls += 1
+            if (polls === 1) return [{ info: { role: "assistant", finish: "tool-calls", time: { completed: 42 } }, parts: [{ type: "text", text: "I'll call doctor first" }] }]
+            return [{ info: { role: "assistant", finish: "stop", time: { completed: 43 } }, parts: [{ type: "text", text: "MULTI-STEP-OK" }] }]
+          },
+        })
+        const tool = await hostTool(fake)
+        const started = asRec(await tool.execute({
+          action: "start", workflowId: "wtoolcalls",
+          nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
+        }, { sessionID: "parent-1" }))
+        expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
+        const executed = started["executed"] as Array<Record<string, unknown>>
+        expect(executed[0]).toMatchObject({ nodeId: "a", status: "completed", output: "MULTI-STEP-OK" })
+        expect(fake.messageCalls).toEqual(["child-1", "child-1"])
+        expect(fake.sleepCalls).toHaveLength(1)
+      })
+    })
+  })
+
+  describe("#given a child session whose assistant steps only ever finish with a tool-call variant and time.completed", () => {
+    describe("#when the poll budget is exhausted", () => {
+      test("#then the node fails as outcome_unknown with no output after 3 polls and 2 sleeps", async () => {
+        const fake = makeHostCtx({
+          messages: async () => [{ info: { role: "assistant", finish: "Tool_Calls", time: { completed: 42 } }, parts: [{ type: "text", text: "still calling tools" }] }],
+        })
+        const tool = await hostTool(fake, { maxPolls: 3, pollIntervalMs: 10 })
+        const started = asRec(await tool.execute({
+          action: "start", workflowId: "wtoolcallsonly",
+          nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
+        }, { sessionID: "parent-1" }))
+        expect(countsOf(started)).toMatchObject({ failed: 1, completed: 0 })
+        const executed = started["executed"] as Array<Record<string, unknown>>
+        expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed" })
+        expect(executed[0]).not.toHaveProperty("output")
+        expect(String(executed[0]?.["error"])).toContain("outcome_unknown")
+        expect(fake.messageCalls).toEqual(["child-1", "child-1", "child-1"])
+        expect(fake.sleepCalls).toEqual([10, 10])
+      })
+    })
+  })
+
   describe("#given a child session whose last assistant message carries an error", () => {
     describe("#when the workflow starts", () => {
       test("#then the node fails with the assistant error message", async () => {

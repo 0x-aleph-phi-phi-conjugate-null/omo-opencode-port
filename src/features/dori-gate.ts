@@ -23,8 +23,14 @@
 // External commands run only as argv arrays through the injected runners
 // (default: spawnSync with an argv array). The reviewer port is injected
 // or probed softly from services ("dori-gate.reviewer", then a review
-// method on the "isolation" service); with no reviewer port the review
-// refuses honestly and writes no receipt.
+// method on the "isolation" service); failing all of those, a default
+// host reviewer is built lazily from the host client/injector (child
+// session creation, gated prompt delivery, message polling, mirroring
+// the workflow-dag direct-session transport). The default reviewer is
+// registered under "dori-gate.reviewer" only when the host client can
+// create sessions, so an old host cannot poison the slot; a host
+// without session.create throws explicitly and the review still
+// refuses honestly with reviewer_unavailable and no receipt.
 
 import { spawnSync } from "node:child_process"
 import { existsSync, rmSync } from "node:fs"
@@ -46,6 +52,8 @@ import {
   type ReceiptCheck,
 } from "./dori-gate-core.ts"
 import { getLane, updateLaneStatus, validateLaneKey } from "./dori-lane-store.ts"
+import { BTW_DELEGATION_TOOLS } from "./btw-side.ts"
+import { loadPromptDir } from "../prompts/ultrawork-prompts.ts"
 
 export const DORI_GATE_TOOLS = ["lane_review", "lane_merge", "lane_verify_pr", "lane_claim_done", "lane_object_done"] as const
 export const LANE_REGISTRY_SERVICE_KEY = "lane-registry"
@@ -59,6 +67,29 @@ export const MERGE_REFUSED_RESULT = "MERGE_REFUSED"
 export const GH_PR_VIEW_FIELDS = "headRefOid,headRefName,baseRefName,state"
 export const GH_CHECKS_FIELDS = "name,state,conclusion,bucket,workflow"
 export const GH_RUN_LIST_FIELDS = "databaseId,status,conclusion,workflowName,event,headSha"
+export const DORI_REVIEWER_AGENT = "dori-reviewer"
+export const DEFAULT_REVIEWER_POLL_INTERVAL_MS = 1000
+export const DEFAULT_REVIEWER_MAX_POLLS = 300
+
+// Tools blocked inside a default-reviewer session (tool-level guard
+// only; there is no filesystem isolation). File-mutating tools, every
+// delegation tool a btw side may not call plus isolated_spawn, and the
+// gate verbs that could write receipts or claims are blocked. Bash is
+// deliberately allowed for read-only git inspection, and read-only
+// inspection tools (read/grep/glob and lane_verify_pr) stay untouched.
+export const REVIEWER_BLOCKED_TOOLS: readonly string[] = [
+  "edit",
+  "write",
+  "hashline_edit",
+  "remote_file_edit",
+  "remote_file_write",
+  ...BTW_DELEGATION_TOOLS,
+  "isolated_spawn",
+  "lane_review",
+  "lane_merge",
+  "lane_claim_done",
+  "lane_object_done",
+]
 
 export interface ArgvRunResult {
   status: number
@@ -79,6 +110,10 @@ export interface ReviewRequest {
   goal?: string
   prompt: string
   diffSummary?: string
+  // Calling session, threaded from the lane_review tool context so a
+  // host reviewer can parent its child session and inherit its model.
+  // Optional so existing injected ports keep working unchanged.
+  ctx?: { sessionID?: string }
 }
 
 export interface ReviewReply {
@@ -103,6 +138,10 @@ export interface DoriGateDeps {
   now?: () => number
   fetchFn?: FetchFn
   cwd?: string
+  // Default host reviewer polling (additive; defaults 1000ms x 300).
+  sleep?: (ms: number) => Promise<void>
+  pollIntervalMs?: number
+  maxPolls?: number
 }
 
 export interface GateClaimRecord {
@@ -314,6 +353,209 @@ function reviewPrompt(request: { pr: string; headSha: string; laneKey?: string; 
     "Use BLOCKED when anything must change before merge. Emit the verdict line once only, as the last verdict in your reply.",
   ]
   return lines.join("\n")
+}
+
+// --- default host reviewer transport -------------------------------------
+// Local mirrors of the workflow-dag default session-runner direct-create
+// path (src/features/workflow-dag.ts buildDefaultSessionRunner:
+// resolveSessionGet/modelRefFromParent inheritance, resolveSessionCreate
+// with a {body:{title,parentID,model}} call, injector delivery, and
+// session.messages polling). Those helpers are module-private there, so
+// the small tolerant-unwrap pieces are duplicated here with this
+// cross-reference instead of widening that module's surface.
+
+function nonEmptyStr(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+interface ReviewerModelRef {
+  providerID?: string
+  id: string
+  variant?: string
+}
+
+type ReviewerCreateFn = (input: { body: { title: string; parentID?: string; agent?: string; model?: ReviewerModelRef } }) => Promise<unknown>
+type ReviewerSessionGetFn = (input: { path: { id: string } }) => Promise<unknown>
+type ReviewerSessionMessagesFn = (input: { path: { id: string } }) => Promise<unknown>
+
+function resolveReviewerCreate(client: unknown): ReviewerCreateFn | undefined {
+  if (!isRecord(client)) return undefined
+  const session = client["session"]
+  if (!isRecord(session)) return undefined
+  const fn = session["create"]
+  if (typeof fn !== "function") return undefined
+  return (input) => (fn as (this: unknown, i: { body: { title: string; parentID?: string; agent?: string; model?: ReviewerModelRef } }) => Promise<unknown>).call(session, input)
+}
+
+function resolveReviewerGet(client: unknown): ReviewerSessionGetFn | undefined {
+  if (!isRecord(client)) return undefined
+  const session = client["session"]
+  if (!isRecord(session)) return undefined
+  const fn = session["get"]
+  if (typeof fn !== "function") return undefined
+  return (input) => (fn as (this: unknown, i: { path: { id: string } }) => Promise<unknown>).call(session, input)
+}
+
+function resolveReviewerMessages(client: unknown): ReviewerSessionMessagesFn | undefined {
+  if (!isRecord(client)) return undefined
+  const session = client["session"]
+  if (!isRecord(session)) return undefined
+  const fn = session["messages"]
+  if (typeof fn !== "function") return undefined
+  return (input) => (fn as (this: unknown, i: { path: { id: string } }) => Promise<unknown>).call(session, input)
+}
+
+function reviewerModelRefParts(id: string | undefined, providerID: string | undefined, variant: string | undefined): ReviewerModelRef | undefined {
+  if (!id) return undefined
+  return { ...(providerID ? { providerID } : {}), id, ...(variant ? { variant } : {}) }
+}
+
+function reviewerModelRefFromValue(value: unknown): ReviewerModelRef | undefined {
+  if (typeof value === "string" && value.length > 0) {
+    const slash = value.indexOf("/")
+    return slash > 0 ? { providerID: value.slice(0, slash), id: value.slice(slash + 1) } : { id: value }
+  }
+  if (!isRecord(value)) return undefined
+  return reviewerModelRefParts(
+    nonEmptyStr(value["id"]) ?? nonEmptyStr(value["modelID"]) ?? nonEmptyStr(value["modelId"]),
+    nonEmptyStr(value["providerID"]) ?? nonEmptyStr(value["providerId"]),
+    nonEmptyStr(value["variant"]),
+  )
+}
+
+// Mirror of workflow-dag modelRefFromParent: unwrap direct / data /
+// session nesting, and never consult the record id (that is the session
+// id, not a model id).
+function reviewerModelRefFromParent(raw: unknown): ReviewerModelRef | undefined {
+  let cur: unknown = raw
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (!isRecord(cur)) return undefined
+    const nested = reviewerModelRefFromValue(cur["model"])
+    if (nested) return nested
+    const flat = reviewerModelRefParts(
+      nonEmptyStr(cur["modelID"]) ?? nonEmptyStr(cur["modelId"]),
+      nonEmptyStr(cur["providerID"]) ?? nonEmptyStr(cur["providerId"]),
+      nonEmptyStr(cur["variant"]),
+    )
+    if (flat) return flat
+    const next = cur["data"] ?? cur["session"]
+    if (next === undefined || next === cur) return undefined
+    cur = next
+  }
+  return undefined
+}
+
+// Tolerant create-result unwrap: {id}, {data:{id}}, {data:{data:{id}}}
+// (and the sessionID/sessionId spellings workflow-dag accepts).
+function reviewerSessionIdFromCreateResult(raw: unknown): string | undefined {
+  let cur: unknown = raw
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (typeof cur === "string" && cur.length > 0) return cur
+    if (!isRecord(cur)) return undefined
+    const id = nonEmptyStr(cur["id"]) ?? nonEmptyStr(cur["sessionID"]) ?? nonEmptyStr(cur["sessionId"])
+    if (id) return id
+    cur = cur["data"] ?? cur["session"]
+    if (cur === undefined) return undefined
+  }
+  return undefined
+}
+
+function reviewerMessageList(raw: unknown): unknown[] {
+  let cur: unknown = raw
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (Array.isArray(cur)) return cur
+    if (!isRecord(cur)) return []
+    const next = cur["data"] ?? cur["messages"]
+    if (next === undefined) return []
+    cur = next
+  }
+  return []
+}
+
+function reviewerErrorText(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === false || value === "") return undefined
+  if (typeof value === "string") return value
+  if (isRecord(value)) {
+    const message = nonEmptyStr(value["message"])
+    if (message) return message
+  }
+  try {
+    const text = JSON.stringify(value)
+    return text ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function reviewerAssistantOutput(info: Record<string, unknown>, raw: Record<string, unknown>): string | undefined {
+  const parts = info["parts"] ?? raw["parts"]
+  if (Array.isArray(parts)) {
+    const texts: string[] = []
+    for (const part of parts) {
+      if (!isRecord(part)) continue
+      const text = nonEmptyStr(part["text"]) ?? nonEmptyStr(part["content"])
+      if (text) texts.push(text)
+    }
+    if (texts.length > 0) return texts.join("")
+  }
+  return nonEmptyStr(info["text"]) ?? nonEmptyStr(raw["text"]) ?? nonEmptyStr(info["output"]) ?? nonEmptyStr(raw["output"]) ?? nonEmptyStr(info["content"]) ?? nonEmptyStr(raw["content"])
+}
+
+type ReviewerAssistantVerdict =
+  | { kind: "finished"; output?: string }
+  | { kind: "error"; error: string }
+  | { kind: "pending" }
+
+// Finish values meaning "this assistant step ended by calling tools":
+// the step finished, but the session has not. A tool-calls finish is
+// pending even when time.completed is already stamped, which is how a
+// host preamble step (text so far plus tool calls) must not be mistaken
+// for the terminal review. This is the one deliberate divergence from
+// the workflow-dag classifier, which treats any finish string as
+// terminal.
+const REVIEWER_TOOL_CALLS_FINISHES: ReadonlySet<string> = new Set([
+  "tool-calls",
+  "tool_call",
+  "tool_calls",
+  "tool-use",
+  "function-calling",
+])
+
+function classifyReviewerLastAssistant(messages: readonly unknown[]): ReviewerAssistantVerdict {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const raw = messages[i]
+    if (!isRecord(raw)) continue
+    const info = isRecord(raw["info"]) ? raw["info"] : raw
+    const role = nonEmptyStr(info["role"]) ?? nonEmptyStr(raw["role"]) ?? nonEmptyStr(info["type"]) ?? nonEmptyStr(raw["type"])
+    if (role !== "assistant") continue
+    const err = reviewerErrorText(info["error"]) ?? reviewerErrorText(raw["error"])
+    if (err) return { kind: "error", error: err }
+    const finishRaw = info["finish"] ?? raw["finish"]
+    const finish = typeof finishRaw === "string" ? finishRaw.trim().toLowerCase() : ""
+    if (finish !== "" && REVIEWER_TOOL_CALLS_FINISHES.has(finish)) return { kind: "pending" }
+    if (finish === "error") return { kind: "error", error: "reviewer session finished with error" }
+    if (finish !== "" || finishRaw === true) {
+      const output = reviewerAssistantOutput(info, raw)
+      return { kind: "finished", ...(output ? { output } : {}) }
+    }
+    // Finish absent: terminal fallbacks (time.completed / completedAt /
+    // completed / completed-ish status) only reach here when finish is
+    // absent or not a tool-calls finish.
+    const time = isRecord(info["time"]) ? info["time"] : isRecord(raw["time"]) ? raw["time"] : undefined
+    const completedAt = info["completedAt"] ?? raw["completedAt"]
+    const completed = info["completed"] ?? raw["completed"]
+    const statusVal = nonEmptyStr(info["status"]) ?? nonEmptyStr(raw["status"])
+    const finishedByFallback =
+      (time !== undefined && time["completed"] !== undefined && time["completed"] !== null) ||
+      typeof completedAt === "number" ||
+      typeof completed === "number" ||
+      completed === true ||
+      (statusVal !== undefined && ["completed", "complete", "done", "finished"].includes(statusVal.toLowerCase()))
+    if (!finishedByFallback) return { kind: "pending" }
+    const output = reviewerAssistantOutput(info, raw)
+    return { kind: "finished", ...(output ? { output } : {}) }
+  }
+  return { kind: "pending" }
 }
 
 export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
@@ -694,8 +936,145 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
       // --- reviewer resolution -------------------------------------------------------
 
       interface ResolvedReviewer {
-        source: "deps" | "service" | "isolation"
+        source: "deps" | "service" | "isolation" | "default"
         call: (request: ReviewRequest) => Promise<unknown>
+      }
+
+      // Sessions spawned by the default host reviewer. Tracked before the
+      // review prompt is delivered so the guard below is armed for the
+      // whole review, and kept for the feature lifetime (a settled
+      // reviewer session stays read-only if anything resumes it).
+      const reviewerSessionIDs = new Set<string>()
+      const loadedReviewPrompt: string | undefined = loadPromptDir("dori")["review"]
+
+      const reviewerSleepOf = (): ((ms: number) => Promise<void>) =>
+        deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }))
+      const reviewerPollIntervalMs = (): number =>
+        typeof deps.pollIntervalMs === "number" && Number.isFinite(deps.pollIntervalMs) && deps.pollIntervalMs > 0
+          ? Math.trunc(deps.pollIntervalMs)
+          : DEFAULT_REVIEWER_POLL_INTERVAL_MS
+      const reviewerMaxPolls = (): number =>
+        typeof deps.maxPolls === "number" && Number.isFinite(deps.maxPolls) && deps.maxPolls >= 0
+          ? Math.trunc(deps.maxPolls)
+          : DEFAULT_REVIEWER_MAX_POLLS
+
+      // Parent model inheritance mirrors workflow-dag inheritParentModel:
+      // look the parent session up and inherit its model when readable;
+      // any failure degrades to creating without a model (host default).
+      const inheritReviewerParentModel = async (parentID: string | undefined): Promise<ReviewerModelRef | undefined> => {
+        if (!parentID) return undefined
+        const get = resolveReviewerGet(ctx.client)
+        if (!get) return undefined
+        let raw: unknown
+        try {
+          raw = await get({ path: { id: parentID } })
+        } catch {
+          return undefined
+        }
+        return reviewerModelRefFromParent(raw)
+      }
+
+      const hostReviewPrompt = (request: ReviewRequest): string => {
+        const base = loadedReviewPrompt ?? request.prompt
+        const taskLines = [
+          "Review task:",
+          `- Pull request: ${request.pr}`,
+          `- Exact head SHA: ${request.headSha}`,
+          ...(request.laneKey !== undefined ? [`- Lane: ${request.laneKey}`] : []),
+          ...(request.goal !== undefined ? [`- Goal: ${request.goal}`] : []),
+          "Inspect the diff at that exact head with read-only git inspection only (for example git diff, git show, and git log). Do not edit files, commit, push, or merge.",
+          "Write a short review, then finish with exactly one verdict line as the very last line, starting at column zero with no leading whitespace, bullet, or trailing text:",
+          "VERDICT: PASS",
+          "or",
+          "VERDICT: BLOCKED",
+        ]
+        return `${base.trimEnd()}\n\n${taskLines.join("\n")}\n`
+      }
+
+      const runDefaultHostReview = async (request: ReviewRequest): Promise<ReviewReply> => {
+        const create = resolveReviewerCreate(ctx.client)
+        if (!create) {
+          throw new Error("host client cannot create child sessions: client.session.create is not a function (dori-gate default reviewer)")
+        }
+        const parentID = request.ctx?.sessionID
+        const model = await inheritReviewerParentModel(parentID)
+        const title = `review:${request.pr}@${request.headSha.slice(0, 8)}`
+        const created = await create({
+          body: {
+            title,
+            ...(parentID ? { parentID } : {}),
+            agent: DORI_REVIEWER_AGENT,
+            ...(model ? { model } : {}),
+          },
+        })
+        const childID = reviewerSessionIdFromCreateResult(created)
+        if (!childID) {
+          throw new Error("host client cannot create child sessions: client.session.create returned no session id (dori-gate default reviewer)")
+        }
+        // Arm the read-only guard before any prompt is delivered.
+        reviewerSessionIDs.add(childID)
+        const injector = ctx.injector
+        if (!injector || typeof injector.inject !== "function") {
+          throw new Error("dori-gate default reviewer: prompt gate injector is unavailable, cannot deliver prompt to reviewer session")
+        }
+        let gate: unknown
+        try {
+          gate = await injector.inject({
+            sessionID: childID,
+            text: hostReviewPrompt(request),
+            source: "dori-gate",
+            marker: `dori-review:${request.pr}`,
+          })
+        } catch (err) {
+          throw new Error(`prompt gate inject failed for reviewer session ${childID}: ${errorText(err)}`)
+        }
+        const gateStatus = isRecord(gate) ? nonEmptyStr(gate["status"]) : undefined
+        if (gateStatus !== "dispatched") {
+          const restored = isRecord(gate) && typeof gate["restored"] === "boolean" ? gate["restored"] : undefined
+          const gateError = isRecord(gate) ? reviewerErrorText(gate["error"]) : undefined
+          const detail = [
+            `prompt gate did not dispatch review prompt to reviewer session ${childID}: status=${gateStatus ?? "unknown"}`,
+            ...(restored !== undefined ? [`restored=${restored}`] : []),
+            ...(gateError ? [`error=${gateError}`] : []),
+          ].join(" ")
+          throw new Error(detail)
+        }
+        const messages = resolveReviewerMessages(ctx.client)
+        if (!messages) {
+          throw new Error("host client cannot poll reviewer session messages: client.session.messages is not a function (dori-gate default reviewer)")
+        }
+        const sleep = reviewerSleepOf()
+        const pollIntervalMs = reviewerPollIntervalMs()
+        const maxPolls = reviewerMaxPolls()
+        for (let poll = 0; poll < maxPolls; poll += 1) {
+          const raw = await messages({ path: { id: childID } })
+          const verdict = classifyReviewerLastAssistant(reviewerMessageList(raw))
+          if (verdict.kind === "finished") return { text: verdict.output ?? "" }
+          if (verdict.kind === "error") throw new Error(verdict.error)
+          if (poll < maxPolls - 1) await sleep(pollIntervalMs)
+        }
+        throw new Error(
+          `outcome_unknown: reviewer session ${childID} did not finish within poll budget (maxPolls=${maxPolls}, pollIntervalMs=${pollIntervalMs})`,
+        )
+      }
+
+      // Built lazily at the first lane_review that reaches it (no deps
+      // port, no registered service, no isolation review method).
+      // Registered under REVIEWER_SERVICE_KEY only when session.create
+      // exists on the host client, so an old host does not poison the
+      // slot with a reviewer that can never create a child; later calls
+      // then resolve it as the "service" source. A host without
+      // session.create keeps an unregistered default whose call throws
+      // explicitly, preserving the reviewer_unavailable refusal.
+      let defaultReviewer: ResolvedReviewer | undefined
+      const buildDefaultHostReviewer = (): ResolvedReviewer => {
+        if (defaultReviewer !== undefined) return defaultReviewer
+        const call = async (request: ReviewRequest): Promise<ReviewReply> => runDefaultHostReview(request)
+        defaultReviewer = { source: "default", call }
+        if (resolveReviewerCreate(ctx.client) !== undefined && ctx.services !== undefined && typeof ctx.services.set === "function") {
+          ctx.services.set(REVIEWER_SERVICE_KEY, { review: call })
+        }
+        return defaultReviewer
       }
 
       const resolveReviewer = (): ResolvedReviewer | undefined => {
@@ -718,7 +1097,7 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
         if (servicePort !== undefined) return servicePort
         const isolationPort = fromPort(serviceOf(ISOLATION_SERVICE_KEY), "isolation")
         if (isolationPort !== undefined) return isolationPort
-        return undefined
+        return buildDefaultHostReviewer()
       }
 
       const replyText = (raw: unknown): string | undefined => {
@@ -734,7 +1113,7 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
 
       // --- lane_review ---------------------------------------------------------------
 
-      const laneReview = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const laneReview = async (args: Record<string, unknown>, toolCtx?: { sessionID?: string }): Promise<Record<string, unknown>> => {
         const pr = prArg(args)
         if (pr === undefined) {
           return refusal({
@@ -823,6 +1202,7 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
           ...(laneKey !== undefined ? { laneKey } : {}),
           ...(goal !== undefined ? { goal } : {}),
           prompt: reviewPrompt({ pr, headSha, ...(laneKey !== undefined ? { laneKey } : {}), ...(goal !== undefined ? { goal } : {}) }),
+          ...(toolCtx?.sessionID ? { ctx: { sessionID: toolCtx.sessionID } } : {}),
         }
 
         let text: string | undefined
@@ -1403,10 +1783,35 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
         ctx.services.set(MERGE_GATE_SERVICE_KEY, mergeGateService)
       }
 
+      // tool.before guard for default-reviewer sessions, mirroring the
+      // btw-side guard shape: a throw blocks the tool call. Only
+      // sessions this feature spawned as reviewers are touched; every
+      // other session passes through untouched.
+      const reviewerGuard = async (...guardArgs: unknown[]): Promise<void> => {
+        const input: unknown = guardArgs[0]
+        const output: unknown = guardArgs[1]
+        const sessionOf = (value: unknown): string | undefined => {
+          if (!isRecord(value)) return undefined
+          return nonEmptyStr(value["sessionID"]) ?? nonEmptyStr(value["sessionId"])
+        }
+        const sessionID = sessionOf(input) ?? sessionOf(output)
+        if (sessionID === undefined || !reviewerSessionIDs.has(sessionID)) return
+        const toolOf = (value: unknown): string | undefined => {
+          if (!isRecord(value)) return undefined
+          return nonEmptyStr(value["tool"]) ?? nonEmptyStr(value["toolID"]) ?? nonEmptyStr(value["toolId"])
+        }
+        const toolID = toolOf(input) ?? toolOf(output)
+        if (toolID === undefined || !REVIEWER_BLOCKED_TOOLS.includes(toolID)) return
+        ctx.log("dori-gate: blocked mutating-or-delegation tool in reviewer session", { sessionID, toolID })
+        throw new Error(
+          `Dori reviewer sessions are read-only: tool "${toolID}" is blocked in reviewer session ${sessionID}. Inspect with read-only tools (read, grep, glob, bash git inspection) and finish with a VERDICT line.`,
+        )
+      }
+
       const tools: Record<string, V1ToolDefinition> = {
         lane_review: {
           description:
-            "Run a reviewer pass for a pull request pinned to an exact head SHA. Requires gh (probed first; refusal names gh). Clears any prior receipt at that head before reviewing, resolves the live head via gh when headSha is omitted, and calls the injected reviewer port (or a registered review service). The reviewer reply must carry exactly one column-zero VERDICT: PASS or VERDICT: BLOCKED line. Only PASS with checks gathered at review time writes a terminal receipt; BLOCKED, malformed verdicts, an unavailable reviewer, or unavailable checks write no receipt and the gate stays closed.",
+            "Run a reviewer pass for a pull request pinned to an exact head SHA. Requires gh (probed first; refusal names gh). Clears any prior receipt at that head before reviewing, resolves the live head via gh when headSha is omitted, and calls the injected reviewer port (or a registered review service, or the default host reviewer, which spawns a read-only dori-reviewer child session inheriting the calling session's model). The reviewer reply must carry exactly one column-zero VERDICT: PASS or VERDICT: BLOCKED line. Only PASS with checks gathered at review time writes a terminal receipt; BLOCKED, malformed verdicts, an unavailable reviewer, or unavailable checks write no receipt and the gate stays closed.",
           args: {
             type: "object",
             properties: {
@@ -1417,7 +1822,7 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
             },
             required: ["pr"],
           },
-          execute: async (args) => laneReview(args),
+          execute: async (args, toolCtx) => laneReview(args, toolCtx),
         },
         lane_merge: {
           description:
@@ -1472,7 +1877,16 @@ export function createDoriGateFeature(deps: DoriGateDeps = {}): MicroFeature {
         },
       }
 
-      return { tools }
+      return {
+        tools,
+        hooks: [
+          {
+            slot: "tool.before",
+            mode: "guard",
+            handler: reviewerGuard,
+          },
+        ],
+      }
     },
   })
 }

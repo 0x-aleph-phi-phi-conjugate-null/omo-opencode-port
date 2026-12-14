@@ -16,8 +16,11 @@ import type { FeatureContext, PromptGatePort } from "../src/kernel/micro-feature
 import {
   createDoriGateFeature,
   DONE_VERIFIER_SERVICE_KEY,
+  ISOLATION_SERVICE_KEY,
   isTestFilePath,
   MERGE_GATE_SERVICE_KEY,
+  REVIEWER_BLOCKED_TOOLS,
+  REVIEWER_SERVICE_KEY,
   type ArgvRunResult,
   type DoriGateDeps,
   type ReviewRequest,
@@ -114,8 +117,16 @@ function fakeGhRunner(state: FakeGhState) {
   }
 }
 
+interface HostState {
+  creates: Array<Record<string, unknown>>
+  gets: string[]
+  messageCalls: string[]
+  injected: Array<{ sessionID: string; text: string; source: string; marker?: string }>
+}
+
 interface Harness {
   tools: Record<string, V1ToolDefinition>
+  hooks: Array<{ slot: string; mode: string; handler: (...args: never[]) => unknown }>
   ctx: FeatureContext
   dataDir: string
   storeDir: string
@@ -125,6 +136,14 @@ interface Harness {
   gitFiles: string[]
   reviewRequests: ReviewRequest[]
   feature: ReturnType<typeof createDoriGateFeature>
+  host: HostState
+}
+
+interface HostReviewerOptions {
+  parentRecord?: unknown
+  createResult?: unknown
+  messagePages?: unknown[]
+  messagesImpl?: (poll: number) => unknown
 }
 
 interface HarnessOptions {
@@ -135,6 +154,7 @@ interface HarnessOptions {
   noReviewer?: boolean
   deps?: DoriGateDeps
   services?: Map<string, unknown>
+  hostReviewer?: HostReviewerOptions
 }
 
 async function makeHarness(opts: HarnessOptions = {}): Promise<Harness> {
@@ -145,8 +165,12 @@ async function makeHarness(opts: HarnessOptions = {}): Promise<Harness> {
   const gitFiles: string[] = (opts.gitFiles ?? ["src/login.ts"]).slice()
   const reviewRequests: ReviewRequest[] = []
   const services = opts.services ?? new Map<string, unknown>()
+  const host: HostState = { creates: [], gets: [], messageCalls: [], injected: [] }
   const injector: PromptGatePort = {
-    inject: async () => ({ status: "dispatched" }),
+    inject: async (input) => {
+      host.injected.push({ sessionID: input.sessionID, text: input.text, source: input.source, marker: input.marker })
+      return { status: "dispatched" }
+    },
     isActive: async () => false,
   }
   const gitRunner = (argv: string[]): ArgvRunResult => {
@@ -181,9 +205,33 @@ async function makeHarness(opts: HarnessOptions = {}): Promise<Harness> {
     services,
     deferStartupWork: () => {},
   }
+  if (opts.hostReviewer !== undefined) {
+    const hostOpts = opts.hostReviewer
+    const sessionObj = ctx.client.session as unknown as Record<string, unknown>
+    let seq = 0
+    let poll = 0
+    sessionObj["create"] = async (input: { body: Record<string, unknown> }): Promise<unknown> => {
+      host.creates.push({ ...input.body })
+      seq += 1
+      return hostOpts.createResult ?? { id: `reviewer-child-${seq}` }
+    }
+    sessionObj["get"] = async (input: { path: { id: string } }): Promise<unknown> => {
+      host.gets.push(input.path.id)
+      return hostOpts.parentRecord ?? { id: input.path.id, model: { providerID: "test-provider", id: "test-model", variant: "high" } }
+    }
+    sessionObj["messages"] = async (input: { path: { id: string } }): Promise<unknown> => {
+      host.messageCalls.push(input.path.id)
+      const current = poll
+      poll += 1
+      if (hostOpts.messagesImpl !== undefined) return hostOpts.messagesImpl(current)
+      const pages = hostOpts.messagePages ?? []
+      return pages[Math.min(current, Math.max(pages.length - 1, 0))]
+    }
+  }
   const registration = await feature.init(ctx)
   const tools = (registration.tools ?? {}) as Record<string, V1ToolDefinition>
-  return { tools, ctx, dataDir, storeDir: join(dataDir, "dori"), services, gh, gitCalls, gitFiles, reviewRequests, feature }
+  const hooks = (registration.hooks ?? []) as Harness["hooks"]
+  return { tools, hooks, ctx, dataDir, storeDir: join(dataDir, "dori"), services, gh, gitCalls, gitFiles, reviewRequests, feature, host }
 }
 
 async function call(tools: Record<string, V1ToolDefinition>, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -540,6 +588,268 @@ describe("lane_review", () => {
     expect(result["ok"]).toBe(false)
     expect(result["code"]).toBe("lane_not_found")
     expect(harness.reviewRequests).toHaveLength(0)
+  })
+})
+
+function assistantPage(text: string, finish: string, extraInfo: Record<string, unknown> = {}): unknown {
+  return [{ info: { role: "assistant", finish, ...extraInfo }, parts: [{ type: "text", text }] }]
+}
+
+describe("lane_review default host reviewer", () => {
+  test("#given no deps port and no review service but a host that can create sessions #when lane_review runs #then a dori-reviewer child inherits the parent model, receives the review prompt, and PASS writes a receipt", async () => {
+    // given
+    const harness = await makeHarness({
+      noReviewer: true,
+      hostReviewer: { messagePages: [assistantPage("Checked the diff.\nVERDICT: PASS\n", "stop")] },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD, goal: "fix the login loop" })
+
+    // then
+    expect(result["ok"]).toBe(true)
+    expect(result["verdict"]).toBe("PASS")
+    expect(result["reviewerSource"]).toBe("default")
+    expect(result["receiptWritten"]).toBe(true)
+    expect(existsSync(receiptPathFor(harness.dataDir, PR, HEAD))).toBe(true)
+    expect(harness.host.gets).toEqual(["ses-lead"])
+    expect(harness.host.creates).toHaveLength(1)
+    expect(harness.host.creates[0]).toMatchObject({
+      title: `review:${PR}@${HEAD.slice(0, 8)}`,
+      parentID: "ses-lead",
+      agent: "dori-reviewer",
+      model: { providerID: "test-provider", id: "test-model", variant: "high" },
+    })
+    expect(harness.host.injected).toHaveLength(1)
+    expect(harness.host.injected[0]?.sessionID).toBe("reviewer-child-1")
+    expect(harness.host.injected[0]?.source).toBe("dori-gate")
+    expect(harness.host.injected[0]?.marker).toBe(`dori-review:${PR}`)
+    expect(harness.host.injected[0]?.text).toContain(HEAD)
+    expect(harness.host.injected[0]?.text).toContain("VERDICT: PASS")
+    expect(harness.host.injected[0]?.text).toContain("VERDICT: BLOCKED")
+    expect(harness.host.messageCalls).toEqual(["reviewer-child-1"])
+  })
+
+  test("#given a default reviewer already built by a first review #when lane_review runs again #then the second call resolves through the registered service", async () => {
+    // given
+    const harness = await makeHarness({
+      noReviewer: true,
+      hostReviewer: { messagePages: [assistantPage("Checked.\nVERDICT: PASS\n", "stop")] },
+    })
+
+    // when
+    const first = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+    const second = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(first["reviewerSource"]).toBe("default")
+    expect(second["ok"]).toBe(true)
+    expect(second["reviewerSource"]).toBe("service")
+    expect(typeof (harness.services.get(REVIEWER_SERVICE_KEY) as Record<string, unknown> | undefined)?.["review"]).toBe("function")
+    expect(harness.host.creates).toHaveLength(2)
+  })
+
+  test("#given an injected deps reviewer port and a registered service and a capable host #when lane_review runs #then deps wins and no child session is created", async () => {
+    // given
+    let serviceCalls = 0
+    const services = new Map<string, unknown>([
+      [REVIEWER_SERVICE_KEY, { review: async () => { serviceCalls += 1; return { text: "service\nVERDICT: PASS\n" } } }],
+    ])
+    let depsCalls = 0
+    const harness = await makeHarness({
+      services,
+      hostReviewer: { messagePages: [assistantPage("host\nVERDICT: PASS\n", "stop")] },
+      deps: {
+        reviewerPort: async () => {
+          depsCalls += 1
+          return { text: "deps\nVERDICT: PASS\n" }
+        },
+      },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(true)
+    expect(result["reviewerSource"]).toBe("deps")
+    expect(depsCalls).toBe(1)
+    expect(serviceCalls).toBe(0)
+    expect(harness.host.creates).toHaveLength(0)
+    expect(harness.reviewRequests).toHaveLength(0)
+  })
+
+  test("#given a registered reviewer service and a capable host but no deps port #when lane_review runs #then the service wins and no child session is created", async () => {
+    // given
+    let serviceCalls = 0
+    const services = new Map<string, unknown>([
+      [REVIEWER_SERVICE_KEY, { review: async () => { serviceCalls += 1; return { text: "service\nVERDICT: PASS\n" } } }],
+    ])
+    const harness = await makeHarness({
+      noReviewer: true,
+      services,
+      hostReviewer: { messagePages: [assistantPage("host\nVERDICT: PASS\n", "stop")] },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(true)
+    expect(result["reviewerSource"]).toBe("service")
+    expect(serviceCalls).toBe(1)
+    expect(harness.host.creates).toHaveLength(0)
+  })
+
+  test("#given an isolation service with a review method and a capable host but no deps port or reviewer service #when lane_review runs #then isolation wins over the default reviewer", async () => {
+    // given
+    let isolationCalls = 0
+    const services = new Map<string, unknown>([
+      [ISOLATION_SERVICE_KEY, { review: async () => { isolationCalls += 1; return { text: "isolation\nVERDICT: PASS\n" } } }],
+    ])
+    const harness = await makeHarness({
+      noReviewer: true,
+      services,
+      hostReviewer: { messagePages: [assistantPage("host\nVERDICT: PASS\n", "stop")] },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(true)
+    expect(result["reviewerSource"]).toBe("isolation")
+    expect(isolationCalls).toBe(1)
+    expect(harness.host.creates).toHaveLength(0)
+  })
+
+  test("#given a host client without session.create #when lane_review runs #then reviewer_unavailable is preserved, no receipt, and the reviewer slot stays unregistered", async () => {
+    // given
+    const harness = await makeHarness({ noReviewer: true })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(false)
+    expect(result["code"]).toBe("reviewer_unavailable")
+    expect(String(result["error"])).toContain("client.session.create is not a function")
+    expect(result["receiptWritten"]).toBe(false)
+    expect(existsSync(receiptPathFor(harness.dataDir, PR, HEAD))).toBe(false)
+    expect(harness.services.get(REVIEWER_SERVICE_KEY)).toBeUndefined()
+  })
+
+  test("#given a reviewer child whose assistant never finishes #when the poll budget exhausts #then lane_review refuses as outcome_unknown and writes no receipt", async () => {
+    // given
+    const sleeps: number[] = []
+    const harness = await makeHarness({
+      noReviewer: true,
+      hostReviewer: { messagePages: [[{ info: { role: "assistant" }, parts: [{ type: "text", text: "still working" }] }]] },
+      deps: { sleep: async (ms) => { sleeps.push(ms) }, maxPolls: 2, pollIntervalMs: 7 },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(false)
+    expect(result["code"]).toBe("reviewer_unavailable")
+    expect(String(result["error"])).toContain("outcome_unknown")
+    expect(result["receiptWritten"]).toBe(false)
+    expect(existsSync(receiptPathFor(harness.dataDir, PR, HEAD))).toBe(false)
+    expect(harness.host.messageCalls).toEqual(["reviewer-child-1", "reviewer-child-1"])
+    expect(sleeps).toEqual([7])
+  })
+
+  test("#given a first poll finishing with tool-calls and time.completed, then a stop with the verdict #when lane_review runs #then the preamble is pending, polling continues, and PASS writes a receipt", async () => {
+    // given
+    const sleeps: number[] = []
+    const harness = await makeHarness({
+      noReviewer: true,
+      hostReviewer: {
+        messagePages: [
+          assistantPage("I will inspect the diff first", "tool-calls", { time: { completed: 42 } }),
+          assistantPage("Checked.\nVERDICT: PASS\n", "stop", { time: { completed: 43 } }),
+        ],
+      },
+      deps: { sleep: async (ms) => { sleeps.push(ms) }, maxPolls: 5, pollIntervalMs: 3 },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(true)
+    expect(result["verdict"]).toBe("PASS")
+    expect(result["receiptWritten"]).toBe(true)
+    expect(existsSync(receiptPathFor(harness.dataDir, PR, HEAD))).toBe(true)
+    expect(harness.host.messageCalls).toEqual(["reviewer-child-1", "reviewer-child-1"])
+    expect(sleeps).toEqual([3])
+  })
+
+  test("#given a reviewer child ending in a tool-calls finish on every poll #when the poll budget exhausts #then the review refuses outcome_unknown with no receipt", async () => {
+    // given
+    const harness = await makeHarness({
+      noReviewer: true,
+      hostReviewer: { messagePages: [assistantPage("still calling tools", "Tool_Calls", { time: { completed: 42 } })] },
+      deps: { sleep: async () => {}, maxPolls: 3, pollIntervalMs: 1 },
+    })
+
+    // when
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+
+    // then
+    expect(result["ok"]).toBe(false)
+    expect(String(result["error"])).toContain("outcome_unknown")
+    expect(existsSync(receiptPathFor(harness.dataDir, PR, HEAD))).toBe(false)
+    expect(harness.host.messageCalls).toHaveLength(3)
+  })
+})
+
+describe("reviewer session tool guard", () => {
+  async function reviewerHarness(): Promise<{ harness: Harness; childID: string; guard: (...args: never[]) => unknown }> {
+    const harness = await makeHarness({
+      noReviewer: true,
+      hostReviewer: { messagePages: [assistantPage("Checked.\nVERDICT: PASS\n", "stop")] },
+    })
+    const result = await call(harness.tools, "lane_review", { pr: PR, headSha: HEAD })
+    if (result["ok"] !== true) throw new Error(`setup review failed: ${JSON.stringify(result)}`)
+    const guardHook = harness.hooks.find((hook) => hook.slot === "tool.before")
+    if (guardHook === undefined) throw new Error("tool.before guard hook not registered")
+    return { harness, childID: "reviewer-child-1", guard: guardHook.handler }
+  }
+
+  test("#given every blocked tool name #when called inside the reviewer session #then the guard throws naming the tool", async () => {
+    // given
+    const { childID, guard } = await reviewerHarness()
+
+    // when / then
+    for (const toolID of REVIEWER_BLOCKED_TOOLS) {
+      await expect(guard({ tool: toolID, sessionID: childID } as never, {} as never)).rejects.toThrow(toolID)
+    }
+    expect(REVIEWER_BLOCKED_TOOLS).toContain("isolated_spawn")
+    expect(REVIEWER_BLOCKED_TOOLS).toContain("lane_merge")
+    expect(REVIEWER_BLOCKED_TOOLS).not.toContain("bash")
+    expect(REVIEWER_BLOCKED_TOOLS).not.toContain("lane_verify_pr")
+  })
+
+  test("#given read-only inspection tools #when called inside the reviewer session #then the guard allows them", async () => {
+    // given
+    const { childID, guard } = await reviewerHarness()
+
+    // when / then
+    for (const toolID of ["read", "grep", "glob", "bash", "lane_verify_pr"]) {
+      await expect(guard({ tool: toolID, sessionID: childID } as never, {} as never)).resolves.toBeUndefined()
+    }
+  })
+
+  test("#given a blocked tool in the main session #when the guard runs #then it allows the call untouched", async () => {
+    // given
+    const { guard } = await reviewerHarness()
+
+    // when / then
+    await expect(guard({ tool: "edit", sessionID: "ses-lead" } as never, {} as never)).resolves.toBeUndefined()
+    await expect(guard({ tool: "lane_merge", sessionID: "ses-lead" } as never, {} as never)).resolves.toBeUndefined()
   })
 })
 
