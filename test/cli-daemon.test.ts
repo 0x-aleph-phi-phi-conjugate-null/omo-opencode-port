@@ -1,9 +1,9 @@
 // given / when / then
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { runCli, runDaemonServeCli, type CliDeps, type DaemonServeOptions, type DaemonServeResult } from "../src/cli/main.ts"
 import { loadRegistry, upsertDevice } from "../src/daemon/registry.ts"
 import { enqueueDelivery } from "../src/daemon/queue.ts"
@@ -351,5 +351,107 @@ describe("daemon CLI verbs", () => {
     expect(result.lines.join("\n")).toContain("unknown daemon subcommand: bogus")
     expect(result.lines.join("\n")).toContain("daemon serve|devices|pair|wake|status")
     expect(runCli(["--help"], deps()).lines.join("\n")).toContain("daemon serve|devices|pair|wake|status")
+  })
+})
+
+describe("daemon serve dataDir resolution", () => {
+  let serveAgentDir = ""
+  let sandboxHome = ""
+
+  beforeEach(() => {
+    serveAgentDir = mkdtempSync(join(tmpdir(), "omo-port-cli-daemon-serve-"))
+    sandboxHome = mkdtempSync(join(tmpdir(), "omo-port-cli-daemon-home-"))
+  })
+
+  afterEach(() => {
+    rmSync(serveAgentDir, { recursive: true, force: true })
+    rmSync(sandboxHome, { recursive: true, force: true })
+  })
+
+  test("#given the agent dir trio env #when the real daemon serve runs #then the timers lock lands under agentDir/opencode-port", async () => {
+    // given
+    const env = { HOME: sandboxHome, OMO_CODING_AGENT_DIR: serveAgentDir }
+
+    // when
+    const outcome = await runDaemonServeCli({ daemonAgentDir: serveAgentDir, env, homeDir: sandboxHome }, ["--port", "0"])
+    try {
+      // then
+      expect(outcome.code).toBe(0)
+      expect(outcome.lines.join("\n")).toContain("dori timers: running")
+      expect(existsSync(join(serveAgentDir, "opencode-port", "dori", "loop.lock"))).toBe(true)
+    } finally {
+      await outcome.close?.()
+    }
+  })
+
+  test("#given no trio env but an XDG data home #when the real daemon serve runs #then the timers lock lands under the XDG omo-port dir", async () => {
+    // given
+    const xdgDataHome = join(sandboxHome, "xdg-data")
+    const env = { HOME: sandboxHome, XDG_DATA_HOME: xdgDataHome }
+
+    // when
+    const outcome = await runDaemonServeCli({ daemonAgentDir: serveAgentDir, env, homeDir: sandboxHome }, ["--port", "0"])
+    try {
+      // then
+      expect(outcome.code).toBe(0)
+      expect(existsSync(join(xdgDataHome, "opencode", "omo-port", "dori", "loop.lock"))).toBe(true)
+      expect(existsSync(join(serveAgentDir, "opencode-port", "dori", "loop.lock"))).toBe(false)
+    } finally {
+      await outcome.close?.()
+    }
+  })
+
+  test("#given a seeded legacy tree and an XDG data home #when the real daemon serve runs #then migration copies it to the new dataDir and the timers lock lands under the new root", async () => {
+    // given
+    const xdgDataHome = join(sandboxHome, "xdg-data")
+    const legacyLedger = join(serveAgentDir, "opencode-port", "term", "ledger.json")
+    mkdirSync(dirname(legacyLedger), { recursive: true })
+    writeFileSync(legacyLedger, '{"terminals":[]}\n')
+    const env = { HOME: sandboxHome, XDG_DATA_HOME: xdgDataHome }
+
+    // when
+    const outcome = await runDaemonServeCli({ daemonAgentDir: serveAgentDir, env, homeDir: sandboxHome }, ["--port", "0"])
+    try {
+      // then
+      const newDataDir = join(xdgDataHome, "opencode", "omo-port")
+      expect(outcome.code).toBe(0)
+      expect(existsSync(join(newDataDir, ".migrated-from-omo-v1"))).toBe(true)
+      expect(readFileSync(join(newDataDir, "term", "ledger.json"), "utf8")).toBe('{"terminals":[]}\n')
+      expect(existsSync(join(newDataDir, "dori", "loop.lock"))).toBe(true)
+      expect(existsSync(join(serveAgentDir, "opencode-port", "dori", "loop.lock"))).toBe(false)
+    } finally {
+      await outcome.close?.()
+    }
+  })
+
+  test("#given an explicit daemonDataDir #when the real daemon serve runs #then it wins over the XDG derivation", async () => {
+    // given
+    const customDataDir = join(sandboxHome, "custom-data")
+    const env = { HOME: sandboxHome, XDG_DATA_HOME: join(sandboxHome, "xdg-data") }
+
+    // when
+    const outcome = await runDaemonServeCli(
+      { daemonAgentDir: serveAgentDir, daemonDataDir: customDataDir, env, homeDir: sandboxHome },
+      ["--port", "0"],
+    )
+    try {
+      // then
+      expect(outcome.code).toBe(0)
+      expect(existsSync(join(customDataDir, "dori", "loop.lock"))).toBe(true)
+    } finally {
+      await outcome.close?.()
+    }
+  })
+
+  test("#given an explicit homeDir and a conflicting env #when daemon status runs #then the agent dir derives from homeDir", () => {
+    // given / when
+    const result = runCli(["daemon", "status"], {
+      homeDir: sandboxHome,
+      env: { HOME: "/nonexistent-home", OMO_CODING_AGENT_DIR: "/nonexistent-agent" },
+    })
+
+    // then
+    expect(result.code).toBe(0)
+    expect(result.lines.join("\n")).toContain(`daemon socket: ${daemonSocketPath(join(sandboxHome, ".omo", "agent"))}`)
   })
 })

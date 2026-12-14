@@ -1,9 +1,15 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
-// Config: plugin options = floor (never protected keys). Durable config via
-// omo-config-core loadOmoConfig({harness:"opencode"}). Protected keys are
-// collected ONLY from user-scope layers (ARCH §6 / PLAN D4).
+import { parseJsonc } from "./jsonc.ts"
+import { mergeOpencodeBlockIntoText, writeOpencodeConfigFile } from "./opencode-config-writer.ts"
+import { resolveOpencodeRoots, resolvePortDataDir } from "./paths.ts"
+// Config: plugin options = floor (never protected keys). Durable config
+// comes from the OpenCode layer fold only. The user omo file is read on
+// first load for a one-time transplant into the global OpenCode config
+// (see loadDurableConfig); after that, omo layers are not read at all and
+// project omo layers are never read. Protected keys are collected ONLY
+// from user-scope layers (ARCH §6 / PLAN D4).
 
 export const PROTECTED_KEYS = [
   "telemetry.enabled",
@@ -164,124 +170,162 @@ function deletePath(obj: Record<string, unknown>, dotted: string): void {
 // the return value and failure behaviour ({}) are unchanged for callers
 // that pass no sink.
 export interface DurableConfigDiagnostic {
-  stage: "import" | "load" | "shape"
+  stage: "import" | "load" | "shape" | "opencode-config"
   reason: string
+  file?: string
 }
 
 function diagnosticReason(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-// Default durable loader: delegates to omo-config-core when resolvable.
-// Dynamic import keeps tests hermetic without the workspace link installed.
+export const TRANSPLANT_MARKER_FILENAME = ".transplanted-from-omo-v1" as const
+
+interface UserOmoSource {
+  path: string
+  block: Record<string, unknown>
+}
+
+// Read the user omo file at <home>/.omo/omo.jsonc, then omo.json. The first
+// file carrying a non-empty "opencode" or "[opencode]" block wins (the
+// bracketed spelling wins per key). A malformed first existing file is
+// diagnosed and stops the search: there is no block to transplant.
+function readUserOmoSource(
+  homeDir: string,
+  diagnose: (file: string, reason: string) => void,
+): UserOmoSource | undefined {
+  for (const name of ["omo.jsonc", "omo.json"]) {
+    const path = join(homeDir, ".omo", name)
+    if (!existsSync(path)) continue
+    let text: string
+    try {
+      text = readFileSync(path, "utf8")
+    } catch (err) {
+      diagnose(path, `${path}: ${diagnosticReason(err)}`)
+      return undefined
+    }
+    const parsed = parseJsoncObject(text)
+    if (parsed === undefined) {
+      diagnose(path, `transplant skipped: malformed user omo config at ${path}`)
+      return undefined
+    }
+    const block = harnessBlockOf(parsed)
+    if (Object.keys(block).length > 0) return { path, block }
+  }
+  return undefined
+}
+
+function globalOpencodeConfigPath(configDir: string): string {
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const path = join(configDir, name)
+    if (existsSync(path)) return path
+  }
+  return join(configDir, "opencode.json")
+}
+
+let transplantTmpCounter = 0
+
+function writeTransplantMarker(markerPath: string, payload: Record<string, unknown>): void {
+  mkdirSync(dirname(markerPath), { recursive: true })
+  transplantTmpCounter += 1
+  const tmpPath = `${markerPath}.tmp-${process.pid}-${transplantTmpCounter}`
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8")
+    renameSync(tmpPath, markerPath)
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // best effort cleanup; the write error below is the signal
+    }
+    throw err
+  }
+}
+
+// Durable loader: OpenCode layers only. Extracted "opencode" /
+// "[opencode]" blocks fold in layer order; host top-level keys (model,
+// plugin, provider, mcp, ...) are never folded.
+//
+// First-load transplant: when no transplant marker exists in the port
+// data dir and the OpenCode fold is empty, the user omo block (user file
+// only, never project omo files) is merged into the global OpenCode
+// config with existing values preferred, a marker is written, and the
+// OpenCode layers are re-folded so the result reflects file truth. When
+// the OpenCode fold is already non-empty, no transplant runs and the
+// user omo block is ignored from the first load. Once the marker exists,
+// the user omo file contributes nothing; later edits to it are ignored.
+// Only a transplant that was eligible but failed falls back to folding
+// the user block under the (empty) OpenCode fold for that one load.
 export async function loadDurableConfig(opts: {
   cwd: string
   home?: string
+  env?: NodeJS.ProcessEnv
   diagnostics?: DurableConfigDiagnostic[]
-  importConfigCore?: () => Promise<unknown>
 }): Promise<Record<string, unknown>> {
-  const diagnose = (stage: DurableConfigDiagnostic["stage"], reason: string): void => {
-    opts.diagnostics?.push({ stage, reason })
+  const env = opts.env ?? process.env
+  const diagnose = (stage: DurableConfigDiagnostic["stage"], reason: string, file?: string): void => {
+    if (file !== undefined) opts.diagnostics?.push({ stage, reason, file })
+    else opts.diagnostics?.push({ stage, reason })
   }
-  let loadOmoConfig: ((a: unknown) => unknown) | undefined
-  try {
-    const mod = (await (opts.importConfigCore
-      ? opts.importConfigCore()
-      : import("@oh-my-opencode/omo-config-core"))) as {
-      loadOmoConfig?: (a: unknown) => unknown
-    } | null
-    loadOmoConfig = typeof mod?.loadOmoConfig === "function" ? mod.loadOmoConfig : undefined
-  } catch (err) {
-    diagnose("import", diagnosticReason(err))
-    return {}
+  const homeDir = opts.home ?? (env.HOME && env.HOME.length > 0 ? env.HOME : homedir())
+  const foldDiagnose = (file: string, reason: string): void => diagnose("opencode-config", reason, file)
+  let opencodeBlock = foldOpencodeConfig({ cwd: opts.cwd, homeDir, env, diagnose: foldDiagnose })
+  let fallbackBlock: Record<string, unknown> = {}
+  const markerPath = join(resolvePortDataDir({ env, home: homeDir }), TRANSPLANT_MARKER_FILENAME)
+  if (!existsSync(markerPath) && Object.keys(opencodeBlock).length === 0) {
+    const source = readUserOmoSource(homeDir, foldDiagnose)
+    if (source !== undefined) {
+      const target = globalOpencodeConfigPath(resolveOpencodeRoots(env, homeDir).config)
+      let transplanted = false
+      try {
+        writeOpencodeConfigFile(target, (text) => mergeOpencodeBlockIntoText(text, source.block, { prefer: "existing" }))
+        writeTransplantMarker(markerPath, {
+          from: source.path,
+          to: target,
+          at: new Date().toISOString(),
+          keys: Object.keys(source.block),
+        })
+        transplanted = true
+      } catch (err) {
+        diagnose("opencode-config", `transplant failed: ${diagnosticReason(err)}`, source.path)
+        fallbackBlock = source.block
+      }
+      if (transplanted) {
+        diagnose("opencode-config", `transplanted from ${source.path} to ${target}`, source.path)
+        opencodeBlock = foldOpencodeConfig({ cwd: opts.cwd, homeDir, env, diagnose: foldDiagnose })
+      }
+    }
   }
-  if (!loadOmoConfig) {
-    diagnose("load", "@oh-my-opencode/omo-config-core does not export loadOmoConfig")
-    return {}
-  }
-  let loaded: unknown
-  try {
-    // omo-config-core takes the home through env.HOME; a bare `home` field is
-    // ignored by the loader, so forward an explicit home the core way.
-    loaded = await loadOmoConfig({
-      cwd: opts.cwd,
-      harness: "opencode",
-      ...(opts.home !== undefined ? { env: { ...process.env, HOME: opts.home } } : {}),
-    })
-  } catch (err) {
-    diagnose("load", diagnosticReason(err))
-    return {}
-  }
-  const config = (loaded as { config?: unknown } | null | undefined)?.config
-  if (config === undefined) return {}
-  if (!config || typeof config !== "object" || Array.isArray(config)) {
-    diagnose("shape", `loadOmoConfig returned a non-object config (${typeof config})`)
-    return {}
-  }
-  const resolved = config as Record<string, unknown>
-  // The resolved view folds the canonical "[opencode]" block over the base
-  // and then prunes every key the strict core schema does not know, so
-  // freeform feature sections (fallback, openclaw, ...) vanish there. The
-  // unbracketed "opencode" spelling is stripped even earlier, as an unknown
-  // layer key. Rebuild the block from the raw layer files instead, in layer
-  // order (user first, walked projects farthest-first so the nearest project
-  // wins), and deep-merge it over the resolved view. Protected keys are
-  // stripped from project layers only, keeping them user-layer-only.
-  const homeDir = opts.home ?? homedir()
-  const refs = unionLayerRefs(discoverLayerRefs(opts.cwd, homeDir), layerRefsFromLoaded(loaded))
-  const block = effectiveOpencodeBlock(refs, profileFromLoaded(loaded), layerDocsFromLoaded(loaded))
-  const merged = mergeConfigRecords(resolved, block)
-  if (Object.keys(block).length > 0) merged["opencode"] = sanitizeConfigValue(block) as Record<string, unknown>
+  const combinedBlock = mergeConfigRecords(fallbackBlock, opencodeBlock)
+  const merged = mergeConfigRecords({}, combinedBlock)
+  if (Object.keys(combinedBlock).length > 0) merged["opencode"] = sanitizeConfigValue(combinedBlock) as Record<string, unknown>
   return merged
 }
 
-interface RawConfigLayerRef {
+interface OpencodeLayerRef {
   path: string
-  scope: "user" | "project"
+  stripProtected: boolean
 }
 
-function profileFromLoaded(loaded: unknown): string | undefined {
-  const profile = (loaded as { profile?: unknown } | null | undefined)?.profile
-  return typeof profile === "string" && profile.length > 0 ? profile : undefined
-}
-
-function layerRefsFromLoaded(loaded: unknown): RawConfigLayerRef[] {
-  const layers = (loaded as { layers?: unknown } | null | undefined)?.layers
-  if (!Array.isArray(layers)) return []
-  const out: RawConfigLayerRef[] = []
-  for (const layer of layers) {
-    const source = (layer as { source?: { path?: unknown; scope?: unknown } } | null)?.source
-    if (typeof source?.path !== "string") continue
-    if (source.scope !== "user" && source.scope !== "project") continue
-    out.push({ path: source.path, scope: source.scope })
+// System config dir by platform. Windows is skipped in this port; darwin
+// uses the conventional /usr/local/etc prefix. Missing dirs are silent.
+function systemOpencodeDir(): string | undefined {
+  switch (process.platform) {
+    case "linux":
+      return "/etc/opencode"
+    case "darwin":
+      return "/usr/local/etc/opencode"
+    default:
+      return undefined
   }
-  return out
 }
 
-function layerDocsFromLoaded(loaded: unknown): Map<string, Record<string, unknown>> {
-  const out = new Map<string, Record<string, unknown>>()
-  const layers = (loaded as { layers?: unknown } | null | undefined)?.layers
-  if (!Array.isArray(layers)) return out
-  for (const layer of layers) {
-    const rec = layer as { config?: unknown; source?: { path?: unknown } } | null
-    if (typeof rec?.source?.path === "string" && isPlainConfigRecord(rec.config)) out.set(resolve(rec.source.path), rec.config)
-  }
-  return out
+function nonEmptyEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const value = env[name]
+  return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
-// Own discovery mirrors omo-config-core's paths (user layer at <home>/.omo,
-// project layers walked from cwd up to but excluding the home boundary,
-// symlinked project .omo targets refused). Core-loaded layer refs are unioned
-// on top so engine agent-dir user layers the home walk cannot see still apply.
-function discoverLayerRefs(cwd: string, homeDir: string): RawConfigLayerRef[] {
-  const refs: RawConfigLayerRef[] = []
-  for (const name of ["omo.jsonc", "omo.json"]) {
-    const path = join(homeDir, ".omo", name)
-    if (existsSync(path)) {
-      refs.push({ path, scope: "user" })
-      break
-    }
-  }
+function homeBoundarySets(homeDir: string): { boundaryDirs: Set<string>; realBoundaryDirs: Set<string> } {
   const boundaryDirs = new Set([resolve(homeDir)])
   try {
     boundaryDirs.add(resolve(userInfo().homedir))
@@ -289,34 +333,139 @@ function discoverLayerRefs(cwd: string, homeDir: string): RawConfigLayerRef[] {
     // account home unavailable: the configured home boundary still applies
   }
   const realBoundaryDirs = new Set([...boundaryDirs].map((p) => realpathOrSelf(p)))
-  const nearestFirst: RawConfigLayerRef[] = []
+  return { boundaryDirs, realBoundaryDirs }
+}
+
+// Ancestors of cwd, root first, stopping before the home boundary (the
+// home dir itself is excluded).
+function ancestorDirsRootToLeaf(cwd: string, homeDir: string): string[] {
+  const { boundaryDirs, realBoundaryDirs } = homeBoundarySets(homeDir)
+  const leafFirst: string[] = []
   let current = resolve(cwd)
   for (let depth = 0; depth < 256; depth += 1) {
     if (boundaryDirs.has(current) || realBoundaryDirs.has(realpathOrSelf(current))) break
-    const omoDir = join(current, ".omo")
-    if (!isSymlinkedPath(omoDir)) {
-      for (const name of ["omo.jsonc", "omo.json"]) {
-        const path = join(omoDir, name)
-        if (existsSync(path) && !isSymlinkedPath(path)) {
-          nearestFirst.push({ path, scope: "project" })
-          break
-        }
-      }
-    }
+    leafFirst.push(current)
     const parent = dirname(current)
     if (parent === current) break
     current = parent
   }
-  refs.push(...nearestFirst.reverse())
-  return refs
+  return leafFirst.reverse()
 }
 
-function isSymlinkedPath(path: string): boolean {
-  try {
-    return lstatSync(path).isSymbolicLink()
-  } catch {
-    return false
+function discoverOpencodeLayers(args: {
+  cwd: string
+  homeDir: string
+  env: NodeJS.ProcessEnv
+  rootsConfig: string
+}): OpencodeLayerRef[] {
+  const out: OpencodeLayerRef[] = []
+  const pushDir = (dir: string, stripProtected: boolean): void => {
+    for (const name of ["opencode.json", "opencode.jsonc"]) {
+      const path = join(dir, name)
+      if (existsSync(path)) out.push({ path, stripProtected })
+    }
   }
+  // L2 system (protected stripped), then L3 global (protected kept).
+  const systemDir = systemOpencodeDir()
+  if (systemDir !== undefined) pushDir(systemDir, true)
+  pushDir(args.rootsConfig, false)
+  // L4 explicit file (protected stripped).
+  const explicit = nonEmptyEnv(args.env, "OPENCODE_CONFIG")
+  if (explicit !== undefined && existsSync(explicit)) out.push({ path: explicit, stripProtected: true })
+  // L5 project documents, then L6 project .opencode dirs. Both skipped when
+  // either disable env var is set to a non-empty value.
+  const projectDisabled =
+    nonEmptyEnv(args.env, "OPENCODE_DISABLE_PROJECT_CONFIG") !== undefined ||
+    nonEmptyEnv(args.env, "OPENCODE_CONFIG_PROJECT_DISABLE") !== undefined
+  if (!projectDisabled) {
+    const ancestors = ancestorDirsRootToLeaf(args.cwd, args.homeDir)
+    const globalDir = resolve(args.rootsConfig)
+    for (const dir of ancestors) {
+      if (resolve(dir) === globalDir) continue
+      pushDir(dir, true)
+    }
+    for (const dir of ancestors) {
+      const dotDir = join(dir, ".opencode")
+      if (resolve(dotDir) === globalDir) continue
+      pushDir(dotDir, true)
+    }
+  }
+  return out
+}
+
+function opencodeBlockFromDocument(
+  doc: Record<string, unknown>,
+  file: string,
+  diagnose: (file: string, reason: string) => void,
+): Record<string, unknown> {
+  let block: Record<string, unknown> = {}
+  for (const key of ["opencode", "[opencode]"]) {
+    if (!(key in doc)) continue
+    const value = doc[key]
+    if (!isPlainConfigRecord(value)) {
+      diagnose(file, `${file}: "${key}" block is not an object`)
+      continue
+    }
+    block = mergeConfigRecords(block, value)
+  }
+  return block
+}
+
+function applyOpencodeText(
+  folded: Record<string, unknown>,
+  text: string,
+  file: string,
+  stripProtected: boolean,
+  diagnose: (file: string, reason: string) => void,
+): Record<string, unknown> {
+  let doc: unknown
+  try {
+    doc = parseJsonc(text)
+  } catch (err) {
+    diagnose(file, `${file}: ${diagnosticReason(err)}`)
+    return folded
+  }
+  if (!isPlainConfigRecord(doc)) {
+    diagnose(file, `${file}: opencode config document is not an object`)
+    return folded
+  }
+  const block = opencodeBlockFromDocument(doc, file, diagnose)
+  const usable = stripProtected ? stripProtectedPaths(block) : block
+  return mergeConfigRecords(folded, usable)
+}
+
+// Fold OpenCode layers L2 to L7 in order over an empty base. Only the
+// extracted blocks contribute; a malformed file or a non-record block is
+// diagnosed and skipped without failing the whole load.
+function foldOpencodeConfig(args: {
+  cwd: string
+  homeDir: string
+  env: NodeJS.ProcessEnv
+  diagnose: (file: string, reason: string) => void
+}): Record<string, unknown> {
+  const roots = resolveOpencodeRoots(args.env, args.homeDir)
+  const layers = discoverOpencodeLayers({ cwd: args.cwd, homeDir: args.homeDir, env: args.env, rootsConfig: roots.config })
+  let folded: Record<string, unknown> = {}
+  const seen = new Set<string>()
+  for (const layer of layers) {
+    const key = resolve(layer.path)
+    if (seen.has(key)) continue
+    seen.add(key)
+    let text: string
+    try {
+      text = readFileSync(layer.path, "utf8")
+    } catch (err) {
+      args.diagnose(key, `${key}: ${diagnosticReason(err)}`)
+      continue
+    }
+    folded = applyOpencodeText(folded, text, key, layer.stripProtected, args.diagnose)
+  }
+  // L7 inline content (protected stripped).
+  const content = nonEmptyEnv(args.env, "OPENCODE_CONFIG_CONTENT")
+  if (content !== undefined) {
+    folded = applyOpencodeText(folded, content, "OPENCODE_CONFIG_CONTENT", true, args.diagnose)
+  }
+  return folded
 }
 
 function realpathOrSelf(path: string): string {
@@ -325,24 +474,6 @@ function realpathOrSelf(path: string): string {
   } catch {
     return path
   }
-}
-
-function unionLayerRefs(own: RawConfigLayerRef[], core: RawConfigLayerRef[]): RawConfigLayerRef[] {
-  const refs = [...own]
-  const seen = new Set(refs.map((r) => resolve(r.path)))
-  for (const ref of core) {
-    const key = resolve(ref.path)
-    if (seen.has(key)) continue
-    seen.add(key)
-    if (ref.scope === "user") {
-      const firstProject = refs.findIndex((r) => r.scope === "project")
-      if (firstProject === -1) refs.push(ref)
-      else refs.splice(firstProject, 0, ref)
-    } else {
-      refs.push(ref)
-    }
-  }
-  return refs
 }
 
 function recordAt(container: Record<string, unknown>, key: string): Record<string, unknown> {
@@ -356,89 +487,15 @@ function harnessBlockOf(container: Record<string, unknown>): Record<string, unkn
   return mergeConfigRecords(recordAt(container, "opencode"), recordAt(container, "[opencode]"))
 }
 
-function blocksFromDocument(doc: Record<string, unknown>, profile: string | undefined): { base: Record<string, unknown>; profile: Record<string, unknown> } {
-  return {
-    base: harnessBlockOf(doc),
-    profile: profile === undefined ? {} : harnessBlockOf(recordAt(recordAt(doc, "profiles"), profile)),
-  }
-}
-
-function effectiveOpencodeBlock(
-  refs: RawConfigLayerRef[],
-  profile: string | undefined,
-  fallbackDocs: Map<string, Record<string, unknown>>,
-): Record<string, unknown> {
-  let userBase: Record<string, unknown> = {}
-  let userProfile: Record<string, unknown> = {}
-  let projectBase: Record<string, unknown> = {}
-  let projectProfile: Record<string, unknown> = {}
-  for (const ref of refs) {
-    let doc: Record<string, unknown> | undefined
-    try {
-      doc = parseJsoncObject(readFileSync(ref.path, "utf8"))
-    } catch {
-      doc = undefined
-    }
-    doc ??= fallbackDocs.get(resolve(ref.path))
-    if (!doc) continue
-    const blocks = blocksFromDocument(doc, profile)
-    if (ref.scope === "user") {
-      userBase = mergeConfigRecords(userBase, blocks.base)
-      userProfile = mergeConfigRecords(userProfile, blocks.profile)
-    } else {
-      projectBase = mergeConfigRecords(projectBase, blocks.base)
-      projectProfile = mergeConfigRecords(projectProfile, blocks.profile)
-    }
-  }
-  // Profile phase folds after the base harness phase (core resolution order);
-  // project contributions to protected keys never enter either phase.
-  const ordered = mergeConfigRecords(mergeConfigRecords(userBase, stripProtectedPaths(projectBase)), mergeConfigRecords(userProfile, stripProtectedPaths(projectProfile)))
-  return ordered
-}
-
-// The resolved omo-config view drops the freeform [opencode] block. Feature
-// flags for drop-in installs (teams.enabled, kibitzer:true, ...) live there,
-// so layer files are also read directly (comment-safe parse) by
-// loadDurableConfig; both the "[opencode]" and "opencode" spellings count.
+// Comment-safe JSONC object parse shared by the OpenCode config writer
+// and the user omo transplant source read.
 export function parseJsoncObject(text: string): Record<string, unknown> | undefined {
   try {
-    const parsed: unknown = JSON.parse(stripJsoncComments(text).replace(/,\s*([}\]])/g, "$1"))
+    const parsed: unknown = parseJsonc(text)
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined
   } catch {
     return undefined
   }
-}
-
-function stripJsoncComments(text: string): string {
-  let out = ""
-  let inString = false
-  let escaped = false
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!
-    const next = text[i + 1] ?? ""
-    if (inString) {
-      out += ch
-      if (escaped) escaped = false
-      else if (ch === "\\") escaped = true
-      else if (ch === '"') inString = false
-      continue
-    }
-    if (ch === '"') { inString = true; out += ch; continue }
-    if (ch === "/" && next === "/") {
-      while (i < text.length && text[i] !== "\n") i++
-      out += "\n"
-      continue
-    }
-    if (ch === "/" && next === "*") {
-      i += 2
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++
-      i++
-      out += " "
-      continue
-    }
-    out += ch
-  }
-  return out
 }
 
 export function opencodeBlockFromUserConfig(homeDir: string): Record<string, unknown> {

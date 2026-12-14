@@ -150,7 +150,9 @@
 // because the typed session.idle event is not delivered to plugin
 // event subscribers on this host (measured live in serve).
 import { composeFeatures, type MicroFeatureRegistry } from "./composer.ts"
-import { loadDurableConfig } from "./config.ts"
+import { loadDurableConfig, mergePortConfig } from "./config.ts"
+import { resolveEffectivePortDataDir } from "./data-migration.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "./paths.ts"
 import type { HostClient } from "./host-types.ts"
 import type { ComposerDeps } from "./context.ts"
 
@@ -790,14 +792,51 @@ export function createV2PluginDef(deps: {
       } catch { /* host generate unavailable: no "generate-text" service registered */ }
       const durableConfig = deps.durableConfig ?? (await loadDurableConfig({ cwd: directory }).catch(() => ({})))
       const opencodeBlock = asRecord((durableConfig as Record<string, unknown>)["opencode"])
+      // Same merge as the V1 server() entry: protected keys are rejected
+      // from plugin options on both entries, and the durable view is the
+      // sanitized, block-mirrored merge result.
+      const merged = mergePortConfig({
+        options: { ...opencodeBlock, ...(deps.options ?? asRecord(ctx.options)) },
+        durable: durableConfig,
+      })
+      if (merged.rejectedFromOptions.length > 0) {
+        try {
+          announce(`v2 setup rejected protected options: ${merged.rejectedFromOptions.join(",")}`)
+        } catch {
+          // announce sink unavailable: the stripped options still apply
+        }
+      }
+      // DataDir move wiring (mirrors server()): copy-migrate the legacy
+      // tree into the resolved OpenCode data dir before composing; trio
+      // setups noop same-dir, failures fall back to legacy with a log line.
+      const agentDirForMigration = canonicalAgentDir(process.env)
+      let effectiveDataDir: string
+      try {
+        effectiveDataDir = (
+          await resolveEffectivePortDataDir({
+            agentDir: agentDirForMigration,
+            env: process.env,
+            log: (msg) => {
+              try {
+                announce(msg)
+              } catch {
+                // announce sink unavailable: the fallback dataDir still applies
+              }
+            },
+          })
+        ).dataDir
+      } catch {
+        effectiveDataDir = resolvePortDataDir({ env: process.env, agentDir: agentDirForMigration })
+      }
       const composerDeps: ComposerDeps = {
         client: clientFromV2(ctx),
         directory,
         worktree: directory,
         // Plugin options win; durable [opencode] block fills feature flags
         // (teams/kibitzer switches) for drop-in installs that receive none.
-        options: { ...opencodeBlock, ...(deps.options ?? asRecord(ctx.options)) },
-        durableConfig,
+        options: merged.options,
+        durableConfig: merged.durable,
+        dataDir: effectiveDataDir,
         env: process.env,
         services,
         // Feature logs (keyword/gate failures included) must never vanish:

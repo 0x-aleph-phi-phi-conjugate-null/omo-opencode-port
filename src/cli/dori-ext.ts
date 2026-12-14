@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync, statfsSync } from "node:fs"
 import { cpus } from "node:os"
 import { join } from "node:path"
 import { atomicWriteJson, readJsonSafe } from "../kernel/dori-helpers.ts"
-import { canonicalAgentDir } from "../kernel/paths.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "../kernel/paths.ts"
 import { isValidLaneKey, listLanes, readCheckpoints, readReports } from "../features/dori-lane-store.ts"
 import {
   DOCTOR_BINARY_NAMES,
@@ -199,12 +199,35 @@ function resolveEnv(deps: DoriExtDeps): NodeJS.ProcessEnv {
   return deps.env ?? process.env
 }
 
+// Explicit homeDir wins over env: strip HOME and the agent dir trio so
+// the canonicalAgentDir home parameter decides.
+function agentDirFromHome(env: NodeJS.ProcessEnv, homeDir: string): string {
+  return canonicalAgentDir(
+    {
+      ...env,
+      HOME: undefined,
+      OMO_CODING_AGENT_DIR: undefined,
+      SENPI_CODING_AGENT_DIR: undefined,
+      PI_CODING_AGENT_DIR: undefined,
+    },
+    homeDir,
+  )
+}
+
 function resolveDataDir(deps: DoriExtDeps): string {
   if (typeof deps.dataDir === "string" && deps.dataDir.trim() !== "") return deps.dataDir
-  if (typeof deps.agentDir === "string" && deps.agentDir.trim() !== "") return join(deps.agentDir, "opencode-port")
   const env = resolveEnv(deps)
-  if (typeof deps.homeDir === "string" && deps.homeDir.trim() !== "") return join(deps.homeDir, ".omo", "agent", "opencode-port")
-  return join(canonicalAgentDir(env), "opencode-port")
+  const agentDir = typeof deps.agentDir === "string" && deps.agentDir.trim() !== "" ? deps.agentDir : undefined
+  const homeDir = typeof deps.homeDir === "string" && deps.homeDir.trim() !== "" ? deps.homeDir : undefined
+  // An explicit agentDir with neither env nor home threaded keeps its
+  // hermetic join(agentDir, "opencode-port") seam; threaded callers derive
+  // through resolvePortDataDir (trio env keeps that join, unset trio uses
+  // the XDG data root).
+  if (agentDir !== undefined && deps.env === undefined && homeDir === undefined) {
+    return join(agentDir, "opencode-port")
+  }
+  const derivedAgentDir = agentDir ?? (homeDir !== undefined ? agentDirFromHome(env, homeDir) : undefined)
+  return resolvePortDataDir({ env, home: homeDir, agentDir: derivedAgentDir })
 }
 
 function resolveNowMs(deps: DoriExtDeps): number {

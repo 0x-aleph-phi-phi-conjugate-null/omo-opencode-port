@@ -1,8 +1,16 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { createInterface } from "node:readline/promises"
-import { join } from "node:path"
-import { canonicalAgentDir } from "../kernel/paths.ts"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { canonicalAgentDir, resolveOpencodeRoots, resolvePortDataDir } from "../kernel/paths.ts"
+import {
+  RefusedForeignShimError,
+  removeDropInShim,
+  upsertPluginSpecIntoText,
+  writeOpencodeConfigFile,
+} from "../kernel/opencode-config-writer.ts"
+import { resolveEffectivePortDataDir } from "../kernel/data-migration.ts"
 import { loadDurableConfig } from "../kernel/config.ts"
 import { daemonSocketPath } from "../features/device-bootstrap.ts"
 import { ensureDeviceKeys, pullNoteSync, pushNoteSync, readE2eeStatus } from "../features/sync-e2ee.ts"
@@ -60,6 +68,12 @@ export interface DaemonServeOptions {
   agentDir: string
   port?: number
   status?: boolean
+  /** Explicit canonical dataDir; absent derives via resolvePortDataDir. */
+  dataDir?: string
+  /** Threaded env for dataDir and messenger config resolution. */
+  env?: NodeJS.ProcessEnv
+  /** Threaded home for dataDir and messenger config resolution. */
+  homeDir?: string
 }
 
 export interface DaemonServeResult {
@@ -83,6 +97,7 @@ export interface CliDeps {
   doctor?: DoctorDeps
   env?: NodeJS.ProcessEnv
   doctorHomeDir?: string
+  doctorCwd?: string
   doctorPackageRoot?: string
   doctorRoot?: string
   doctorAssetsDir?: string
@@ -91,6 +106,9 @@ export interface CliDeps {
   currentVersion?: string
   latestVersion?: string | null
   setupInput?: SetupInput
+  setupConfigPath?: string
+  setupShimPath?: string
+  setupPackageDir?: string
   sources?: SetupInput["sources"]
   syncStateDir?: string
   homeDir?: string
@@ -103,6 +121,7 @@ export interface CliDeps {
   syncSpaceId?: string
   syncNotePath?: string
   daemonAgentDir?: string
+  daemonDataDir?: string
   daemonServe?: (opts: DaemonServeOptions) => Promise<DaemonServeResult> | DaemonServeResult
   daemonWakeFn?: DaemonWakeFn
   wakeFn?: DaemonWakeFn
@@ -113,6 +132,7 @@ export interface CliDeps {
   meshAgentDir?: string
   meshReadSecretLine?: (prompt: string) => string
   migrateAgentDir?: string
+  migrateDataDir?: string
   migrateJournalDir?: string
   migrateRemotes?: MigrateRemotesInput
   migrateFetchFn?: typeof fetch
@@ -155,13 +175,34 @@ function resolveIsTTY(deps: CliDeps): boolean {
   return deps.isTTY ?? deps.stdinIsTTY ?? false
 }
 
+// Explicit homeDir wins over env: canonicalAgentDir checks env.HOME and
+// the agent dir trio before its home parameter, so strip both here and
+// let the home parameter decide. Without homeDir, env decides as usual.
+function agentDirFromHome(env: NodeJS.ProcessEnv, homeDir: string | undefined): string {
+  if (homeDir) {
+    return canonicalAgentDir(
+      {
+        ...env,
+        HOME: undefined,
+        OMO_CODING_AGENT_DIR: undefined,
+        SENPI_CODING_AGENT_DIR: undefined,
+        PI_CODING_AGENT_DIR: undefined,
+      },
+      homeDir,
+    )
+  }
+  return canonicalAgentDir(env)
+}
+
 function resolveDoctorDeps(deps: CliDeps): DoctorDeps {
   // Real probes by default (staged skills counted on disk, engine locator
   // candidates existence-checked, durable config parsed when present);
-  // injected doctorDeps still win field-by-field for tests.
+  // injected doctorDeps still win field-by-field for tests. Env defaults
+  // to process.env here so sandbox HOME threading reaches the probes.
   const computed = computeDefaultDoctorDeps({
     homeDir: deps.doctorHomeDir ?? deps.homeDir,
-    env: deps.env,
+    env: deps.env ?? process.env,
+    cwd: deps.doctorCwd,
     packageRoot: deps.doctorPackageRoot ?? deps.doctorRoot,
     assetsDir: deps.doctorAssetsDir,
     skillsDir: deps.doctorSkillsDir,
@@ -178,12 +219,90 @@ function resolveSetupInput(deps: CliDeps): SetupInputShape {
   return { sources: { accounts: true, models: true, skills: true, mcp: true } }
 }
 
+// Absolute directory of this package, used as the plugin spec written by
+// setup. Works from the src layout (src/cli/main.ts) and from the built
+// bundle (dist/cli.js): walk up to the package.json naming this package.
+function resolveSetupPackageDir(deps: CliDeps): string {
+  if (deps.setupPackageDir) return resolve(deps.setupPackageDir)
+  const here = dirname(fileURLToPath(import.meta.url))
+  let dir = here
+  for (let depth = 0; depth < 5; depth += 1) {
+    const candidate = join(dir, "package.json")
+    if (existsSync(candidate)) {
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { name?: unknown }
+        if (parsed.name === "@oh-my-opencode/omo-opencode-port") return dir
+      } catch {
+        // A malformed package.json is not this package root; keep walking.
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return here.split(/[\\/]+/).at(-1) === "dist" ? dirname(here) : resolve(here, "..", "..")
+}
+
+// Global OpenCode config target for setup: an existing opencode.json
+// wins, then an existing opencode.jsonc, otherwise opencode.json is the
+// file to create. An explicit setupConfigPath dep beats resolution.
+function resolveSetupConfigPath(deps: CliDeps): string {
+  if (deps.setupConfigPath) return resolve(deps.setupConfigPath)
+  const roots = resolveOpencodeRoots(deps.env ?? process.env, deps.homeDir ?? deps.doctorHomeDir)
+  const jsonPath = join(roots.config, "opencode.json")
+  if (existsSync(jsonPath)) return jsonPath
+  const jsoncPath = join(roots.config, "opencode.jsonc")
+  if (existsSync(jsoncPath)) return jsoncPath
+  return jsonPath
+}
+
+// Drop-in shim location: <config dir>/plugin/omo-port.js. An explicit
+// setupShimPath dep wins; with only a setupConfigPath override the shim
+// sits beside that config file.
+function resolveSetupShimPath(deps: CliDeps): string {
+  if (deps.setupShimPath) return resolve(deps.setupShimPath)
+  if (deps.setupConfigPath) return join(dirname(resolve(deps.setupConfigPath)), "plugin", "omo-port.js")
+  const roots = resolveOpencodeRoots(deps.env ?? process.env, deps.homeDir ?? deps.doctorHomeDir)
+  return join(roots.config, "plugin", "omo-port.js")
+}
+
+// Real (non-dry-run) setup install stage: write this package directory
+// into the global config "plugin" array as a single spec entry
+// (plugin: [<packageDir>]), then remove our drop-in shim so
+// the plugin does not activate twice. A foreign shim is left in place
+// with a warning line; the spec entry is still written.
+function runSetupInstall(deps: CliDeps): string[] {
+  const configPath = resolveSetupConfigPath(deps)
+  const packageDir = resolveSetupPackageDir(deps)
+  const result = writeOpencodeConfigFile(configPath, (text) =>
+    upsertPluginSpecIntoText(text, packageDir, { matchValues: [packageDir, "@oh-my-opencode/omo-opencode-port"] }),
+  )
+  const lines: string[] = [
+    result.changed ? `setup install config: ${configPath}` : `setup install config unchanged: ${configPath}`,
+    result.backupPath !== undefined ? `setup install backup: ${result.backupPath}` : "setup install backup: none",
+  ]
+  const shimPath = resolveSetupShimPath(deps)
+  try {
+    const removed = removeDropInShim(shimPath)
+    lines.push(removed ? `setup install shim removed: ${shimPath}` : `setup install shim absent: ${shimPath}`)
+  } catch (error) {
+    if (error instanceof RefusedForeignShimError) {
+      lines.push(
+        `setup install shim warning: foreign shim preserved at ${shimPath}; double-activation risk if it loads this plugin (spec entry still written)`,
+      )
+    } else {
+      lines.push(`setup install shim warning: could not remove shim at ${shimPath}: ${errorLine(error)} (spec entry still written)`)
+    }
+  }
+  return lines
+}
+
 function resolveSyncAgentDir(deps: CliDeps, flags: ReadonlyMap<string, string>): string {
   return (
     flags.get("agent-dir") ??
     deps.syncAgentDir ??
     deps.syncStateDir ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir())
+    agentDirFromHome(deps.env ?? process.env, deps.homeDir)
   )
 }
 
@@ -193,8 +312,19 @@ function resolveDaemonAgentDir(deps: CliDeps, flags: ReadonlyMap<string, string>
     deps.daemonAgentDir ??
     deps.syncAgentDir ??
     deps.syncStateDir ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir())
+    agentDirFromHome(deps.env ?? process.env, deps.homeDir)
   )
+}
+
+function daemonServeOptions(deps: CliDeps, agentDir: string, port: number | undefined, status: boolean): DaemonServeOptions {
+  return {
+    agentDir,
+    port,
+    status,
+    ...(deps.daemonDataDir !== undefined ? { dataDir: deps.daemonDataDir } : {}),
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+    ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+  }
 }
 
 function errorLine(error: unknown): string {
@@ -282,10 +412,35 @@ function resolveMessengerDaemonConfig(durable: Record<string, unknown>): {
 }
 
 async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServeResult> {
-  const dataDir = join(opts.agentDir, "opencode-port")
+  const lines: string[] = []
+  const env = opts.env ?? process.env
+  // DataDir move wiring: copy-migrate before timers/messenger start so
+  // every consumer below (timers, messenger loops, daemon routes) shares
+  // the one effective dir. Trio setups noop same-dir; failures fall back
+  // to the legacy dir with a line in the serve output, never a throw.
+  let dataDir: string
+  try {
+    dataDir = (
+      await resolveEffectivePortDataDir({
+        agentDir: opts.agentDir,
+        env,
+        home: opts.homeDir,
+        explicitDataDir: opts.dataDir,
+        log: (msg) => {
+          lines.push(msg)
+        },
+      })
+    ).dataDir
+  } catch {
+    dataDir = resolvePortDataDir({
+      explicit: opts.dataDir,
+      env,
+      home: opts.homeDir,
+      agentDir: opts.agentDir,
+    })
+  }
   let timers: DoriTimersHandle | undefined
   let messengerLoops: MessengerLoopsHandle | undefined
-  const lines: string[] = []
   try {
     timers = startDoriTimers({
       agentDir: opts.agentDir,
@@ -300,7 +455,11 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
     lines.push(`dori timers unavailable: ${errorLine(error)}`)
   }
   try {
-    const durable = await loadDurableConfig({ cwd: opts.agentDir }).catch(() => ({}))
+    const durable = await loadDurableConfig({
+      cwd: opts.agentDir,
+      env: opts.env ?? process.env,
+      ...(opts.homeDir !== undefined ? { home: opts.homeDir } : {}),
+    }).catch(() => ({}))
     const messengerConfig = resolveMessengerDaemonConfig(durable)
     messengerLoops = startMessengerLoops({
       agentDir: opts.agentDir,
@@ -322,6 +481,7 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
   }
   const handle = await startDeviceDaemon({
     agentDir: opts.agentDir,
+    dataDir,
     ...(opts.port !== undefined ? { port: opts.port } : {}),
     ...(timers !== undefined ? { timers } : {}),
     ...(messengerLoops !== undefined ? { messenger: messengerLoops } : {}),
@@ -366,7 +526,7 @@ export async function runDaemonServeCli(deps: CliDeps, argsAfterServe: readonly 
   }
   const serveFn = deps.daemonServe ?? defaultDaemonServe
   try {
-    const result = await serveFn({ agentDir, port, status })
+    const result = await serveFn(daemonServeOptions(deps, agentDir, port, status))
     return { code: 0, lines: [...formatDaemonServeLines(result, agentDir, status), ...(result.lines ?? [])], close: result.close }
   } catch (error) {
     return { code: 1, lines: [`daemon serve: refused; ${errorLine(error)}`] }
@@ -388,7 +548,7 @@ function runDaemonServe(argsAfterServe: readonly string[], deps: CliDeps): CliRe
     return { code: 0, lines: daemonServePendingLines(agentDir, port, status) }
   }
   try {
-    const maybe = deps.daemonServe({ agentDir, port, status })
+    const maybe = deps.daemonServe(daemonServeOptions(deps, agentDir, port, status))
     if (isThenable(maybe)) {
       // Fire-and-forget in the sync path; runDaemonServeCli awaits for real.
       void Promise.resolve(maybe).then(
@@ -687,14 +847,36 @@ function resolveMigrateRemotes(durable: Record<string, unknown>): MigrateRemotes
 
 async function buildMigrateDeps(deps: CliDeps, argsAfterMigrate: readonly string[]): Promise<MigrateCliDeps> {
   const { flags } = parseTransferArgs(argsAfterMigrate)
+  const env = deps.env ?? process.env
   const agentDir =
     flagValue(flags, "agent-dir") ??
     deps.migrateAgentDir ??
     deps.daemonAgentDir ??
     deps.syncAgentDir ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir(deps.env ?? process.env))
-  const env = deps.env ?? process.env
-  const dataDir = join(agentDir, "opencode-port")
+    agentDirFromHome(env, deps.homeDir)
+  // Same effective-dir wiring as daemon serve: this builder is already
+  // async, so it awaits the copy migration and falls back to legacy on
+  // failure instead of deriving a possibly unmigrated new dir directly.
+  let dataDir: string
+  try {
+    dataDir = (
+      await resolveEffectivePortDataDir({
+        agentDir,
+        env,
+        home: deps.homeDir,
+        explicitDataDir: deps.migrateDataDir,
+        log: (msg) => {
+          try {
+            console.error(msg)
+          } catch {
+            // console unavailable: the fallback dataDir still applies
+          }
+        },
+      })
+    ).dataDir
+  } catch {
+    dataDir = resolvePortDataDir({ explicit: deps.migrateDataDir, env, home: deps.homeDir, agentDir })
+  }
   const storeRoot = join(dataDir, "dori")
   const journalDir = deps.migrateJournalDir ?? join(dataDir, "dori", "migrations")
   const safeGetLane = (laneKey: string) => {
@@ -785,13 +967,16 @@ export function runCli(argv: string[], deps: CliDeps = {}): CliResult {
       return { code: 1, lines: [`${TTY_REFUSAL}: refusing to run setup without a TTY; re-run with --dry-run to preview the plan`] }
     }
     const plan = setupPlan(resolveSetupInput(deps))
-    return {
-      code: 0,
-      lines: [
-        dryRun ? "setup plan (dry-run):" : "setup plan:",
-        ...plan.stages.map((stage) => `${stage.id}: ${stage.skip ? "skip" : "run"} - ${stage.reason}`),
-        ...plan.notes.map((note) => `note: ${note}`),
-      ],
+    const planLines = [
+      dryRun ? "setup plan (dry-run):" : "setup plan:",
+      ...plan.stages.map((stage) => `${stage.id}: ${stage.skip ? "skip" : "run"} - ${stage.reason}`),
+      ...plan.notes.map((note) => `note: ${note}`),
+    ]
+    if (dryRun) return { code: 0, lines: planLines }
+    try {
+      return { code: 0, lines: [...planLines, ...runSetupInstall(deps)] }
+    } catch (error) {
+      return { code: 1, lines: [...planLines, `setup install: refused; ${errorLine(error)}`] }
     }
   }
 
@@ -941,7 +1126,7 @@ if (import.meta.main) {
       // No default hostRunner: host install/update/service actions stay
       // plan-only until a runner is injected by a caller that owns one.
       const outcome = await runDoriExtCli(normalized, {
-        dataDir: join(canonicalAgentDir(), "opencode-port"),
+        dataDir: resolvePortDataDir({ env: process.env }),
         env: process.env,
         isTTY,
       })

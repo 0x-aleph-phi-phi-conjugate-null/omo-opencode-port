@@ -332,11 +332,29 @@ function firstNonEmpty(...values: Array<string | undefined>): string | undefined
   return values.find((value) => typeof value === "string" && value !== "")
 }
 
+// Explicit homeDir wins over env: strip HOME and the agent dir trio so
+// the canonicalAgentDir home parameter decides.
+function agentDirFromHome(homeDir: string | undefined): string {
+  if (homeDir) {
+    return canonicalAgentDir(
+      {
+        ...process.env,
+        HOME: undefined,
+        OMO_CODING_AGENT_DIR: undefined,
+        SENPI_CODING_AGENT_DIR: undefined,
+        PI_CODING_AGENT_DIR: undefined,
+      },
+      homeDir,
+    )
+  }
+  return canonicalAgentDir()
+}
+
 function resolveSyncConfig(deps: SyncFeatureDeps): SyncEngineConfig {
   const agentId = firstNonEmpty(deps.agentId) ?? DEFAULT_SYNC_AGENT_ID
   const agentDir =
     firstNonEmpty(deps.agentDir, deps.syncAgentDir, deps.syncStateDir) ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir())
+    agentDirFromHome(deps.homeDir)
   const statePath =
     firstNonEmpty(deps.syncStatePath) ??
     (deps.syncStateDir ? join(deps.syncStateDir, "sync-state.json") : join(agentDir, "sync-state.json"))

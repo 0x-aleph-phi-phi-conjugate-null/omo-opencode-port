@@ -1,5 +1,6 @@
 import { MicroFeatureRegistry, composeFeatures } from "./kernel/composer.ts"
-import { canonicalAgentDir } from "./kernel/paths.ts"
+import { resolveEffectivePortDataDir } from "./kernel/data-migration.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "./kernel/paths.ts"
 import { loadDurableConfig, mergePortConfig } from "./kernel/config.ts"
 import type { V1Plugin, V1PluginInput } from "./kernel/host-types.ts"
 import type { ComposerDeps } from "./kernel/context.ts"
@@ -131,6 +132,29 @@ export const server: V1Plugin = async (input: V1PluginInput, options?: Record<st
     ? (durableOpencode as Record<string, unknown>)
     : {}
   const merged = mergePortConfig({ options: { ...durableOptions, ...(options ?? {}) }, durable })
+  // DataDir move wiring: copy-migrate the legacy tree into the resolved
+  // OpenCode data dir before composing. Trio-env setups resolve to the
+  // legacy dir itself (noop, zero change); a failed or lock-held migration
+  // falls back to the legacy dir with a loud log line, never a throw.
+  const agentDirForMigration = canonicalAgentDir(process.env)
+  let effectiveDataDir: string
+  try {
+    effectiveDataDir = (
+      await resolveEffectivePortDataDir({
+        agentDir: agentDirForMigration,
+        env: process.env,
+        log: (msg) => {
+          try {
+            console.error(msg)
+          } catch {
+            // console unavailable: the fallback dataDir still applies
+          }
+        },
+      })
+    ).dataDir
+  } catch {
+    effectiveDataDir = resolvePortDataDir({ env: process.env, agentDir: agentDirForMigration })
+  }
   // Real model-switcher for the fallback feature: registered in the shared
   // services map before composition (the event handler also looks it up per
   // event). Structural V1 client: session.update({path:{id}, body:{model}});
@@ -144,6 +168,7 @@ export const server: V1Plugin = async (input: V1PluginInput, options?: Record<st
     worktree: input.worktree,
     options: merged.options,
     durableConfig: merged.durable,
+    dataDir: effectiveDataDir,
     env: process.env,
     services,
   }

@@ -291,6 +291,24 @@ function flagValue(flags: ReadonlyMap<string, string>, ...names: string[]): stri
   return undefined
 }
 
+// Explicit homeDir wins over env: strip HOME and the agent dir trio so
+// the canonicalAgentDir home parameter decides.
+function agentDirFromHome(env: NodeJS.ProcessEnv, homeDir: string | undefined): string {
+  if (homeDir) {
+    return canonicalAgentDir(
+      {
+        ...env,
+        HOME: undefined,
+        OMO_CODING_AGENT_DIR: undefined,
+        SENPI_CODING_AGENT_DIR: undefined,
+        PI_CODING_AGENT_DIR: undefined,
+      },
+      homeDir,
+    )
+  }
+  return canonicalAgentDir(env)
+}
+
 function resolveAgentDir(deps: MeshCliDeps, flags: ReadonlyMap<string, string>): string {
   return (
     flagValue(flags, "agent-dir") ??
@@ -298,7 +316,7 @@ function resolveAgentDir(deps: MeshCliDeps, flags: ReadonlyMap<string, string>):
     deps.meshAgentDir ??
     deps.daemonAgentDir ??
     deps.syncAgentDir ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir(deps.env ?? process.env))
+    agentDirFromHome(deps.env ?? process.env, deps.homeDir)
   )
 }
 

@@ -11,7 +11,7 @@ import {
   type TermListEntry,
   type TermWhichFn,
 } from "../features/term-gateway.ts"
-import { canonicalAgentDir } from "../kernel/paths.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "../kernel/paths.ts"
 
 // Term CLI (DORI-COMPAT-PLAN sections 2.6 term row, 3.2 pane-runtime).
 // list/run/read/send/wait delegate to the term-gateway port; kill/remove
@@ -126,18 +126,45 @@ function portRefusal(verb: string, result: PortRefusalFields): TermCliResult {
   return refusalResult(verb, result.error ?? "unknown error", result.hint, result.exitStatus)
 }
 
+// Explicit homeDir wins over env: strip HOME and the agent dir trio so
+// the canonicalAgentDir home parameter decides.
+function agentDirFromHome(env: NodeJS.ProcessEnv, homeDir: string | undefined): string {
+  if (homeDir) {
+    return canonicalAgentDir(
+      {
+        ...env,
+        HOME: undefined,
+        OMO_CODING_AGENT_DIR: undefined,
+        SENPI_CODING_AGENT_DIR: undefined,
+        PI_CODING_AGENT_DIR: undefined,
+      },
+      homeDir,
+    )
+  }
+  return canonicalAgentDir(env)
+}
+
 function resolveAgentDir(deps: TermCliDeps): string {
   return (
     deps.agentDir ??
     deps.termAgentDir ??
     deps.daemonAgentDir ??
     deps.syncAgentDir ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir(deps.env ?? process.env))
+    agentDirFromHome(deps.env ?? process.env, deps.homeDir)
   )
 }
 
 function resolveDataDir(deps: TermCliDeps): string {
-  return deps.dataDir ?? join(resolveAgentDir(deps), "opencode-port")
+  if (deps.dataDir !== undefined && deps.dataDir !== "") return deps.dataDir
+  const agentDir = resolveAgentDir(deps)
+  const explicitAgentDir = deps.agentDir ?? deps.termAgentDir ?? deps.daemonAgentDir ?? deps.syncAgentDir
+  // An explicit agentDir with neither env nor home threaded keeps its
+  // hermetic join(agentDir, "opencode-port") seam (the resolver trio
+  // branch result); threaded callers derive through resolvePortDataDir.
+  if (explicitAgentDir !== undefined && deps.env === undefined && deps.homeDir === undefined) {
+    return join(agentDir, "opencode-port")
+  }
+  return resolvePortDataDir({ env: deps.env ?? process.env, home: deps.homeDir, agentDir })
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   evaluatePushTrigger,
   handlePushRoute,
   isNeedsYouStatus,
+  legacyPushStorePath,
   loadPushSubscriptions,
   NEEDS_YOU_STATUSES,
   onNeedYou,
@@ -79,8 +80,11 @@ describe("push store", () => {
     rmSync(agentDir, { recursive: true, force: true })
   })
 
-  test("#given pushStorePath #when derived from an agent dir #then dori/push/subscriptions.json under it", () => {
+  test("#given pushStorePath and legacyPushStorePath #when derived #then dori/push/subscriptions.json under the given dir", () => {
+    // pushStorePath now takes a dataDir; legacyPushStorePath takes an agentDir.
+    // Both join the same relative tail under their respective roots.
     expect(pushStorePath(agentDir)).toBe(join(agentDir, "dori", "push", "subscriptions.json"))
+    expect(legacyPushStorePath(agentDir)).toBe(join(agentDir, "dori", "push", "subscriptions.json"))
     expect(pushSubscriptionId(ENDPOINT)).toMatch(/^[0-9a-f]{16}$/)
     expect(pushSubscriptionId(ENDPOINT)).toBe(pushSubscriptionId(ENDPOINT))
   })
@@ -97,7 +101,9 @@ describe("push store", () => {
     expectNoSecrets(JSON.stringify(result))
 
     // then the store file exists at mode 0600 and holds the keys on disk only
-    const path = pushStorePath(agentDir)
+    // Intentional change: the default store now writes under the derived
+    // dataDir join(agentDir, "opencode-port"), not the legacy agentDir path.
+    const path = pushStorePath(join(agentDir, "opencode-port"))
     expect(existsSync(path)).toBe(true)
     expect(statSync(path).mode & 0o777).toBe(0o600)
     const onDisk = JSON.parse(readFileSync(path, "utf8")) as Array<Record<string, unknown>>
@@ -138,7 +144,7 @@ describe("push store", () => {
     expect(loaded[0]?.createdAt).toBe(T0_ISO)
     expect(loaded[0]?.lastSeenAt).toBe(T1_ISO)
     expect(loaded[0]?.keys).toEqual({ p256dh: ROTATED_P256DH, auth: ROTATED_AUTH })
-    const onDisk = readFileSync(pushStorePath(agentDir), "utf8")
+    const onDisk = readFileSync(pushStorePath(join(agentDir, "opencode-port")), "utf8")
     expect(onDisk).toContain(ROTATED_P256DH)
     expect(onDisk).not.toContain(SENTINEL_P256DH)
   })
@@ -258,7 +264,8 @@ describe("push store", () => {
       expectNoSecrets(message)
       expect(loadPushSubscriptions(agentDir)).toEqual([])
     }
-    expect(existsSync(pushStorePath(agentDir))).toBe(false)
+    expect(existsSync(pushStorePath(join(agentDir, "opencode-port")))).toBe(false)
+    expect(existsSync(legacyPushStorePath(agentDir))).toBe(false)
   })
 
   test("#given two subscriptions #when listRedacted runs #then hosts only, sentinel paths and keys absent", () => {
@@ -281,7 +288,7 @@ describe("push store", () => {
 
   test("#given a corrupt store file holding a sentinel #when loaded #then unreadable error without the sentinel", () => {
     // given
-    const path = pushStorePath(agentDir)
+    const path = legacyPushStorePath(agentDir)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(
       path,
@@ -299,7 +306,8 @@ describe("push store", () => {
 
   test("#given a missing store file #when loaded #then empty list and no file created", () => {
     expect(loadPushSubscriptions(agentDir)).toEqual([])
-    expect(existsSync(pushStorePath(agentDir))).toBe(false)
+    expect(existsSync(pushStorePath(join(agentDir, "opencode-port")))).toBe(false)
+    expect(existsSync(legacyPushStorePath(agentDir))).toBe(false)
   })
 })
 
@@ -632,13 +640,15 @@ describe("push daemon route", () => {
     rmSync(agentDir, { recursive: true, force: true })
   })
 
-  const routeDeps = { now: () => T0 }
+  // Intentional change: route deps now pin the dataDir explicitly so the
+  // handler never derives a real-home path during tests.
+  const routeDeps = () => ({ now: () => T0, dataDir: join(agentDir, "opencode-port") })
   const validBody = { endpoint: ENDPOINT, keys: sentinelKeys() }
 
   test("#given a valid subscribe body #when POST runs twice #then 201 then 200 with the same id and no secrets in either body", () => {
     // when
-    const created = handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps)
-    const existing = handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps)
+    const created = handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps())
+    const existing = handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps())
 
     // then
     expect(created?.status).toBe(201)
@@ -647,16 +657,16 @@ describe("push daemon route", () => {
     expect(existing?.body).toEqual(created?.body)
     expectNoSecrets(JSON.stringify(created?.body))
     expectNoSecrets(JSON.stringify(existing?.body))
-    expect(statSync(pushStorePath(agentDir)).mode & 0o777).toBe(0o600)
+    expect(statSync(pushStorePath(join(agentDir, "opencode-port"))).mode & 0o777).toBe(0o600)
   })
 
   test("#given a stored subscription #when GET subscriptions and DELETE subscribe run #then redacted count and removed boolean track each step", () => {
     // given
-    const created = handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps)
+    const created = handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps())
     const id = (created?.body as { id: string }).id
 
     // when / then GET lists the redacted row only
-    const listed = handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, routeDeps)
+    const listed = handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, routeDeps())
     expect(listed).toEqual({
       status: 200,
       body: { count: 1, subscriptions: [{ id, host: "push.example.com", createdAt: T0_ISO }] },
@@ -664,15 +674,15 @@ describe("push daemon route", () => {
     expectNoSecrets(JSON.stringify(listed?.body))
 
     // when / then DELETE removes once, then reports false
-    expect(handlePushRoute("/push/subscribe", "DELETE", agentDir, { id }, routeDeps)).toEqual({
+    expect(handlePushRoute("/push/subscribe", "DELETE", agentDir, { id }, routeDeps())).toEqual({
       status: 200,
       body: { removed: true },
     })
-    expect(handlePushRoute("/push/subscribe", "DELETE", agentDir, { id }, routeDeps)).toEqual({
+    expect(handlePushRoute("/push/subscribe", "DELETE", agentDir, { id }, routeDeps())).toEqual({
       status: 200,
       body: { removed: false },
     })
-    expect(handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, routeDeps)).toEqual({
+    expect(handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, routeDeps())).toEqual({
       status: 200,
       body: { count: 0, subscriptions: [] },
     })
@@ -691,7 +701,7 @@ describe("push daemon route", () => {
     ]
 
     for (const entry of cases) {
-      const routed = handlePushRoute("/push/subscribe", "POST", agentDir, entry.body, routeDeps)
+      const routed = handlePushRoute("/push/subscribe", "POST", agentDir, entry.body, routeDeps())
       expect(routed?.status).toBe(400)
       expect(typeof (routed?.body as { error: unknown }).error).toBe("string")
       expectNoSecrets(JSON.stringify(routed?.body))
@@ -702,33 +712,152 @@ describe("push daemon route", () => {
   test("#given invalid DELETE bodies #when the route runs #then 400, and an unknown id is 200 removed false", () => {
     const invalidBodies: unknown[] = [undefined, [], {}, { id: "" }, { id: "   " }, { id: 42 }]
     for (const body of invalidBodies) {
-      const routed = handlePushRoute("/push/subscribe", "DELETE", agentDir, body, routeDeps)
+      const routed = handlePushRoute("/push/subscribe", "DELETE", agentDir, body, routeDeps())
       expect(routed?.status).toBe(400)
       expect(typeof (routed?.body as { error: unknown }).error).toBe("string")
     }
-    expect(handlePushRoute("/push/subscribe", "DELETE", agentDir, { id: "no-such-id" }, routeDeps)).toEqual({
+    expect(handlePushRoute("/push/subscribe", "DELETE", agentDir, { id: "no-such-id" }, routeDeps())).toEqual({
       status: 200,
       body: { removed: false },
     })
   })
 
   test("#given known paths with wrong methods and unknown paths #when the route runs #then 405 shapes and undefined fallthrough", () => {
-    expect(handlePushRoute("/push/subscribe", "GET", agentDir, undefined, routeDeps)).toEqual({
+    expect(handlePushRoute("/push/subscribe", "GET", agentDir, undefined, routeDeps())).toEqual({
       status: 405,
       body: { error: "method not allowed" },
     })
-    expect(handlePushRoute("/push/subscribe", "PUT", agentDir, validBody, routeDeps)?.status).toBe(405)
-    expect(handlePushRoute("/push/subscriptions", "POST", agentDir, validBody, routeDeps)?.status).toBe(405)
-    expect(handlePushRoute("/push/subscriptions", "DELETE", agentDir, { id: "x" }, routeDeps)?.status).toBe(405)
-    expect(handlePushRoute("/nope", "GET", agentDir, undefined, routeDeps)).toBeUndefined()
-    expect(handlePushRoute("/dori/status", "POST", agentDir, {}, routeDeps)).toBeUndefined()
-    expect(handlePushRoute("/push/subscribee", "POST", agentDir, validBody, routeDeps)).toBeUndefined()
+    expect(handlePushRoute("/push/subscribe", "PUT", agentDir, validBody, routeDeps())?.status).toBe(405)
+    expect(handlePushRoute("/push/subscriptions", "POST", agentDir, validBody, routeDeps())?.status).toBe(405)
+    expect(handlePushRoute("/push/subscriptions", "DELETE", agentDir, { id: "x" }, routeDeps())?.status).toBe(405)
+    expect(handlePushRoute("/nope", "GET", agentDir, undefined, routeDeps())).toBeUndefined()
+    expect(handlePushRoute("/dori/status", "POST", agentDir, {}, routeDeps())).toBeUndefined()
+    expect(handlePushRoute("/push/subscribee", "POST", agentDir, validBody, routeDeps())).toBeUndefined()
   })
 
   test("#given trailing slash, query string, and lowercase method #when GET subscriptions runs #then normalized and served", () => {
-    handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps)
-    expect(handlePushRoute("/push/subscriptions/", "GET", agentDir, undefined, routeDeps)?.status).toBe(200)
-    expect(handlePushRoute("/push/subscriptions?verbose=1", "GET", agentDir, undefined, routeDeps)?.status).toBe(200)
-    expect(handlePushRoute("/push/subscriptions", "get", agentDir, undefined, routeDeps)?.status).toBe(200)
+    handlePushRoute("/push/subscribe", "POST", agentDir, validBody, routeDeps())
+    expect(handlePushRoute("/push/subscriptions/", "GET", agentDir, undefined, routeDeps())?.status).toBe(200)
+    expect(handlePushRoute("/push/subscriptions?verbose=1", "GET", agentDir, undefined, routeDeps())?.status).toBe(200)
+    expect(handlePushRoute("/push/subscriptions", "get", agentDir, undefined, routeDeps())?.status).toBe(200)
+  })
+})
+
+describe("push dual-read store", () => {
+  let agentDir = ""
+  let dataDir = ""
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "omo-port-push-dual-"))
+    dataDir = join(agentDir, "opencode-port")
+  })
+
+  afterEach(() => {
+    rmSync(agentDir, { recursive: true, force: true })
+  })
+
+  function seedStoreFile(path: string, endpoint: string, keys: { p256dh: string; auth: string }): string {
+    mkdirSync(dirname(path), { recursive: true })
+    const text = `${JSON.stringify([{ id: pushSubscriptionId(endpoint), endpoint, keys, createdAt: T0_ISO, lastSeenAt: T0_ISO }])}\n`
+    writeFileSync(path, text, "utf8")
+    return text
+  }
+
+  test("#given a legacy-only store file #when listRedacted runs #then the legacy row is read", () => {
+    // given
+    seedStoreFile(legacyPushStorePath(agentDir), ENDPOINT, sentinelKeys())
+    const store = createPushStore(agentDir, { now: () => T0, dataDir })
+
+    // when
+    const redacted = store.listRedacted()
+
+    // then
+    expect(redacted).toEqual([{ id: pushSubscriptionId(ENDPOINT), host: "push.example.com", createdAt: T0_ISO }])
+    expectNoSecrets(JSON.stringify(redacted))
+    expect(store.dataDir).toBe(dataDir)
+    expect(store.path).toBe(pushStorePath(dataDir))
+  })
+
+  test("#given a legacy-only store file #when subscribing a new endpoint #then the new file holds both rows and legacy is unchanged", () => {
+    // given
+    const legacyText = seedStoreFile(legacyPushStorePath(agentDir), ENDPOINT, sentinelKeys())
+    const store = createPushStore(agentDir, { now: () => T0, dataDir })
+
+    // when
+    const result = store.subscribe({ endpoint: OTHER_ENDPOINT, keys: sentinelKeys() })
+
+    // then
+    expect(result.created).toBe(true)
+    expect(readFileSync(legacyPushStorePath(agentDir), "utf8")).toBe(legacyText)
+    const onDisk = JSON.parse(readFileSync(pushStorePath(dataDir), "utf8")) as Array<{ endpoint: string }>
+    expect(onDisk.map((row) => row.endpoint)).toEqual([ENDPOINT, OTHER_ENDPOINT])
+    expect(store.listRedacted()).toHaveLength(2)
+  })
+
+  test("#given new and legacy store files #when listing #then the new file wins", () => {
+    // given
+    seedStoreFile(legacyPushStorePath(agentDir), ENDPOINT, sentinelKeys())
+    seedStoreFile(pushStorePath(dataDir), OTHER_ENDPOINT, sentinelKeys())
+    const store = createPushStore(agentDir, { now: () => T0, dataDir })
+
+    // when / then
+    expect(store.listRedacted()).toEqual([{ id: pushSubscriptionId(OTHER_ENDPOINT), host: "push.example.org", createdAt: T0_ISO }])
+  })
+
+  test("#given a legacy-only store file #when the route lists and subscribes with deps.dataDir #then reads fall back and writes go to the new path only", () => {
+    // given
+    const legacyText = seedStoreFile(legacyPushStorePath(agentDir), ENDPOINT, sentinelKeys())
+
+    // when
+    const listed = handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, { now: () => T0, dataDir })
+
+    // then
+    expect(listed).toEqual({
+      status: 200,
+      body: { count: 1, subscriptions: [{ id: pushSubscriptionId(ENDPOINT), host: "push.example.com", createdAt: T0_ISO }] },
+    })
+
+    // when
+    const created = handlePushRoute(
+      "/push/subscribe",
+      "POST",
+      agentDir,
+      { endpoint: OTHER_ENDPOINT, keys: sentinelKeys() },
+      { now: () => T0, dataDir },
+    )
+
+    // then
+    expect(created?.status).toBe(201)
+    expect(readFileSync(legacyPushStorePath(agentDir), "utf8")).toBe(legacyText)
+    const listedAfter = handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, { now: () => T0, dataDir })
+    expect((listedAfter?.body as { count: number }).count).toBe(2)
+  })
+
+  test("#given route env with an XDG data home and no trio #when subscribing without deps.dataDir #then the new XDG data path is written", () => {
+    // given
+    const sandbox = mkdtempSync(join(tmpdir(), "omo-port-push-route-env-"))
+    try {
+      const xdgDataHome = join(sandbox, "xdg-data")
+      const env = { HOME: join(sandbox, "home"), XDG_DATA_HOME: xdgDataHome }
+
+      // when
+      const created = handlePushRoute(
+        "/push/subscribe",
+        "POST",
+        agentDir,
+        { endpoint: ENDPOINT, keys: sentinelKeys() },
+        { now: () => T0, env },
+      )
+
+      // then
+      const expectedDataDir = join(xdgDataHome, "opencode", "omo-port")
+      expect(created?.status).toBe(201)
+      expect(existsSync(pushStorePath(expectedDataDir))).toBe(true)
+      expect(existsSync(legacyPushStorePath(agentDir))).toBe(false)
+      const listed = handlePushRoute("/push/subscriptions", "GET", agentDir, undefined, { now: () => T0, env })
+      expect((listed?.body as { count: number }).count).toBe(1)
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
   })
 })

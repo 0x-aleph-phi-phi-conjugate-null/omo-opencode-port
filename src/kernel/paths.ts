@@ -2,10 +2,51 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import type { KernelPaths } from "./micro-feature.ts"
 
-export function canonicalAgentDir(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env.OMO_CODING_AGENT_DIR || env.SENPI_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR
+function nonEmpty(value: string | undefined): string | undefined {
+  return value ? value : undefined
+}
+
+export function canonicalAgentDir(env?: NodeJS.ProcessEnv, home?: string): string {
+  const effectiveEnv = env ?? process.env
+  const explicit = effectiveEnv.OMO_CODING_AGENT_DIR || effectiveEnv.SENPI_CODING_AGENT_DIR || effectiveEnv.PI_CODING_AGENT_DIR
   if (explicit) return explicit
-  return join(homedir(), ".omo", "agent")
+  return join(nonEmpty(effectiveEnv.HOME) ?? nonEmpty(home) ?? homedir(), ".omo", "agent")
+}
+
+export type OpencodeRoots = {
+  config: string
+  data: string
+  cache: string
+  state: string
+}
+
+export function resolveOpencodeRoots(env?: NodeJS.ProcessEnv, home?: string): OpencodeRoots {
+  const effectiveEnv = env ?? process.env
+  const resolvedHome = nonEmpty(home) ?? nonEmpty(effectiveEnv.HOME) ?? homedir()
+  return {
+    config: nonEmpty(effectiveEnv.OPENCODE_CONFIG_DIR) ?? join(nonEmpty(effectiveEnv.XDG_CONFIG_HOME) ?? join(resolvedHome, ".config"), "opencode"),
+    data: join(nonEmpty(effectiveEnv.XDG_DATA_HOME) ?? join(resolvedHome, ".local/share"), "opencode"),
+    cache: join(nonEmpty(effectiveEnv.XDG_CACHE_HOME) ?? join(resolvedHome, ".cache"), "opencode"),
+    state: join(nonEmpty(effectiveEnv.XDG_STATE_HOME) ?? join(resolvedHome, ".local/state"), "opencode"),
+  }
+}
+
+export type ResolvePortDataDirOptions = {
+  explicit?: string
+  env?: NodeJS.ProcessEnv
+  home?: string
+  agentDir?: string
+}
+
+export function resolvePortDataDir(opts: ResolvePortDataDirOptions = {}): string {
+  const explicit = nonEmpty(opts.explicit)
+  if (explicit) return explicit
+  const env = opts.env ?? process.env
+  const trioSet = Boolean(env.OMO_CODING_AGENT_DIR || env.SENPI_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR)
+  if (trioSet) {
+    return join(nonEmpty(opts.agentDir) ?? canonicalAgentDir(env, opts.home), "opencode-port")
+  }
+  return join(resolveOpencodeRoots(env, opts.home).data, "omo-port")
 }
 
 export function isDesktopReserved(path: string): boolean {
@@ -42,7 +83,7 @@ export function resolveKernelPaths(input: {
       ? join(home, ".omo-opencode-port")
       : rawProjectDir
   const agentDir = canonicalAgentDir(env)
-  const dataDir = input.dataDir ?? join(agentDir, "opencode-port")
+  const dataDir = resolvePortDataDir({ explicit: input.dataDir, env, home, agentDir })
   for (const [label, dir] of [
     ["agentDir", agentDir],
     ["dataDir", dataDir],

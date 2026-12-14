@@ -6,23 +6,24 @@
   "description": "All OMO features as microlithic modules in one monolithic OpenCode plugin (dual V1+V2 export). Desktop Toolkit, Browser Bridge, relay/bunshin, remote sessions and custom TUI are excluded by design.",
   "exports": {
     ".": {
-      "import": "./src/index.ts"
+      "import": "./dist/index.js"
     },
     "./cli": {
-      "import": "./src/cli/main.ts"
+      "import": "./dist/cli.js"
     },
     "./tui": {
-      "import": "./src/tui/index.tsx"
+      "import": "./dist/tui.js"
     }
   },
   "bin": {
-    "omo-port": "./src/cli/main.ts"
+    "omo-port": "./dist/cli.js"
   },
   "scripts": {
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit -p ./tsconfig.json",
     "build:assets": "bun run ./script/build-assets.ts",
     "check-assets": "bun run ./script/build-assets.ts --check",
+    "build:cli": "bun build src/cli/main.ts --outfile dist/cli.js --target bun --format esm",
     "build:mcp": "bun build src/mcp/doriterm-server.ts --outdir dist --target bun --format esm"
   },
   "dependencies": {
@@ -30,7 +31,6 @@
     "@oh-my-opencode/device-service-core": "workspace:*",
     "@oh-my-opencode/isolation-core": "workspace:*",
     "@oh-my-opencode/memory-core": "workspace:*",
-    "@oh-my-opencode/omo-config-core": "workspace:*",
     "@oh-my-opencode/senpi-desktop-service": "workspace:*",
     "@opentui/core": "^0.9.17",
     "@opentui/solid": "^0.9.17",

@@ -12,9 +12,10 @@
 //   exactly with this precedence:
 //     1. explicit doriRoot wins for every daemon file (inbox, locks, stop)
 //     2. else dataDir gives join(dataDir, "dori")
-//     3. else agentDir gives join(agentDir, "opencode-port", "dori")
+//     3. else agentDir gives a dataDir from resolvePortDataDir when env
+//        or home is threaded, else join(agentDir, "opencode-port")
 //   The canonical dataDir handed to tick deps is: explicit dataDir if
-//   given, else join(agentDir, "opencode-port") when agentDir is given,
+//   given, else the derived dataDir above when agentDir is given,
 //   else dirname(doriRoot). Tests inject agentDir/dataDir/doriRoot so no
 //   real agent dir is touched.
 //
@@ -51,6 +52,7 @@ import {
   type LoopLockHolder,
 } from "../kernel/dori-helpers.ts"
 import { enqueueInbox, validateInboxRef, type EnqueueInboxInput } from "../features/dori-lane-store.ts"
+import { resolvePortDataDir } from "../kernel/paths.ts"
 import { loadRegistry } from "./registry.ts"
 
 export const DORI_DUTY_INTERVAL_MS = 60_000
@@ -126,10 +128,14 @@ export interface DoriTimerErrorInfo {
 export interface StartDoriTimersDeps {
   /** Canonical agent dir (daemon registry precedent). Lowest precedence. */
   agentDir?: string
-  /** Canonical plugin dataDir (= join(agentDir, "opencode-port") by default). */
+  /** Canonical plugin dataDir (resolved by resolvePortDataDir by default). */
   dataDir?: string
   /** Dori store root directly. Highest precedence for daemon files. */
   doriRoot?: string
+  /** Threaded env for dataDir derivation when only agentDir is given. */
+  env?: NodeJS.ProcessEnv
+  /** Threaded home for dataDir derivation when only agentDir is given. */
+  home?: string
   /** Structural tick functions, e.g. the "dori-watchers.ticks" service. */
   watchers: DoriDaemonWatchers
   dutyIntervalMs?: number
@@ -194,6 +200,10 @@ export interface DoriRootInput {
   agentDir?: string
   dataDir?: string
   doriRoot?: string
+  /** Threaded env for the agentDir only derivation via resolvePortDataDir. */
+  env?: NodeJS.ProcessEnv
+  /** Threaded home for the agentDir only derivation via resolvePortDataDir. */
+  home?: string
 }
 
 export interface ResolvedDoriRoot {
@@ -214,9 +224,12 @@ function usageError(message: string, hint: string): DoriSdkError {
 
 /**
  * Derives the dori store root and canonical dataDir. Precedence:
- * doriRoot, then dataDir (root is join(dataDir, "dori")), then agentDir
- * (root is join(agentDir, "opencode-port", "dori"), matching the kernel
- * default dataDir join(agentDir, "opencode-port") from kernel/paths.ts).
+ * doriRoot, then dataDir (root is join(dataDir, "dori")), then agentDir.
+ * The agentDir only branch derives through resolvePortDataDir when env or
+ * home is threaded (agent dir trio env keeps join(agentDir, "opencode-port"),
+ * unset trio uses the XDG data root). An agentDir given with no threaded
+ * env or home keeps join(agentDir, "opencode-port") so direct callers with
+ * an explicit tmp agent dir stay hermetic.
  * Throws a usage DoriSdkError when none of the three is a non-empty string.
  */
 export function resolveDoriRoot(input: DoriRootInput): ResolvedDoriRoot {
@@ -244,7 +257,10 @@ export function resolveDoriRoot(input: DoriRootInput): ResolvedDoriRoot {
     }
   }
   // agentDir is defined here by the guard above.
-  const canonicalDataDir = join(agentDir ?? "", "opencode-port")
+  const envThreaded = input.env !== undefined || input.home !== undefined
+  const canonicalDataDir = envThreaded
+    ? resolvePortDataDir({ env: input.env ?? process.env, home: input.home, agentDir })
+    : join(agentDir ?? "", "opencode-port")
   return {
     doriRoot: join(canonicalDataDir, "dori"),
     dataDir: canonicalDataDir,
@@ -530,6 +546,10 @@ export interface DoriDaemonRouteContext {
   agentDir?: string
   dataDir?: string
   doriRoot?: string
+  /** Threaded env for the agentDir only derivation via resolvePortDataDir. */
+  env?: NodeJS.ProcessEnv
+  /** Threaded home for the agentDir only derivation via resolvePortDataDir. */
+  home?: string
   /** Live timers status, a status() function, or a handle with status(). */
   timersStatus?: DoriTimersStatusSource
   /** Alias for timersStatus. */

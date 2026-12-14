@@ -1,5 +1,9 @@
-import { describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { runCli } from "../src/cli/main.ts"
+import { loadDurableConfig } from "../src/kernel/config.ts"
 import { CHECKS, computeDefaultDoctorDeps, createLifecycleFeature, DOCTOR_BINARY_NAMES, MESSENGER_TOKEN_ENV_NAMES, messengerTokenRefStatuses, probeDoctorBinaries, runDoctor, setupPlan, updatePlan, type DoctorDeps, type DoctorReport } from "../src/features/lifecycle.ts"
 import type { FeatureContext } from "../src/kernel/micro-feature.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
@@ -311,5 +315,134 @@ describe("lifecycle computeDefaultDoctorDeps probe wiring", () => {
     expect(checkById(report, "terminal-runtime").detail).toContain("herdr selected")
     expect(checkById(report, "messenger-token-refs").detail).toContain("DORI_SLACK_TOKEN_FILE configured")
     expect(JSON.stringify(report)).not.toContain("/fake/slack-token")
+  })
+})
+
+describe("lifecycle durable config source reporting", () => {
+  let sandboxHome = ""
+  let projectDir = ""
+
+  beforeEach(() => {
+    sandboxHome = mkdtempSync(join(tmpdir(), "omo-port-lifecycle-home-"))
+    projectDir = join(sandboxHome, "project")
+    mkdirSync(projectDir, { recursive: true })
+  })
+
+  afterEach(() => {
+    rmSync(sandboxHome, { recursive: true, force: true })
+  })
+
+  function sandboxEnv(): NodeJS.ProcessEnv {
+    return { HOME: sandboxHome }
+  }
+
+  function writeJson(path: string, value: unknown): string {
+    mkdirSync(join(path, ".."), { recursive: true })
+    writeFileSync(path, `${JSON.stringify(value)}\n`, "utf8")
+    return path
+  }
+
+  function probeDoctor() {
+    const deps = computeDefaultDoctorDeps({ homeDir: sandboxHome, env: sandboxEnv(), cwd: projectDir })
+    return { deps, report: runDoctor(deps) }
+  }
+
+  it("#given only a global opencode config with an opencode block #when the doctor probe runs #then the source names the opencode file", () => {
+    // given
+    const globalPath = writeJson(join(sandboxHome, ".config", "opencode", "opencode.json"), {
+      opencode: { "dori-messenger": { enabled: true } },
+    })
+
+    // when
+    const { deps, report } = probeDoctor()
+
+    // then
+    expect(deps.configValid).toBe(true)
+    expect(deps.configSource).toBe(globalPath)
+    const check = checkById(report, "config-valid")
+    expect(check.status).toBe("pass")
+    expect(check.detail).toContain(globalPath)
+  })
+
+  it("#given only an omo user config #when the doctor probe runs #then there is no opencode source and defaults apply", () => {
+    // given
+    writeJson(join(sandboxHome, ".omo", "omo.jsonc"), { telemetry: { enabled: false } })
+
+    // when
+    const { deps, report } = probeDoctor()
+
+    // then
+    expect(deps.configValid).toBe(true)
+    expect(deps.configSource).toBeUndefined()
+    expect(checkById(report, "config-valid").detail).toContain("no durable config found")
+  })
+
+  it("#given a project opencode config and a global one #when the doctor probe runs #then the project file is the source", () => {
+    // given
+    writeJson(join(sandboxHome, ".config", "opencode", "opencode.json"), { opencode: { fallback: { chains: { "*": ["global/model"] } } } })
+    const projectPath = writeJson(join(projectDir, "opencode.json"), { opencode: { fallback: { chains: { "*": ["project/model"] } } } })
+
+    // when
+    const { deps } = probeDoctor()
+
+    // then
+    expect(deps.configSource).toBe(projectPath)
+  })
+
+  it("#given port sections at the top level of a global opencode config #when the doctor probe runs #then the detail hints to move them under the opencode block", () => {
+    // given
+    const globalPath = writeJson(join(sandboxHome, ".config", "opencode", "opencode.json"), {
+      "dori-messenger": { enabled: true },
+      teams: { enabled: true },
+    })
+
+    // when
+    const { deps, report } = probeDoctor()
+
+    // then
+    expect(deps.configValid).toBe(true)
+    expect(deps.configSource).toBe(globalPath)
+    expect(checkById(report, "config-valid").detail).toContain('move port sections under the "opencode" block')
+  })
+
+  it("#given opencode content env with an opencode block #when the doctor probe runs #then the content env is the source", () => {
+    // given
+    writeJson(join(sandboxHome, ".config", "opencode", "opencode.json"), { opencode: { fallback: { chains: { "*": ["global/model"] } } } })
+
+    // when
+    const deps = computeDefaultDoctorDeps({
+      homeDir: sandboxHome,
+      env: { HOME: sandboxHome, OPENCODE_CONFIG_CONTENT: JSON.stringify({ opencode: { monitor: { enabled: true } } }) },
+      cwd: projectDir,
+    })
+
+    // then
+    expect(deps.configSource).toBe("OPENCODE_CONFIG_CONTENT")
+  })
+
+  it("#given only a global opencode messenger section in a sandbox HOME #when loadDurableConfig runs #then the durable opencode block carries the messenger section", async () => {
+    // given
+    writeJson(join(sandboxHome, ".config", "opencode", "opencode.json"), {
+      opencode: {
+        "dori-messenger": {
+          enabled: true,
+          platforms: { telegram: { ownerIds: ["42"], channels: ["42"] } },
+        },
+      },
+    })
+
+    // when
+    const durable = await loadDurableConfig({ cwd: projectDir, home: sandboxHome, env: sandboxEnv() })
+
+    // then the shape resolveMessengerDaemonConfig reads from the durable
+    // opencode block is present without any omo config file existing.
+    const block = durable["opencode"] as Record<string, unknown> | undefined
+    const section = block?.["dori-messenger"] as Record<string, unknown> | undefined
+    expect(section?.["enabled"]).toBe(true)
+    const platforms = section?.["platforms"] as Record<string, unknown> | undefined
+    const telegram = platforms?.["telegram"] as Record<string, unknown> | undefined
+    expect(telegram?.["ownerIds"]).toEqual(["42"])
+    expect(existsSync(join(sandboxHome, ".omo", "omo.jsonc"))).toBe(false)
+    expect(existsSync(join(sandboxHome, ".omo", "omo.json"))).toBe(false)
   })
 })

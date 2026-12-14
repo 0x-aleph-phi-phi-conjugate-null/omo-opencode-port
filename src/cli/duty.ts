@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, readdirSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { atomicWriteJson, DoriSdkError, readJsonSafe, type LoopLockHolder } from "../kernel/dori-helpers.ts"
-import { canonicalAgentDir } from "../kernel/paths.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "../kernel/paths.ts"
 import {
   BACKLOG_STATUSES,
   decideBacklog,
@@ -25,11 +25,11 @@ import { doriDutyStopPath, doriLoopLockPath, resolveDoriRoot } from "../daemon/d
 // that mirror the dori-watchers duty_status / loop_status tools.
 //
 // Path convention (same as the watchers ticks and the daemon timers):
-// deps.dataDir is the CANONICAL plugin dataDir (join(agentDir,
-// "opencode-port") in production) and the dori store root is
-// join(dataDir, "dori"). An explicit deps.doriRoot wins; an agentDir
-// gives join(agentDir, "opencode-port", "dori"). The derivation itself
-// is the shared resolveDoriRoot from daemon/dori-timers.ts.
+// deps.dataDir is the CANONICAL plugin dataDir (resolvePortDataDir in
+// production) and the dori store root is join(dataDir, "dori"). An
+// explicit deps.doriRoot wins; threaded env or home derives the dataDir
+// through resolvePortDataDir from the resolved agentDir. The derivation
+// itself is the shared resolveDoriRoot from daemon/dori-timers.ts.
 //
 // NOTE on replicated reads: the watchers lock-holder and last-run
 // parsers and the gh import parser are not exported, so their tolerant
@@ -178,20 +178,46 @@ function flagValue(flags: ReadonlyMap<string, string>, ...names: string[]): stri
   return undefined
 }
 
+// Explicit homeDir wins over env: strip HOME and the agent dir trio so
+// the canonicalAgentDir home parameter decides.
+function agentDirFromHome(env: NodeJS.ProcessEnv, homeDir: string | undefined): string {
+  if (homeDir) {
+    return canonicalAgentDir(
+      {
+        ...env,
+        HOME: undefined,
+        OMO_CODING_AGENT_DIR: undefined,
+        SENPI_CODING_AGENT_DIR: undefined,
+        PI_CODING_AGENT_DIR: undefined,
+      },
+      homeDir,
+    )
+  }
+  return canonicalAgentDir(env)
+}
+
 function resolveDoriRootFor(deps: DutyCliDeps, flags: ReadonlyMap<string, string>): string {
-  const agentDir =
-    flagValue(flags, "agent-dir") ??
-    deps.agentDir ??
-    deps.dutyAgentDir ??
-    deps.daemonAgentDir ??
-    deps.syncAgentDir ??
-    (deps.homeDir ? join(deps.homeDir, ".omo", "agent") : canonicalAgentDir(deps.env ?? process.env))
+  const env = deps.env ?? process.env
+  const explicitAgentDir =
+    flagValue(flags, "agent-dir") ?? deps.agentDir ?? deps.dutyAgentDir ?? deps.daemonAgentDir ?? deps.syncAgentDir
+  const agentDir = explicitAgentDir ?? agentDirFromHome(env, deps.homeDir)
   const doriRootInput = flagValue(flags, "dori-root") ?? deps.doriRoot
   const dataDirInput = flagValue(flags, "data-dir") ?? deps.dataDir
+  const envOrHomeThreaded = deps.env !== undefined || deps.homeDir !== undefined
+  // Explicit dataDir wins. Threaded env or home derives the dataDir through
+  // resolvePortDataDir. An explicit agentDir with neither threaded keeps
+  // the direct resolveDoriRoot agentDir seam (join(agentDir, "opencode-port")).
+  const derivedDataDir =
+    dataDirInput ??
+    (doriRootInput !== undefined || (explicitAgentDir !== undefined && !envOrHomeThreaded)
+      ? undefined
+      : resolvePortDataDir({ env, home: deps.homeDir, agentDir }))
   const resolved = resolveDoriRoot({
     ...(doriRootInput !== undefined ? { doriRoot: doriRootInput } : {}),
-    ...(dataDirInput !== undefined ? { dataDir: dataDirInput } : {}),
+    ...(derivedDataDir !== undefined ? { dataDir: derivedDataDir } : {}),
     agentDir,
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+    ...(deps.homeDir !== undefined ? { home: deps.homeDir } : {}),
   })
   return resolved.doriRoot
 }

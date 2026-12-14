@@ -6,6 +6,11 @@ import { handlePushRoute } from "./push.ts"
 
 export interface StartDeviceDaemonOptions {
   agentDir: string
+  /**
+   * Effective (post-migration) canonical dataDir threaded into the push
+   * and dori routes. Absent keeps the pre-existing route-local derivation.
+   */
+  dataDir?: string
   port?: number
   host?: string
   allowLan?: boolean
@@ -49,7 +54,13 @@ function displayHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
 }
 
-async function handleRequest(req: Request, agentDir: string, timers?: unknown, messenger?: unknown): Promise<Response> {
+async function handleRequest(
+  req: Request,
+  agentDir: string,
+  timers?: unknown,
+  messenger?: unknown,
+  dataDir?: string,
+): Promise<Response> {
   const url = new URL(req.url)
   const path = url.pathname.length > 1 && url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname
   const method = req.method.toUpperCase()
@@ -111,7 +122,18 @@ async function handleRequest(req: Request, agentDir: string, timers?: unknown, m
         return errorResponse("invalid JSON body", 400)
       }
     }
-    const routed = handleDoriDaemonRoute(path, method, { agentDir, timers: timers as DoriTimersStatusSource | undefined }, parsedBody)
+    const routed = handleDoriDaemonRoute(
+      path,
+      method,
+      {
+        agentDir,
+        timers: timers as DoriTimersStatusSource | undefined,
+        // Threaded only when the daemon owns an effective dataDir: with
+        // none, the route keeps its agentDir-only derivation unchanged.
+        ...(dataDir !== undefined ? { dataDir, env: process.env } : {}),
+      },
+      parsedBody,
+    )
     if (routed !== undefined) return jsonResponse(routed.body, routed.status)
   }
 
@@ -136,7 +158,15 @@ async function handleRequest(req: Request, agentDir: string, timers?: unknown, m
         }
       }
     }
-    const routed = handlePushRoute(path, method, agentDir, parsedBody)
+    const routed = handlePushRoute(
+      path,
+      method,
+      agentDir,
+      parsedBody,
+      // Threaded only when the daemon owns an effective dataDir: with
+      // none, the route derives inside push.ts exactly as before.
+      dataDir !== undefined ? { dataDir, env: process.env } : undefined,
+    )
     if (routed !== undefined) return jsonResponse(routed.body, routed.status)
   }
 
@@ -163,12 +193,13 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
   const agentDir = opts.agentDir
   const timers = opts.timers
   const messenger = opts.messenger
+  const dataDir = typeof opts.dataDir === "string" && opts.dataDir !== "" ? opts.dataDir : undefined
   const server = Bun.serve({
     hostname: host,
     port,
     async fetch(req: Request): Promise<Response> {
       try {
-        return await handleRequest(req, agentDir, timers, messenger)
+        return await handleRequest(req, agentDir, timers, messenger, dataDir)
       } catch (error) {
         return errorResponse(errorMessage(error), 500)
       }

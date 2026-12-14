@@ -21,10 +21,12 @@ import {
   parseLaneSnapshots,
   parseLoopRunSummary,
   parseReceiptSnapshots,
+  readDoriSnapshots,
   readGuardState,
   readLiveGuardState,
   readLoopSummary,
   resolveDoriSnapshotDirs,
+  resolveDoriSnapshotRoots,
   laneBoardDrift,
   type LaneBoardGroupName,
   type LaneSnapshot,
@@ -563,21 +565,274 @@ describe("readLiveGuardState", () => {
 })
 
 describe("resolveDoriSnapshotDirs", () => {
-  test("#given explicit roots #when resolved #then precedence is doriDir, dataDir, agentDir, pagesDir", () => {
-    expect(resolveDoriSnapshotDirs({ agentDir: "/tmp/agent-x" }).root).toBe(join("/tmp/agent-x", "opencode-port", "dori"))
-    expect(resolveDoriSnapshotDirs({ agentDir: "/tmp/agent-x" }).lanesDir).toBe(
-      join("/tmp/agent-x", "opencode-port", "dori", "lanes"),
-    )
-    expect(resolveDoriSnapshotDirs({ dataDir: "/tmp/data-x", agentDir: "/tmp/agent-x" }).root).toBe(
+  test("#given explicit roots and an XDG env without trio #when resolved #then root order is doriDir, dataDir, new port root, legacy root", () => {
+    const env: NodeJS.ProcessEnv = { HOME: "/tmp/omo-w2f-absent-home-x", XDG_DATA_HOME: "/tmp/omo-w2f-absent-xdg-x" }
+    const newRoot = join("/tmp/omo-w2f-absent-xdg-x", "opencode", "omo-port", "dori")
+    const legacyRoot = join("/tmp/omo-w2f-absent-agent-x", "opencode-port", "dori")
+
+    const agentDirs = resolveDoriSnapshotDirs({ agentDir: "/tmp/omo-w2f-absent-agent-x", env })
+    expect(agentDirs.root).toBe(newRoot)
+    expect(agentDirs.roots).toEqual([newRoot, legacyRoot])
+    expect(agentDirs.candidates).toEqual([newRoot, legacyRoot])
+    expect(resolveDoriSnapshotRoots({ agentDir: "/tmp/omo-w2f-absent-agent-x", env })).toEqual([newRoot, legacyRoot])
+    expect(agentDirs.lanesDir).toBe(join(newRoot, "lanes"))
+    expect(agentDirs.receiptsDir).toBe(join(newRoot, "receipts"))
+    expect(resolveDoriSnapshotDirs({ dataDir: "/tmp/data-x", agentDir: "/tmp/omo-w2f-absent-agent-x", env }).root).toBe(
       join("/tmp/data-x", "dori"),
     )
-    expect(resolveDoriSnapshotDirs({ doriDir: "/tmp/dori-x", dataDir: "/tmp/data-x" }).root).toBe("/tmp/dori-x")
-    expect(resolveDoriSnapshotDirs({ pagesDir: join("/tmp/agent-y", "pages") }).root).toBe(
-      join("/tmp/agent-y", "opencode-port", "dori"),
-    )
-    expect(resolveDoriSnapshotDirs({ agentDir: "/tmp/agent-x" }).receiptsDir).toBe(
-      join("/tmp/agent-x", "opencode-port", "dori", "receipts"),
-    )
+    expect(resolveDoriSnapshotDirs({ doriDir: "/tmp/dori-x", dataDir: "/tmp/data-x", env }).root).toBe("/tmp/dori-x")
+
+    const pagesDirs = resolveDoriSnapshotDirs({ pagesDir: join("/tmp/omo-w2f-absent-agent-y", "pages"), env })
+    expect(pagesDirs.root).toBe(newRoot)
+    expect(pagesDirs.roots).toEqual([newRoot, join("/tmp/omo-w2f-absent-agent-y", "opencode-port", "dori")])
+  })
+})
+
+function seedSnapshotFamily(root: string, family: string, file: string, body: unknown): void {
+  writeJson(join(root, family), file, body)
+}
+
+describe("dori candidate read order (new port root first, legacy fallback)", () => {
+  test("#given data only under the new root #when snapshots read #then new lanes, backlog, and receipts win", () => {
+    withTmpDir("omo-tui-lanes-newroot-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const newRoot = join(xdg, "opencode", "omo-port", "dori")
+      seedSnapshotFamily(newRoot, "lanes", "new-lane.json", { key: "new-lane", status: "working" })
+      seedSnapshotFamily(newRoot, "backlog", "new-item.json", { id: "new-item", title: "New", status: "queued" })
+      seedSnapshotFamily(newRoot, "receipts", "1@newsha.json", { verdict: "MERGE_OK" })
+
+      const dirs = resolveDoriSnapshotDirs({ agentDir, env })
+      const snapshots = readDoriSnapshots(dirs.roots)
+
+      expect(dirs.root).toBe(newRoot)
+      expect(dirs.lanesDir).toBe(join(newRoot, "lanes"))
+      expect(snapshots.lanes.map((entry) => entry.key)).toEqual(["new-lane"])
+      expect(snapshots.backlog.map((entry) => entry.id)).toEqual(["new-item"])
+      expect(snapshots.receipts.map((entry) => entry.id)).toEqual(["1@newsha"])
+    })
+  })
+
+  test("#given data only under the legacy root #when snapshots read #then legacy families read through the fallback", () => {
+    withTmpDir("omo-tui-lanes-legacyroot-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const newRoot = join(xdg, "opencode", "omo-port", "dori")
+      const legacyRoot = join(agentDir, "opencode-port", "dori")
+      seedSnapshotFamily(legacyRoot, "lanes", "legacy-lane.json", { key: "legacy-lane", status: "waiting" })
+      seedSnapshotFamily(legacyRoot, "backlog", "legacy-item.json", { id: "legacy-item", status: "queued" })
+      seedSnapshotFamily(legacyRoot, "receipts", "2@legacysha.json", { verdict: "MERGE_OK" })
+
+      const dirs = resolveDoriSnapshotDirs({ agentDir, env })
+      const snapshots = readDoriSnapshots(dirs.roots)
+
+      expect(dirs.root).toBe(newRoot)
+      expect(dirs.lanesDir).toBe(join(legacyRoot, "lanes"))
+      expect(dirs.backlogDir).toBe(join(legacyRoot, "backlog"))
+      expect(dirs.receiptsDir).toBe(join(legacyRoot, "receipts"))
+      expect(snapshots.lanes.map((entry) => entry.key)).toEqual(["legacy-lane"])
+      expect(snapshots.backlog.map((entry) => entry.id)).toEqual(["legacy-item"])
+      expect(snapshots.receipts.map((entry) => entry.id)).toEqual(["2@legacysha"])
+    })
+  })
+
+  test("#given the new root holds lanes only and legacy holds the rest #when read #then each family comes from its first existing root", () => {
+    withTmpDir("omo-tui-lanes-mixedroot-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const newRoot = join(xdg, "opencode", "omo-port", "dori")
+      const legacyRoot = join(agentDir, "opencode-port", "dori")
+      seedSnapshotFamily(newRoot, "lanes", "new-lane.json", { key: "new-lane", status: "working" })
+      seedSnapshotFamily(legacyRoot, "lanes", "legacy-lane.json", { key: "legacy-lane", status: "waiting" })
+      seedSnapshotFamily(legacyRoot, "backlog", "legacy-item.json", { id: "legacy-item", status: "queued" })
+      seedSnapshotFamily(legacyRoot, "receipts", "2@legacysha.json", { verdict: "MERGE_OK" })
+
+      const dirs = resolveDoriSnapshotDirs({ agentDir, env })
+      const snapshots = readDoriSnapshots(dirs.roots)
+
+      expect(dirs.lanesDir).toBe(join(newRoot, "lanes"))
+      expect(dirs.backlogDir).toBe(join(legacyRoot, "backlog"))
+      expect(dirs.receiptsDir).toBe(join(legacyRoot, "receipts"))
+      expect(snapshots.lanes.map((entry) => entry.key)).toEqual(["new-lane"])
+      expect(snapshots.backlog.map((entry) => entry.id)).toEqual(["legacy-item"])
+      expect(snapshots.receipts.map((entry) => entry.id)).toEqual(["2@legacysha"])
+    })
+  })
+
+  test("#given an explicit doriDir plus new and legacy data #when read #then the explicit root wins", () => {
+    withTmpDir("omo-tui-lanes-explicit-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const explicitRoot = join(dir, "explicit-dori")
+      seedSnapshotFamily(explicitRoot, "lanes", "explicit-lane.json", { key: "explicit-lane", status: "working" })
+      seedSnapshotFamily(join(xdg, "opencode", "omo-port", "dori"), "lanes", "new-lane.json", {
+        key: "new-lane",
+        status: "working",
+      })
+      seedSnapshotFamily(join(agentDir, "opencode-port", "dori"), "lanes", "legacy-lane.json", {
+        key: "legacy-lane",
+        status: "waiting",
+      })
+
+      const dirs = resolveDoriSnapshotDirs({ doriDir: explicitRoot, agentDir, env })
+      const snapshots = readDoriSnapshots(dirs.roots)
+
+      expect(dirs.root).toBe(explicitRoot)
+      expect(snapshots.lanes.map((entry) => entry.key)).toEqual(["explicit-lane"])
+    })
+  })
+
+  test("#given a dataDir option plus new and legacy data #when read #then the dataDir root wins over both", () => {
+    withTmpDir("omo-tui-lanes-datadir-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const dataRoot = join(dir, "data-x", "dori")
+      seedSnapshotFamily(dataRoot, "lanes", "data-lane.json", { key: "data-lane", status: "working" })
+      seedSnapshotFamily(join(xdg, "opencode", "omo-port", "dori"), "lanes", "new-lane.json", {
+        key: "new-lane",
+        status: "working",
+      })
+      seedSnapshotFamily(join(agentDir, "opencode-port", "dori"), "lanes", "legacy-lane.json", {
+        key: "legacy-lane",
+        status: "waiting",
+      })
+
+      const dirs = resolveDoriSnapshotDirs({ dataDir: join(dir, "data-x"), agentDir, env })
+      const snapshots = readDoriSnapshots(dirs.roots)
+
+      expect(dirs.root).toBe(dataRoot)
+      expect(snapshots.lanes.map((entry) => entry.key)).toEqual(["data-lane"])
+    })
+  })
+
+  test("#given no candidate root has data #when snapshots read #then every family is empty", () => {
+    withTmpDir("omo-tui-lanes-noroot-", (dir) => {
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: join(dir, "xdg-data") }
+      const dirs = resolveDoriSnapshotDirs({ agentDir: join(dir, "agent"), env })
+
+      expect(readDoriSnapshots(dirs.roots)).toEqual({ lanes: [], backlog: [], receipts: [] })
+      expect(parseLaneSnapshots(dirs.roots)).toEqual([])
+      expect(readLiveGuardState(dirs.roots, null)).toBeUndefined()
+      expect(readLoopSummary(dirs.roots)).toBeUndefined()
+    })
+  })
+
+  test("#given any agent-dir trio env #when roots resolve #then the new candidate equals the legacy root and dedupe leaves one root", () => {
+    withTmpDir("omo-tui-lanes-trio-", (dir) => {
+      const trioAgentDir = join(dir, "trio-agent")
+      const legacyRoot = join(trioAgentDir, "opencode-port", "dori")
+      seedSnapshotFamily(legacyRoot, "lanes", "trio-lane.json", { key: "trio-lane", status: "working" })
+      for (const key of ["OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] as const) {
+        const env: NodeJS.ProcessEnv = {
+          [key]: trioAgentDir,
+          HOME: join(dir, "home"),
+          XDG_DATA_HOME: join(dir, "xdg-data"),
+        }
+        const dirs = resolveDoriSnapshotDirs({ agentDir: trioAgentDir, env })
+
+        expect(dirs.roots).toEqual([legacyRoot])
+        expect(dirs.root).toBe(legacyRoot)
+        expect(readDoriSnapshots(dirs.roots).lanes.map((entry) => entry.key)).toEqual(["trio-lane"])
+      }
+    })
+  })
+
+  test("#given XDG_DATA_HOME without trio env #when roots resolve #then the new root sits under XDG instead of HOME", () => {
+    withTmpDir("omo-tui-lanes-xdg-", (dir) => {
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const dirs = resolveDoriSnapshotDirs({ agentDir: join(dir, "agent"), env })
+
+      expect(dirs.root).toBe(join(xdg, "opencode", "omo-port", "dori"))
+      expect(dirs.roots[0]).toBe(join(xdg, "opencode", "omo-port", "dori"))
+    })
+  })
+
+  test("#given guard data under legacy only #when live guard reads #then legacy is the fallback and a new guard wins once present", () => {
+    withTmpDir("omo-tui-lanes-guardroots-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const newRoot = join(xdg, "opencode", "omo-port", "dori")
+      const legacyRoot = join(agentDir, "opencode-port", "dori")
+      writeJson(legacyRoot, "guard.json", { state: "maintenance" })
+
+      const dirs = resolveDoriSnapshotDirs({ agentDir, env })
+      expect(readLiveGuardState(dirs.roots, null)).toBe("maintenance")
+
+      writeJson(newRoot, "guard.json", { state: "steady" })
+      expect(readLiveGuardState(dirs.roots, null)).toBe("steady")
+    })
+  })
+
+  test("#given loop runs under legacy only #when summary reads #then legacy yields it and a new run wins once present", () => {
+    withTmpDir("omo-tui-lanes-looproots-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const newRoot = join(xdg, "opencode", "omo-port", "dori")
+      const legacyRoot = join(agentDir, "opencode-port", "dori")
+      writeJson(join(legacyRoot, "loop", "runs"), "run.json", {
+        finishedAt: LOOP_T0 - 3_600_000,
+        stages: [loopStage("ok")],
+      })
+
+      const dirs = resolveDoriSnapshotDirs({ agentDir, env })
+      expect(readLoopSummary(dirs.roots, { now: LOOP_T0 })).toBe("loop: 1/1 ok 1h")
+
+      writeJson(join(newRoot, "loop", "runs"), "run.json", {
+        finishedAt: LOOP_T0 - 60_000,
+        stages: [loopStage("ok"), loopStage("ok")],
+      })
+      expect(readLoopSummary(dirs.roots, { now: LOOP_T0 })).toBe("loop: 2/2 ok 1m")
+    })
+  })
+
+  test("#given seeded lanes under both roots #when the v2 widget registers with env #then handle snapshots read the new root first", async () => {
+    const mod = await import("../src/tui/index.tsx")
+    withTmpDir("omo-tui-lanes-handle-new-", (dir) => {
+      const agentDir = join(dir, "agent")
+      const xdg = join(dir, "xdg-data")
+      const env: NodeJS.ProcessEnv = { HOME: join(dir, "home"), XDG_DATA_HOME: xdg }
+      const newRoot = join(xdg, "opencode", "omo-port", "dori")
+      const pagesDir = join(agentDir, "pages")
+      mkdirSync(pagesDir, { recursive: true })
+      seedSnapshotFamily(newRoot, "lanes", "gamma.json", { key: "gamma", status: "working" })
+      seedSnapshotFamily(join(agentDir, "opencode-port", "dori"), "lanes", "alpha.json", {
+        key: "alpha",
+        status: "waiting",
+      })
+      const ctx = {
+        ui: {
+          slot: (_claim: Record<string, unknown>) => () => {},
+          router: {
+            register: (_page: Record<string, unknown>) => () => {},
+            navigate: (_destination: unknown) => {},
+            current: () => undefined,
+          },
+          panel: {
+            open: (_name: string) => true,
+            close: () => {},
+            current: () => undefined,
+          },
+        },
+        keymap: { layer: (_factory: unknown) => () => {} },
+        lifecycle: { onDispose: () => () => {} },
+        data: { session: { message: { list: () => [] } } },
+      }
+
+      const handle = mod.registerTuiWidgetV2(ctx, { pagesDir, agentDir, env })
+
+      expect(handle.doriDir).toBe(newRoot)
+      expect(handle.pagesDir).toBe(pagesDir)
+      expect(handle.laneSnapshots?.().map((entry) => entry.key)).toEqual(["gamma"])
+      expect(() => handle.close()).not.toThrow()
+    })
   })
 })
 
@@ -639,9 +894,10 @@ describe("v2 lane wiring (fake ctx)", () => {
         data: { session: { message: { list: () => [] } } },
       }
 
-      const handle = mod.registerTuiWidgetV2(ctx, { pagesDir, agentDir })
+      const env: NodeJS.ProcessEnv = { HOME: join(agentDir, "home"), XDG_DATA_HOME: join(agentDir, "xdg-data") }
+      const handle = mod.registerTuiWidgetV2(ctx, { pagesDir, agentDir, env })
 
-      expect(handle.doriDir).toBe(join(agentDir, "opencode-port", "dori"))
+      expect(handle.doriDir).toBe(join(agentDir, "xdg-data", "opencode", "omo-port", "dori"))
       expect(handle.laneSnapshots?.().map((entry) => entry.key)).toEqual(["alpha", "beta"])
       expect(slotAppends).toContain("sidebar.content")
       expect(slotAppends).toContain("prompt.footer.status")
@@ -703,11 +959,12 @@ describe("legacy lane wiring (fake api)", () => {
         },
       }
 
-      const handle = mod.registerTuiWidget(api, { pagesDir, agentDir })
+      const env: NodeJS.ProcessEnv = { HOME: join(agentDir, "home"), XDG_DATA_HOME: join(agentDir, "xdg-data") }
+      const handle = mod.registerTuiWidget(api, { pagesDir, agentDir, env })
 
       expect(slotKeys).toEqual(expect.arrayContaining(["sidebar_content", "app_bottom"]))
       expect(routes.map((route) => route.name)).toContain("omo-page")
-      expect(handle.doriDir).toBe(join(agentDir, "opencode-port", "dori"))
+      expect(handle.doriDir).toBe(join(agentDir, "xdg-data", "opencode", "omo-port", "dori"))
       expect(handle.laneSnapshots?.().map((entry) => entry.key)).toEqual(["alpha", "beta"])
       expect(disposeFns).toHaveLength(1)
       expect(() => disposeFns[0]?.()).not.toThrow()

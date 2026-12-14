@@ -1,8 +1,8 @@
 // given / when / then
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { clientFromV2, createV2PluginDef, type V2Context } from "../src/kernel/v2-adapter.ts"
 import { MicroFeatureRegistry, composeFeatures, slotToV1Hook } from "../src/kernel/composer.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
@@ -1305,6 +1305,131 @@ describe("composer V1 mapping for request.context.rawMessages", () => {
       expect(output.messages[1]).toBe(original)
     } finally {
       await composed.dispose()
+    }
+  })
+})
+
+// ---- V2 entry wiring: protected-options parity + dataDir migration ----
+// setup() now merges options through mergePortConfig exactly like the V1
+// server() entry and copy-migrates the legacy dataDir before composing.
+// Both tests sandbox HOME/XDG and clear the agent-dir trio so the resolved
+// dirs stay inside tmp roots; process.env is restored in finally.
+const SANDBOX_ENV_KEYS = [
+  "HOME",
+  "XDG_DATA_HOME",
+  "OMO_CODING_AGENT_DIR",
+  "SENPI_CODING_AGENT_DIR",
+  "PI_CODING_AGENT_DIR",
+] as const
+
+function snapshotSandboxEnv(): Map<string, string | undefined> {
+  return new Map(SANDBOX_ENV_KEYS.map((key) => [key, process.env[key]]))
+}
+
+function restoreSandboxEnv(saved: Map<string, string | undefined>): void {
+  for (const key of SANDBOX_ENV_KEYS) {
+    const value = saved.get(key)
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+}
+
+function applySandboxEnv(home: string, xdgDataHome: string): void {
+  delete process.env.OMO_CODING_AGENT_DIR
+  delete process.env.SENPI_CODING_AGENT_DIR
+  delete process.env.PI_CODING_AGENT_DIR
+  process.env.HOME = home
+  process.env.XDG_DATA_HOME = xdgDataHome
+}
+
+interface CapturedV2Ctx {
+  options?: Record<string, unknown>
+  dataDir?: string
+  agentDir?: string
+}
+
+function capturingFeature(captured: CapturedV2Ctx): MicroFeature {
+  return defineFeature<Record<string, unknown>>({
+    name: "test-v2-entry-capture",
+    apiVersion: 1,
+    init(ctx) {
+      captured.options = { ...ctx.options }
+      captured.dataDir = ctx.paths.dataDir
+      captured.agentDir = ctx.paths.agentDir
+      return {}
+    },
+  })
+}
+
+describe("V2 setup entry wiring", () => {
+  test("#given tuple options carrying a protected key #when V2 setup runs #then composer options strip it and the rejection is announced", async () => {
+    // given
+    const { ctx } = fakeCtx()
+    const home = mkdtempSync(join(tmpdir(), "omo-port-v2-parity-home-"))
+    const xdgDataHome = mkdtempSync(join(tmpdir(), "omo-port-v2-parity-xdg-"))
+    const savedEnv = snapshotSandboxEnv()
+    applySandboxEnv(home, xdgDataHome)
+    const captured: CapturedV2Ctx = {}
+    const announced: string[] = []
+    const def = createV2PluginDef({
+      id: "omo-opencode-port",
+      registry: new MicroFeatureRegistry([capturingFeature(captured)]),
+      announce: (m) => {
+        announced.push(m)
+      },
+      options: { mcp_env_allowlist: ["must-not-reach-features"], probe_flag: true },
+      durableConfig: {},
+    })
+    let cleanup: (() => Promise<void>) | undefined
+    try {
+      // when
+      cleanup = await def.setup(ctx)
+      // then
+      expect(captured.options?.["mcp_env_allowlist"]).toBeUndefined()
+      expect(captured.options?.["probe_flag"]).toBe(true)
+      expect(announced.join("\n")).toContain("mcp_env_allowlist")
+    } finally {
+      await cleanup?.()
+      restoreSandboxEnv(savedEnv)
+      rmSync(home, { recursive: true, force: true })
+      rmSync(xdgDataHome, { recursive: true, force: true })
+    }
+  })
+
+  test("#given a seeded legacy tree under a tmp HOME #when V2 setup runs #then the new dataDir carries the migration marker and the probe feature sees it as paths.dataDir", async () => {
+    // given
+    const { ctx } = fakeCtx()
+    const home = mkdtempSync(join(tmpdir(), "omo-port-v2-migration-home-"))
+    const xdgDataHome = mkdtempSync(join(tmpdir(), "omo-port-v2-migration-xdg-"))
+    const agentDir = join(home, ".omo", "agent")
+    const ledgerPath = join(agentDir, "opencode-port", "term", "ledger.json")
+    mkdirSync(dirname(ledgerPath), { recursive: true })
+    writeFileSync(ledgerPath, '{"terminals":["legacy"]}\n')
+    const newDataDir = join(xdgDataHome, "opencode", "omo-port")
+    const savedEnv = snapshotSandboxEnv()
+    applySandboxEnv(home, xdgDataHome)
+    const captured: CapturedV2Ctx = {}
+    const def = createV2PluginDef({
+      id: "omo-opencode-port",
+      registry: new MicroFeatureRegistry([capturingFeature(captured)]),
+      announce: () => undefined,
+      options: {},
+      durableConfig: {},
+    })
+    let cleanup: (() => Promise<void>) | undefined
+    try {
+      // when
+      cleanup = await def.setup(ctx)
+      // then
+      expect(existsSync(join(newDataDir, ".migrated-from-omo-v1"))).toBe(true)
+      expect(readFileSync(join(newDataDir, "term", "ledger.json"), "utf8")).toBe('{"terminals":["legacy"]}\n')
+      expect(captured.dataDir).toBe(newDataDir)
+      expect(captured.agentDir).toBe(agentDir)
+    } finally {
+      await cleanup?.()
+      restoreSandboxEnv(savedEnv)
+      rmSync(home, { recursive: true, force: true })
+      rmSync(xdgDataHome, { recursive: true, force: true })
     }
   })
 })

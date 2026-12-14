@@ -1,6 +1,6 @@
 // given / when / then
-import { describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
+import { afterEach, describe, expect, test } from "bun:test"
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runCli } from "../src/cli/main.ts"
@@ -16,9 +16,17 @@ import { server, setup } from "../src/index.ts"
 import type { FeatureContext, Registration } from "../src/kernel/micro-feature.ts"
 import { createFakeHost } from "../src/testing/fake-host.ts"
 
+const createdTmpRoots: string[] = []
+
 function tmpRoot(): string {
-  return mkdtempSync(join(tmpdir(), "omo-doctor-real-"))
+  const root = mkdtempSync(join(tmpdir(), "omo-doctor-real-"))
+  createdTmpRoots.push(root)
+  return root
 }
+
+afterEach(() => {
+  for (const root of createdTmpRoots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
 
 function stageSkills(root: string, count: number): void {
   for (let i = 0; i < count; i++) {
@@ -119,18 +127,21 @@ describe("computeDefaultDoctorDeps real probes", () => {
   test("#given durable config variants in a tmp home #when computeDefaultDoctorDeps runs #then configValid follows the real parse", () => {
     // given
     const root = tmpRoot()
-    const configDir = join(root, ".omo")
-    mkdirSync(configDir, { recursive: true })
+    const globalDir = join(root, ".config", "opencode")
+    mkdirSync(globalDir, { recursive: true })
+    const probeEnv = { HOME: root }
     // when / then: missing config defaults valid with a note
-    const missing = computeDefaultDoctorDeps({ homeDir: root, configPath: join(configDir, "absent.jsonc") })
+    const missing = computeDefaultDoctorDeps({ homeDir: root, configPath: join(globalDir, "absent.jsonc") })
     expect(missing.configValid).toBe(true)
     expect(missing.configNote).toContain("no durable config")
-    // when / then: valid JSONC with comments and a trailing comma parses
-    writeFileSync(join(configDir, "omo.jsonc"), '{\n  // a comment\n  "telemetry": { "enabled": false, },\n}\n')
-    expect(computeDefaultDoctorDeps({ homeDir: root }).configValid).toBe(true)
+    // when / then: valid JSONC with comments and a trailing comma parses and is the source
+    writeFileSync(join(globalDir, "opencode.json"), '{\n  // a comment\n  "opencode": { "telemetry": { "enabled": false, }, },\n}\n')
+    const valid = computeDefaultDoctorDeps({ homeDir: root, env: probeEnv, cwd: root })
+    expect(valid.configValid).toBe(true)
+    expect(valid.configSource).toBe(join(globalDir, "opencode.json"))
     // when / then: broken JSONC is invalid
-    writeFileSync(join(configDir, "omo.jsonc"), "{oops")
-    expect(computeDefaultDoctorDeps({ homeDir: root }).configValid).toBe(false)
+    writeFileSync(join(globalDir, "opencode.json"), "{oops")
+    expect(computeDefaultDoctorDeps({ homeDir: root, env: probeEnv, cwd: root }).configValid).toBe(false)
   })
 
   test("#given CLI doctor with no injected deps but tmp roots #when runCli runs #then it fails honestly instead of fake-passing", () => {

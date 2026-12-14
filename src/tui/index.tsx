@@ -121,6 +121,7 @@ export {
   readLiveGuardState,
   readLoopSummary,
   resolveDoriSnapshotDirs,
+  resolveDoriSnapshotRoots,
 } from "./lanes.tsx"
 export type {
   BacklogSnapshot,
@@ -138,6 +139,7 @@ export type {
   LaneSnapshot,
   LoopRunSummaryOptions,
   ReceiptSnapshot,
+  ResolveDoriSnapshotDirsOptions,
 } from "./lanes.tsx"
 
 // Structural (minimal) view of the host TuiPluginApi. Only the surfaces this
@@ -196,6 +198,12 @@ export interface RegisterTuiWidgetOptions {
   doriDir?: string
   /** Kernel dataDir; the dori root resolves to <dataDir>/dori. */
   dataDir?: string
+  /**
+   * Environment for kernel path resolution (agent-dir trio and XDG) used
+   * by the dori candidate roots. Defaults to process.env in the host
+   * process. The pages artifact directory is unaffected by env.
+   */
+  env?: NodeJS.ProcessEnv
   debounceMs?: number
   initialSpecs?: PageSpec[]
 }
@@ -274,7 +282,10 @@ interface LaneSnapshotReaders {
 // state); lane files, the duty stop marker, the live guard probes, and the
 // newest loop run record are re-read when the host re-renders a slot, and
 // every failure degrades to an empty snapshot. The footer line derives
-// from these same readers, so any board repaint also refreshes it.
+// from these same readers, so any board repaint also refreshes it. Readers
+// consult the candidate roots in order with per-family fallback (see
+// resolveDoriSnapshotRoots in lanes.tsx), re-resolving on every read so a
+// family appearing under the new root after setup is picked up.
 function createLaneSnapshotReaders(options: RegisterTuiWidgetOptions): LaneSnapshotReaders {
   let dirs: ReturnType<typeof resolveDoriSnapshotDirs>
   try {
@@ -282,37 +293,38 @@ function createLaneSnapshotReaders(options: RegisterTuiWidgetOptions): LaneSnaps
   } catch {
     dirs = resolveDoriSnapshotDirs({})
   }
+  const roots = dirs.roots.length > 0 ? dirs.roots : [dirs.root]
   const lanes = (): LaneSnapshot[] => {
     try {
-      return parseLaneSnapshots(dirs.lanesDir)
+      return parseLaneSnapshots(roots)
     } catch {
       return []
     }
   }
   const backlog = (): BacklogSnapshot[] => {
     try {
-      return parseBacklogSnapshots(dirs.backlogDir)
+      return parseBacklogSnapshots(roots)
     } catch {
       return []
     }
   }
   const receipts = (): ReceiptSnapshot[] => {
     try {
-      return parseReceiptSnapshots(dirs.receiptsDir)
+      return parseReceiptSnapshots(roots)
     } catch {
       return []
     }
   }
   const guardState = (): string | undefined => {
     try {
-      return readLiveGuardState(dirs.root)
+      return readLiveGuardState(roots)
     } catch {
       return undefined
     }
   }
   const loopSummary = (): string | undefined => {
     try {
-      return readLoopSummary(dirs.root)
+      return readLoopSummary(roots)
     } catch {
       return undefined
     }
@@ -1190,6 +1202,7 @@ export function createTuiPluginV2(defaultOptions: RegisterTuiWidgetOptions = {})
           if (typeof ctxOptions["agentDir"] === "string") merged.agentDir = ctxOptions["agentDir"]
           if (typeof ctxOptions["doriDir"] === "string") merged.doriDir = ctxOptions["doriDir"]
           if (typeof ctxOptions["dataDir"] === "string") merged.dataDir = ctxOptions["dataDir"]
+          if (isRecord(ctxOptions["env"])) merged.env = ctxOptions["env"] as NodeJS.ProcessEnv
           if (typeof ctxOptions["debounceMs"] === "number") merged.debounceMs = ctxOptions["debounceMs"]
         }
         handle = registerTuiWidgetV2(ctx, merged)
@@ -1207,6 +1220,7 @@ export interface TuiPluginOptionsLike {
   agentDir?: string
   doriDir?: string
   dataDir?: string
+  env?: NodeJS.ProcessEnv
   debounceMs?: number
   [key: string]: unknown
 }
@@ -1231,6 +1245,7 @@ export function createTuiPlugin(defaultOptions: RegisterTuiWidgetOptions = {}): 
           if (typeof options.agentDir === "string") merged.agentDir = options.agentDir
           if (typeof options.doriDir === "string") merged.doriDir = options.doriDir
           if (typeof options.dataDir === "string") merged.dataDir = options.dataDir
+          if (isRecord(options.env)) merged.env = options.env as NodeJS.ProcessEnv
           if (typeof options.debounceMs === "number") merged.debounceMs = options.debounceMs
         }
         registerTuiWidget(api, merged)

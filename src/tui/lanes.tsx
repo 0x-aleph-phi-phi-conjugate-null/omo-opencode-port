@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { cpus } from "node:os"
 import { Show } from "solid-js"
-import { canonicalAgentDir } from "../kernel/paths.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "../kernel/paths.ts"
 
 // Lane snapshot readers and pure board helpers for the TUI (DORI-COMPAT-PLAN
 // 2.6 TUI additions, 3.4 W3c, 6 R5, 7 W3c exit). The TUI renders snapshots
@@ -119,7 +119,23 @@ export interface LaneBoardLineOptions {
 }
 
 export interface DoriSnapshotDirs {
+  /** First candidate root in read order (see resolveDoriSnapshotRoots). */
   root: string
+  /**
+   * Every candidate root in read order, deduped. Readers consult this list
+   * per family (lanes, backlog, receipts, guard, loop): the first root that
+   * has the family directory wins for that family, so during the migration
+   * window a new root holding only lanes still falls back to the legacy
+   * root for receipts.
+   */
+  roots: string[]
+  /** Alias of roots: the same ordered candidate list. */
+  candidates: string[]
+  /**
+   * Family directories under the first candidate root that has that family
+   * directory present, or under root when no candidate has it yet. Readers
+   * given roots re-resolve this choice on every read.
+   */
   lanesDir: string
   backlogDir: string
   receiptsDir: string
@@ -131,6 +147,11 @@ export interface ResolveDoriSnapshotDirsOptions {
   dataDir?: string
   agentDir?: string
   pagesDir?: string
+  /**
+   * Environment for kernel path resolution (agent-dir trio and XDG).
+   * Defaults to process.env: the TUI runs in the host process.
+   */
+  env?: NodeJS.ProcessEnv
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -380,6 +401,42 @@ function snapshotSubdir(dir: string, subdir: string): string {
   return dir
 }
 
+/**
+ * Normalize a single root or a candidate root list: nonblank strings only,
+ * deduped preserving order. A single string keeps the historic behavior
+ * exactly (the argument may be a dori root or a family directory itself).
+ */
+function snapshotRoots(input: string | readonly string[]): string[] {
+  const list = typeof input === "string" ? [input] : input
+  const roots: string[] = []
+  for (const root of list) {
+    if (typeof root !== "string" || root.trim().length === 0) continue
+    if (!roots.includes(root)) roots.push(root)
+  }
+  return roots
+}
+
+/**
+ * Per-family fallback across candidate roots: the first root whose family
+ * subdirectory exists as a directory wins for that family. Returns
+ * undefined when no candidate carries the family directory.
+ */
+function firstExistingFamilyDir(roots: readonly string[], family: string): string | undefined {
+  for (const root of roots) {
+    const candidate = join(root, family)
+    if (isDirectory(candidate)) return candidate
+  }
+  return undefined
+}
+
+function familyDirForRoots(roots: readonly string[], family: string): string {
+  const existing = firstExistingFamilyDir(roots, family)
+  if (existing !== undefined) return existing
+  const first = roots[0]
+  if (first === undefined) return family
+  return snapshotSubdir(first, family)
+}
+
 interface JsonFileRecord {
   stem: string
   raw: unknown
@@ -426,11 +483,14 @@ export function parseLaneSnapshot(raw: unknown, fallbackKey?: string): LaneSnaps
 
 /**
  * Tolerant lane snapshot reader. The argument may be the dori root (with a
- * lanes/ subdirectory) or the lanes directory itself. Missing directories
+ * lanes/ subdirectory), the lanes directory itself, or an ordered candidate
+ * root list (first root with a lanes/ directory wins). Missing directories
  * and corrupt files yield fewer rows, never a throw. Rows sort by key.
  */
-export function parseLaneSnapshots(dir: string): LaneSnapshot[] {
-  const lanesDir = snapshotSubdir(dir, "lanes")
+export function parseLaneSnapshots(dir: string | readonly string[]): LaneSnapshot[] {
+  const roots = snapshotRoots(dir)
+  if (roots.length === 0) return []
+  const lanesDir = familyDirForRoots(roots, "lanes")
   const byKey = new Map<string, LaneSnapshot>()
   for (const file of readJsonRecordFiles(lanesDir)) {
     const snapshot = parseLaneSnapshot(file.raw, file.stem)
@@ -459,9 +519,14 @@ export function parseBacklogSnapshot(raw: unknown, fallbackId?: string): Backlog
   return snapshot
 }
 
-/** Tolerant backlog reader: the dori root or its backlog/ directory. */
-export function parseBacklogSnapshots(dir: string): BacklogSnapshot[] {
-  const backlogDir = snapshotSubdir(dir, "backlog")
+/**
+ * Tolerant backlog reader: the dori root, its backlog/ directory, or an
+ * ordered candidate root list (first root with a backlog/ directory wins).
+ */
+export function parseBacklogSnapshots(dir: string | readonly string[]): BacklogSnapshot[] {
+  const roots = snapshotRoots(dir)
+  if (roots.length === 0) return []
+  const backlogDir = familyDirForRoots(roots, "backlog")
   const byId = new Map<string, BacklogSnapshot>()
   for (const file of readJsonRecordFiles(backlogDir)) {
     const snapshot = parseBacklogSnapshot(file.raw, file.stem)
@@ -493,9 +558,15 @@ export function parseReceiptSnapshot(raw: unknown, fallbackId?: string): Receipt
   return snapshot
 }
 
-/** Tolerant receipt reader: the dori root or its receipts/ directory. Filenames are <pr>@<sha>.json. */
-export function parseReceiptSnapshots(dir: string): ReceiptSnapshot[] {
-  const receiptsDir = snapshotSubdir(dir, "receipts")
+/**
+ * Tolerant receipt reader: the dori root, its receipts/ directory, or an
+ * ordered candidate root list (first root with a receipts/ directory
+ * wins). Filenames are <pr>@<sha>.json.
+ */
+export function parseReceiptSnapshots(dir: string | readonly string[]): ReceiptSnapshot[] {
+  const roots = snapshotRoots(dir)
+  if (roots.length === 0) return []
+  const receiptsDir = familyDirForRoots(roots, "receipts")
   const byId = new Map<string, ReceiptSnapshot>()
   for (const file of readJsonRecordFiles(receiptsDir)) {
     const snapshot = parseReceiptSnapshot(file.raw, file.stem)
@@ -516,7 +587,7 @@ export function parseGuardState(raw: unknown): string | undefined {
  * Nothing in the watchers writes guard.json any more, so the footer wiring
  * derives its guard state from live signals instead (see below).
  */
-export function readGuardState(doriRoot: string): string | undefined {
+function readGuardStateFromRoot(doriRoot: string): string | undefined {
   try {
     const raw = JSON.parse(readFileSync(join(doriRoot, "guard.json"), "utf8")) as unknown
     const state = parseGuardState(raw)
@@ -530,6 +601,18 @@ export function readGuardState(doriRoot: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Guard state from a dori root or an ordered candidate root list: the
+ * first root yielding a guard state wins, per family.
+ */
+export function readGuardState(doriRoot: string | readonly string[]): string | undefined {
+  for (const root of snapshotRoots(doriRoot)) {
+    const state = readGuardStateFromRoot(root)
+    if (state !== undefined) return state
+  }
+  return undefined
 }
 
 // Live guard derivation for the footer. This mirrors the host guard in
@@ -669,31 +752,41 @@ export function deriveGuardState(input: DeriveGuardStateInput | null | undefined
 }
 
 /**
- * Live guard state for the footer, read tolerantly from the dori root:
- * the duty stop marker wins ("stopped"), then the live probe derivation
- * (blocked / steady), then the legacy guard.json snapshot as a fallback
- * when the probes are unavailable, else undefined (part omitted).
+ * Live guard state for the footer, read tolerantly from the dori root or
+ * an ordered candidate root list: a duty stop marker under any candidate
+ * wins ("stopped"), then the live probe derivation (blocked / steady),
+ * then the first guard.json snapshot in candidate order as a fallback when
+ * the probes are unavailable, else undefined (part omitted).
  */
 export function readLiveGuardState(
-  doriRoot: string,
+  doriRoot: string | readonly string[],
   probes?: FooterGuardProbes | null,
   thresholds?: FooterGuardThresholds,
 ): string | undefined {
+  const roots = snapshotRoots(doriRoot)
+  if (roots.length === 0) return undefined
   let stopped = false
-  try {
-    statSync(join(doriRoot, "duty", "stop.json"))
-    stopped = true
-  } catch {
-    stopped = false
+  for (const root of roots) {
+    try {
+      statSync(join(root, "duty", "stop.json"))
+      stopped = true
+      break
+    } catch {
+      // No stop marker under this candidate: keep looking.
+    }
   }
   const live = deriveGuardState({ stopped, probes, thresholds })
   if (live !== undefined) return live
-  try {
-    const raw = JSON.parse(readFileSync(join(doriRoot, "guard.json"), "utf8")) as unknown
-    return parseGuardState(raw)
-  } catch {
-    return undefined
+  for (const root of roots) {
+    try {
+      const raw = JSON.parse(readFileSync(join(root, "guard.json"), "utf8")) as unknown
+      const state = parseGuardState(raw)
+      if (state !== undefined) return state
+    } catch {
+      // No guard snapshot under this candidate: try the next root.
+    }
   }
+  return undefined
 }
 
 // Hourly loop run summary for the footer. Run records are written by the
@@ -761,7 +854,7 @@ function isDirectory(path: string): boolean {
  * and records without stages are skipped, so the newest readable record
  * wins. Missing directories yield undefined, never a throw.
  */
-export function readLoopSummary(doriRoot: string, options: LoopRunSummaryOptions = {}): string | undefined {
+function readLoopSummaryFromRoot(doriRoot: string, options: LoopRunSummaryOptions = {}): string | undefined {
   let runsDir: string | undefined
   for (const candidate of loopRunsDirCandidates(doriRoot)) {
     if (isDirectory(candidate)) {
@@ -798,31 +891,96 @@ export function readLoopSummary(doriRoot: string, options: LoopRunSummaryOptions
   return undefined
 }
 
-export function resolveDoriSnapshotDirs(options: ResolveDoriSnapshotDirsOptions = {}): DoriSnapshotDirs {
-  let root: string
-  if (nonEmptyString(options.doriDir) !== undefined) {
-    root = options.doriDir as string
-  } else if (nonEmptyString(options.dataDir) !== undefined) {
-    root = join(options.dataDir as string, "dori")
-  } else if (nonEmptyString(options.agentDir) !== undefined) {
-    root = join(options.agentDir as string, "opencode-port", "dori")
-  } else if (nonEmptyString(options.pagesDir) !== undefined) {
-    const pagesDir = options.pagesDir as string
-    const base = basename(pagesDir) === "pages" ? dirname(pagesDir) : pagesDir
-    root = join(base, "opencode-port", "dori")
-  } else {
+/**
+ * Loop summary from a dori root or an ordered candidate root list: the
+ * first root yielding a readable run summary wins, per family.
+ */
+export function readLoopSummary(
+  doriRoot: string | readonly string[],
+  options: LoopRunSummaryOptions = {},
+): string | undefined {
+  for (const root of snapshotRoots(doriRoot)) {
+    const summary = readLoopSummaryFromRoot(root, options)
+    if (summary !== undefined) return summary
+  }
+  return undefined
+}
+
+function defaultAgentDirFor(env: NodeJS.ProcessEnv | undefined): string | undefined {
+  try {
+    return env !== undefined ? canonicalAgentDir(env) : canonicalAgentDir()
+  } catch {
     try {
-      root = join(canonicalAgentDir(), "opencode-port", "dori")
+      return canonicalAgentDir({})
     } catch {
-      root = join(canonicalAgentDir({}), "opencode-port", "dori")
+      return undefined
     }
   }
+}
+
+/**
+ * Candidate dori roots in read order, deduped preserving order:
+ *   (a) the explicit doriDir option,
+ *   (b) <dataDir option>/dori,
+ *   (c) <resolvePortDataDir>/dori, where the port data directory follows
+ *       the frozen kernel resolver (src/kernel/paths.ts): the agent-dir
+ *       trio env keeps <agentDir>/opencode-port, otherwise the OpenCode
+ *       data root (<XDG_DATA_HOME or ~/.local/share>/opencode/omo-port),
+ *   (d) the legacy <agentDir>/opencode-port/dori.
+ * The agent directory feeding (c) and (d) is the agentDir option when
+ * given, else the pagesDir-derived base (pagesDir is <agentDir>/pages in
+ * the host layout), else canonicalAgentDir(env). Candidate (c) honors the
+ * trio inside resolvePortDataDir itself: with a trio variable set it
+ * resolves to the same directory as (d) and dedupe collapses the pair.
+ */
+export function resolveDoriSnapshotRoots(options: ResolveDoriSnapshotDirsOptions = {}): string[] {
+  const candidates: string[] = []
+  const push = (candidate: string | undefined): void => {
+    if (candidate === undefined || candidate.trim().length === 0) return
+    if (!candidates.includes(candidate)) candidates.push(candidate)
+  }
+  const doriDir = nonEmptyString(options.doriDir)
+  if (doriDir !== undefined) push(doriDir)
+  const dataDir = nonEmptyString(options.dataDir)
+  if (dataDir !== undefined) push(join(dataDir, "dori"))
+  const agentDir = nonEmptyString(options.agentDir)
+  const pagesDir = nonEmptyString(options.pagesDir)
+  const pagesBase =
+    pagesDir !== undefined ? (basename(pagesDir) === "pages" ? dirname(pagesDir) : pagesDir) : undefined
+  const derivedAgentDir = agentDir ?? pagesBase ?? defaultAgentDirFor(options.env)
+  if (derivedAgentDir !== undefined) {
+    try {
+      push(join(resolvePortDataDir({ env: options.env, agentDir: derivedAgentDir }), "dori"))
+    } catch {
+      // The legacy candidate below still applies when the kernel resolver fails.
+    }
+    push(join(derivedAgentDir, "opencode-port", "dori"))
+  }
+  if (candidates.length === 0) {
+    push(join(canonicalAgentDir({}), "opencode-port", "dori"))
+  }
+  return candidates
+}
+
+/**
+ * Snapshot directories for the TUI lane surfaces. root is the first
+ * candidate root; each family directory resolves to the first candidate
+ * carrying that family directory on disk, falling back to root when none
+ * does. Readers handed roots re-resolve the per-family choice on every
+ * read, so data appearing under a new root after setup is picked up.
+ */
+export function resolveDoriSnapshotDirs(options: ResolveDoriSnapshotDirsOptions = {}): DoriSnapshotDirs {
+  const roots = resolveDoriSnapshotRoots(options)
+  const root = roots[0] ?? join(canonicalAgentDir({}), "opencode-port", "dori")
+  const familyDir = (family: string): string => firstExistingFamilyDir(roots, family) ?? join(root, family)
   return {
     root,
-    lanesDir: join(root, "lanes"),
-    backlogDir: join(root, "backlog"),
-    receiptsDir: join(root, "receipts"),
-    inboxDir: join(root, "inbox"),
+    roots,
+    candidates: roots,
+    lanesDir: familyDir("lanes"),
+    backlogDir: familyDir("backlog"),
+    receiptsDir: familyDir("receipts"),
+    inboxDir: familyDir("inbox"),
   }
 }
 
@@ -832,8 +990,12 @@ export interface DoriSnapshots {
   receipts: ReceiptSnapshot[]
 }
 
-/** Read every lane snapshot family under a dori root, tolerantly. */
-export function readDoriSnapshots(doriRoot: string): DoriSnapshots {
+/**
+ * Read every lane snapshot family under a dori root, tolerantly. With an
+ * ordered candidate root list each family resolves per-family (first root
+ * carrying that family directory wins).
+ */
+export function readDoriSnapshots(doriRoot: string | readonly string[]): DoriSnapshots {
   return {
     lanes: parseLaneSnapshots(doriRoot),
     backlog: parseBacklogSnapshots(doriRoot),

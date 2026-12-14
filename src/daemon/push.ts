@@ -7,7 +7,7 @@
 //
 // Secrecy rules enforced here:
 // - Subscription endpoint, keys.p256dh, and keys.auth are stored only in the
-//   0600 store file under the agent dir.
+//   0600 store file under the data dir (legacy reads under the agent dir).
 // - subscribe results carry { id, created } only. Route bodies carry { id }
 //   only. listRedacted carries { id, host, createdAt } only: host is the
 //   endpoint hostname, never the path, query, or full endpoint.
@@ -16,16 +16,20 @@
 //   of that subscription's endpoint and key material before they are kept.
 //
 // Store layout mirrors src/daemon/registry.ts and queue.ts conventions:
-// <agentDir>/dori/push/subscriptions.json holds a JSON array of records,
-// written atomically (tmp file, fsync, rename) through the kernel
-// atomicWriteJson helper with mode 0600. A missing file is an empty store;
-// a present but unreadable or malformed file throws
-// "push subscription store unreadable" instead of being silently dropped.
+// <dataDir>/dori/push/subscriptions.json (pushStorePath) holds a JSON array
+// of records, written atomically (tmp file, fsync, rename) through the
+// kernel atomicWriteJson helper with mode 0600. Reads fall back to the
+// legacy <agentDir>/dori/push/subscriptions.json (legacyPushStorePath) only
+// when the new file does not exist; writes only ever go to the new path.
+// A missing file in both places is an empty store; a present but unreadable
+// or malformed effective file throws "push subscription store unreadable"
+// instead of being silently dropped.
 
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { atomicWriteJson, DoriSdkError, readJsonSafe } from "../kernel/dori-helpers.ts"
+import { resolvePortDataDir } from "../kernel/paths.ts"
 
 /** Hex chars of sha256(endpoint) used as the subscription id (64 bits). */
 export const PUSH_SUBSCRIPTION_ID_LENGTH = 16
@@ -79,10 +83,23 @@ export interface PushRedactedSubscription {
 export interface PushStoreOptions {
   /** Epoch-millisecond clock for createdAt/lastSeenAt. Default Date.now. */
   now?: () => number
+  /**
+   * Canonical plugin dataDir for new writes: the store lands at
+   * pushStorePath(dataDir). Absent derives from env when env is threaded,
+   * else from the explicit agentDir (join(agentDir, "opencode-port")).
+   */
+  dataDir?: string
+  /** Threaded env for dataDir derivation; absent keeps the agentDir seam. */
+  env?: NodeJS.ProcessEnv
+  /** Threaded home for dataDir derivation when env is threaded. */
+  home?: string
 }
 
 export interface PushStore {
   readonly agentDir: string
+  /** Resolved canonical dataDir that owns new writes. */
+  readonly dataDir: string
+  /** New store path: pushStorePath(dataDir). */
   readonly path: string
   subscribe(input: PushSubscribeInput): PushSubscribeResult
   unsubscribe(id: string): boolean
@@ -105,8 +122,16 @@ export interface PushStorePort {
 // Store path and id
 // ---------------------------------------------------------------------------
 
-/** Subscription store file: <agentDir>/dori/push/subscriptions.json. */
-export function pushStorePath(agentDir: string): string {
+/** Subscription store file: <dataDir>/dori/push/subscriptions.json. */
+export function pushStorePath(dataDir: string): string {
+  return join(dataDir, "dori", "push", "subscriptions.json")
+}
+
+/**
+ * Legacy subscription store file: <agentDir>/dori/push/subscriptions.json.
+ * Read only as a fallback when the new pushStorePath file does not exist.
+ */
+export function legacyPushStorePath(agentDir: string): string {
   return join(agentDir, "dori", "push", "subscriptions.json")
 }
 
@@ -243,24 +268,52 @@ function parseStoredSubscription(raw: unknown): PushSubscription {
   }
 }
 
-/** Loads all subscriptions for an agent dir. Missing file gives []. */
-export function loadPushSubscriptions(agentDir: string): PushSubscription[] {
-  const dir = assertAgentDir(agentDir)
-  const path = pushStorePath(dir)
-  if (!existsSync(path)) return []
-  const raw = readJsonSafe<unknown>(path)
+/**
+ * Resolves the canonical dataDir for new writes. Explicit dataDir wins.
+ * Threaded env (or home) derives through resolvePortDataDir: the agent dir
+ * trio env keeps join(agentDir, "opencode-port"), unset trio uses the XDG
+ * data root. With neither threaded, the explicit agentDir seam is preserved
+ * as join(agentDir, "opencode-port") so direct tmp agent dir callers stay
+ * hermetic; route callers resolve their dataDir explicitly (see below).
+ */
+function resolvePushDataDir(agentDir: string, options: PushStoreOptions): string {
+  if (typeof options.dataDir === "string" && options.dataDir.trim() !== "") return options.dataDir
+  if (options.env !== undefined || options.home !== undefined) {
+    return resolvePortDataDir({ env: options.env ?? process.env, home: options.home, agentDir })
+  }
+  return join(agentDir, "opencode-port")
+}
+
+function loadResolvedPushSubscriptions(agentDir: string, dataDir: string): PushSubscription[] {
+  const path = pushStorePath(dataDir)
+  const legacyPath = legacyPushStorePath(agentDir)
+  const effectivePath = existsSync(path) ? path : existsSync(legacyPath) ? legacyPath : undefined
+  if (effectivePath === undefined) return []
+  const raw = readJsonSafe<unknown>(effectivePath)
   if (raw === undefined || !Array.isArray(raw)) throw unreadableError()
   return raw.map((entry) => parseStoredSubscription(entry))
 }
 
-function savePushSubscriptions(agentDir: string, subscriptions: PushSubscription[]): void {
-  atomicWriteJson(pushStorePath(agentDir), subscriptions.map(cloneSubscription), { mode: 0o600 })
+/**
+ * Loads all subscriptions for an agent dir. The new dataDir file wins when
+ * present; a legacy-only agentDir file is read as a fallback. Missing files
+ * in both places give [].
+ */
+export function loadPushSubscriptions(agentDir: string, options: PushStoreOptions = {}): PushSubscription[] {
+  const dir = assertAgentDir(agentDir)
+  return loadResolvedPushSubscriptions(dir, resolvePushDataDir(dir, options))
+}
+
+function savePushSubscriptions(dataDir: string, subscriptions: PushSubscription[]): void {
+  atomicWriteJson(pushStorePath(dataDir), subscriptions.map(cloneSubscription), { mode: 0o600 })
 }
 
 /**
- * Creates the push subscription store for one agent dir. subscribe upserts
- * by exact endpoint string: a repeat subscribe keeps the stable id and
- * createdAt, refreshes the keys and lastSeenAt, and reports created:false.
+ * Creates the push subscription store for one agent dir. Loads read the new
+ * dataDir file first and fall back to the legacy agentDir file; writes only
+ * go to the new dataDir file. subscribe upserts by exact endpoint string:
+ * a repeat subscribe keeps the stable id and createdAt, refreshes the keys
+ * and lastSeenAt, and reports created:false.
  */
 export function createPushStore(agentDir: string, options: PushStoreOptions = {}): PushStore {
   const dir = assertAgentDir(agentDir)
@@ -268,7 +321,8 @@ export function createPushStore(agentDir: string, options: PushStoreOptions = {}
     throw usageError("now must be a clock function", "Pass now as a () => number clock or omit it for Date.now.")
   }
   const nowFn: () => number = options.now ?? Date.now
-  const path = pushStorePath(dir)
+  const dataDir = resolvePushDataDir(dir, options)
+  const path = pushStorePath(dataDir)
   const stamp = (): string => {
     const value = nowFn()
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_DATE_MS) {
@@ -278,16 +332,17 @@ export function createPushStore(agentDir: string, options: PushStoreOptions = {}
   }
   return {
     agentDir: dir,
+    dataDir,
     path,
     subscribe(input: PushSubscribeInput): PushSubscribeResult {
       const parsed = parseSubscribeInput(input)
-      const subscriptions = loadPushSubscriptions(dir)
+      const subscriptions = loadResolvedPushSubscriptions(dir, dataDir)
       const at = stamp()
       const index = subscriptions.findIndex((record) => record.endpoint === parsed.endpoint)
       if (index >= 0) {
         const existing = subscriptions[index] as PushSubscription
         subscriptions[index] = { ...existing, keys: { ...parsed.keys }, lastSeenAt: at }
-        savePushSubscriptions(dir, subscriptions)
+        savePushSubscriptions(dataDir, subscriptions)
         return { id: existing.id, created: false }
       }
       const record: PushSubscription = {
@@ -298,27 +353,27 @@ export function createPushStore(agentDir: string, options: PushStoreOptions = {}
         lastSeenAt: at,
       }
       subscriptions.push(record)
-      savePushSubscriptions(dir, subscriptions)
+      savePushSubscriptions(dataDir, subscriptions)
       return { id: record.id, created: true }
     },
     unsubscribe(id: string): boolean {
       if (typeof id !== "string" || id === "") return false
-      const subscriptions = loadPushSubscriptions(dir)
+      const subscriptions = loadResolvedPushSubscriptions(dir, dataDir)
       const index = subscriptions.findIndex((record) => record.id === id)
       if (index < 0) return false
       subscriptions.splice(index, 1)
-      savePushSubscriptions(dir, subscriptions)
+      savePushSubscriptions(dataDir, subscriptions)
       return true
     },
     listRedacted(): PushRedactedSubscription[] {
-      return loadPushSubscriptions(dir).map((record) => ({
+      return loadResolvedPushSubscriptions(dir, dataDir).map((record) => ({
         id: record.id,
         host: hostnameOf(record.endpoint),
         createdAt: record.createdAt,
       }))
     },
     listSubscriptions(): PushSubscription[] {
-      return loadPushSubscriptions(dir).map(cloneSubscription)
+      return loadResolvedPushSubscriptions(dir, dataDir).map(cloneSubscription)
     },
   }
 }
@@ -338,8 +393,8 @@ export function unsubscribePush(agentDir: string, id: string, options: PushStore
 }
 
 /** Standalone redacted list against an agent dir. Never carries key material. */
-export function listRedactedPushSubscriptions(agentDir: string): PushRedactedSubscription[] {
-  return loadPushSubscriptions(agentDir).map((record) => ({
+export function listRedactedPushSubscriptions(agentDir: string, options: PushStoreOptions = {}): PushRedactedSubscription[] {
+  return loadPushSubscriptions(agentDir, options).map((record) => ({
     id: record.id,
     host: hostnameOf(record.endpoint),
     createdAt: record.createdAt,
@@ -614,6 +669,21 @@ export interface PushRouteDeps {
   /** Store override; defaults to createPushStore(agentDir) with deps.now. */
   store?: PushStore
   now?: () => number
+  /**
+   * Canonical plugin dataDir for the default store; new writes land at
+   * pushStorePath(dataDir). Absent derives via resolvePortDataDir from
+   * deps.env (or process.env when env is also absent) with the route
+   * agentDir as the explicit seam. The daemon integrator threads the
+   * daemon dataDir here when it owns one.
+   */
+  dataDir?: string
+  /** Threaded env used only when dataDir is absent. */
+  env?: NodeJS.ProcessEnv
+}
+
+function resolveRouteDataDir(agentDir: string, deps: PushRouteDeps | undefined): string {
+  if (typeof deps?.dataDir === "string" && deps.dataDir.trim() !== "") return deps.dataDir
+  return resolvePortDataDir({ env: deps?.env ?? process.env, agentDir })
 }
 
 export interface PushRouteResult {
@@ -666,8 +736,11 @@ function routeErrorMessage(error: unknown): string {
  * loopback guard, 1 MB body cap, and JSON parse before this call):
  *   const routed = handlePushRoute(path, method, agentDir, parsedBody)
  *   if (routed !== undefined) return jsonResponse(routed.body, routed.status)
- * Store path for the same agentDir: pushStorePath(agentDir), that is
- * <agentDir>/dori/push/subscriptions.json.
+ * With no deps, the default store derives its dataDir inside this module
+ * via resolvePortDataDir({ env: process.env, agentDir }): new writes land
+ * at pushStorePath(dataDir), and reads fall back to the legacy
+ * legacyPushStorePath(agentDir) file when the new file is absent. Pass
+ * deps.dataDir to pin the daemon dataDir explicitly.
  */
 export function handlePushRoute(
   path: string,
@@ -681,7 +754,11 @@ export function handlePushRoute(
   const normalizedMethod = typeof method === "string" ? method.toUpperCase() : ""
   try {
     const store =
-      deps?.store ?? createPushStore(agentDir, deps?.now !== undefined ? { now: deps.now } : {})
+      deps?.store ??
+      createPushStore(agentDir, {
+        ...(deps?.now !== undefined ? { now: deps.now } : {}),
+        dataDir: resolveRouteDataDir(agentDir, deps),
+      })
     if (normalizedPath === "/push/subscribe") {
       if (normalizedMethod === "POST") {
         const input = parseSubscribeInput(body)

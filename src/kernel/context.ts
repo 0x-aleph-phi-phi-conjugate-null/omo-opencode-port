@@ -11,6 +11,7 @@ export interface ComposerDeps {
   durableConfig?: Record<string, unknown>
   disabledFeatures?: Set<string>
   env?: NodeJS.ProcessEnv
+  dataDir?: string
   logger?: (msg: string, meta?: Record<string, unknown>) => void
   promptGate?: PromptGate
   services?: Map<string, unknown>
@@ -38,6 +39,7 @@ export function createFeatureContext(deps: ComposerDeps): ComposedContext {
     directory: deps.directory,
     worktree: deps.worktree,
     env: deps.env,
+    dataDir: deps.dataDir,
   })
   const log = deps.logger ?? ((msg: string, meta?: Record<string, unknown>) => {
     void msg; void meta

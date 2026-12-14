@@ -64,8 +64,19 @@ export function resolveSyncStatePath(deps: Pick<SyncCeremonyDeps, "syncStateDir"
   if (deps.syncStateDir !== undefined && deps.syncStateDir !== "") {
     return join(deps.syncStateDir, "sync-state.json")
   }
+  // Explicit homeDir wins over env: strip HOME and the agent dir trio so
+  // the canonicalAgentDir home parameter decides.
   const agentDir = deps.homeDir
-    ? canonicalAgentDir({ ...process.env, OMO_CODING_AGENT_DIR: join(deps.homeDir, ".omo", "agent") })
+    ? canonicalAgentDir(
+        {
+          ...process.env,
+          HOME: undefined,
+          OMO_CODING_AGENT_DIR: undefined,
+          SENPI_CODING_AGENT_DIR: undefined,
+          PI_CODING_AGENT_DIR: undefined,
+        },
+        deps.homeDir,
+      )
     : canonicalAgentDir()
   return join(agentDir, "sync-state.json")
 }

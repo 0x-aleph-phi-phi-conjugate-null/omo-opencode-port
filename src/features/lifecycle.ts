@@ -2,9 +2,10 @@ import { spawnSync } from "node:child_process"
 import { accessSync, existsSync, readFileSync, readdirSync, statSync, type Dirent } from "node:fs"
 import { X_OK } from "node:constants"
 import { homedir } from "node:os"
-import { delimiter, dirname, join } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defineFeature, type MicroFeature } from "../kernel/micro-feature.ts"
+import { resolveOpencodeRoots } from "../kernel/paths.ts"
 import { LocalEngineLocator } from "./computer-use.ts"
 import { SKILL_NAMES } from "./skills-runtime.ts"
 
@@ -46,6 +47,8 @@ export interface DoctorDeps {
   configValid: boolean
   credentialStoreAvailable?: boolean
   configNote?: string
+  /** Effective durable config source file when a probe found a contributing one. */
+  configSource?: string
   which?: DoctorWhichFn
   binaryVersion?: DoctorVersionFn
   env?: NodeJS.ProcessEnv
@@ -65,7 +68,7 @@ export const CHECKS: DoctorCheck[] = [
     run: (d) =>
       d.configValid
         ? { id: "config-valid", status: "pass" as const, detail: d.configNote ?? "configuration is valid" }
-        : { id: "config-valid", status: "fail" as const, detail: "configuration is invalid" },
+        : { id: "config-valid", status: "fail" as const, detail: d.configNote ?? "configuration is invalid" },
   },
   {
     id: "credential-store",
@@ -262,6 +265,7 @@ export interface ComputeDefaultDoctorDepsOptions {
   skillsRoot?: string
   homeDir?: string
   configPath?: string
+  cwd?: string
   env?: NodeJS.ProcessEnv
   censusNames?: string[]
   engineCandidatePaths?: readonly string[]
@@ -346,19 +350,146 @@ function dropTrailingCommas(text: string): string {
   return out
 }
 
-function probeDurableConfig(configPath: string | undefined, homeDir: string): { valid: boolean; note?: string } {
-  const candidates = configPath ? [configPath] : [join(homeDir, ".omo", "omo.jsonc"), join(homeDir, ".omo", "omo.json")]
-  const found = candidates.find((candidate) => isFileAt(candidate))
-  if (!found) return { valid: true, note: "no durable config found; defaults are valid" }
-  let text: string
-  try { text = readFileSync(found, "utf8") } catch { return { valid: false } }
-  if (text.trim() === "") return { valid: true, note: "durable config is empty; defaults are valid" }
+// Port feature sections that belong under the "opencode" block when they
+// appear in an opencode config document.
+const PORT_SECTION_TOP_LEVEL_KEYS: readonly string[] = ["dori-messenger", "messenger", "fallback", "openclaw", "teams", "kibitzer", "monitor"]
+
+function nonEmptyEnvValue(value: string | undefined): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined
+}
+
+function parseConfigRecord(text: string): Record<string, unknown> | undefined {
   try {
     const parsed: unknown = JSON.parse(dropTrailingCommas(stripJsoncComments(text)))
-    return isRecord(parsed) ? { valid: true } : { valid: false }
+    return isRecord(parsed) ? parsed : undefined
   } catch {
-    return { valid: false }
+    return undefined
   }
+}
+
+function opencodeBlockOf(doc: Record<string, unknown>): Record<string, unknown> | undefined {
+  let block: Record<string, unknown> | undefined
+  for (const key of ["opencode", "[opencode]"]) {
+    const value = doc[key]
+    if (!isRecord(value)) continue
+    block = block === undefined ? { ...value } : { ...block, ...value }
+  }
+  return block !== undefined && Object.keys(block).length > 0 ? block : undefined
+}
+
+function misplacedPortSectionKeys(doc: Record<string, unknown>): string[] {
+  return PORT_SECTION_TOP_LEVEL_KEYS.filter((key) => key in doc)
+}
+
+function ancestorDirsLeafToRoot(cwd: string, homeDir: string): string[] {
+  const boundaries = new Set([resolve(homeDir), resolve(homedir())])
+  const out: string[] = []
+  let current = resolve(cwd)
+  for (let depth = 0; depth < 256; depth += 1) {
+    if (boundaries.has(current)) break
+    out.push(current)
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return out
+}
+
+interface DurableProbeCandidate {
+  path: string
+  kind: "content" | "opencode"
+  text?: string
+}
+
+// OpenCode locations only: the effective source is the first contributing
+// file in precedence order (OPENCODE_CONFIG_CONTENT, then project
+// opencode, then global opencode). A file only contributes when it
+// carries a non-empty "opencode" or "[opencode]" block. Omo files are not
+// probed: after the first-load transplant the global opencode file carries
+// the block, and a lone omo file counts as no durable source. Port
+// sections placed at the top level of an opencode document never fold,
+// so they surface as a hint instead.
+function probeDurableConfig(
+  configPath: string | undefined,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): { valid: boolean; note?: string; source?: string } {
+  const hintSuffix = (foundIn: string): string => `; move port sections under the "opencode" block (found in ${foundIn})`
+  if (configPath !== undefined) {
+    if (!isFileAt(configPath)) return { valid: true, note: "no durable config found; defaults are valid" }
+    let text: string
+    try { text = readFileSync(configPath, "utf8") } catch { return { valid: false, source: configPath, note: `configuration is invalid (source: ${configPath})` } }
+    if (text.trim() === "") return { valid: true, source: configPath, note: `durable config is empty; defaults are valid (source: ${configPath})` }
+    const parsed = parseConfigRecord(text)
+    if (parsed === undefined) return { valid: false, source: configPath, note: `configuration is invalid (source: ${configPath})` }
+    const isOpencodeFile = configPath.endsWith("opencode.json") || configPath.endsWith("opencode.jsonc")
+    const hint = isOpencodeFile && misplacedPortSectionKeys(parsed).length > 0 ? hintSuffix(configPath) : ""
+    return { valid: true, source: configPath, note: `configuration is valid (source: ${configPath})${hint}` }
+  }
+  const roots = resolveOpencodeRoots(env, homeDir)
+  const ancestors = ancestorDirsLeafToRoot(cwd, homeDir)
+  const projectDisabled =
+    nonEmptyEnvValue(env.OPENCODE_DISABLE_PROJECT_CONFIG) !== undefined ||
+    nonEmptyEnvValue(env.OPENCODE_CONFIG_PROJECT_DISABLE) !== undefined
+  const opencodeCandidates: DurableProbeCandidate[] = []
+  if (!projectDisabled) {
+    for (const dir of ancestors) {
+      const dotDir = join(dir, ".opencode")
+      if (resolve(dotDir) === resolve(roots.config)) continue
+      for (const name of ["opencode.jsonc", "opencode.json"]) opencodeCandidates.push({ path: join(dotDir, name), kind: "opencode" })
+    }
+    for (const dir of ancestors) {
+      if (resolve(dir) === resolve(roots.config)) continue
+      for (const name of ["opencode.jsonc", "opencode.json"]) opencodeCandidates.push({ path: join(dir, name), kind: "opencode" })
+    }
+  }
+  for (const name of ["opencode.jsonc", "opencode.json"]) opencodeCandidates.push({ path: join(roots.config, name), kind: "opencode" })
+  const content = nonEmptyEnvValue(env.OPENCODE_CONFIG_CONTENT)
+  const candidates: DurableProbeCandidate[] = [
+    ...(content !== undefined ? [{ path: "OPENCODE_CONFIG_CONTENT", kind: "content" as const, text: content }] : []),
+    ...opencodeCandidates,
+  ]
+  let hintPath: string | undefined
+  for (const candidate of opencodeCandidates) {
+    if (!isFileAt(candidate.path)) continue
+    let candidateText: string
+    try { candidateText = readFileSync(candidate.path, "utf8") } catch { continue }
+    if (candidateText.trim() === "") continue
+    const doc = parseConfigRecord(candidateText)
+    if (doc !== undefined && misplacedPortSectionKeys(doc).length > 0) {
+      hintPath = candidate.path
+      break
+    }
+  }
+  for (const candidate of candidates) {
+    let text: string
+    if (candidate.text !== undefined) {
+      text = candidate.text
+    } else {
+      if (!isFileAt(candidate.path)) continue
+      try { text = readFileSync(candidate.path, "utf8") } catch { return { valid: false, source: candidate.path, note: `configuration is invalid (source: ${candidate.path})` } }
+    }
+    if (text.trim() === "") {
+      return {
+        valid: true,
+        source: candidate.path,
+        note: `durable config is empty; defaults are valid (source: ${candidate.path})${hintPath !== undefined ? hintSuffix(hintPath) : ""}`,
+      }
+    }
+    const doc = parseConfigRecord(text)
+    if (doc === undefined) return { valid: false, source: candidate.path, note: `configuration is invalid (source: ${candidate.path})` }
+    if (opencodeBlockOf(doc) === undefined) continue
+    return {
+      valid: true,
+      source: candidate.path,
+      note: `configuration is valid (source: ${candidate.path})${hintPath !== undefined ? hintSuffix(hintPath) : ""}`,
+    }
+  }
+  if (hintPath !== undefined) {
+    return { valid: true, source: hintPath, note: `configuration is valid (source: ${hintPath})${hintSuffix(hintPath)}` }
+  }
+  return { valid: true, note: "no durable config found; defaults are valid" }
 }
 
 function probeEngineAvailable(options: ComputeDefaultDoctorDepsOptions): boolean {
@@ -383,15 +514,20 @@ export function computeDefaultDoctorDeps(options: ComputeDefaultDoctorDepsOption
   const packageRoot = options.packageRoot ?? options.root ?? PACKAGE_ROOT
   const assetsDir = options.assetsDir ?? options.assetsRoot ?? join(packageRoot, "assets")
   const skillsDir = options.skillsDir ?? options.skillsRoot ?? join(assetsDir, "skills")
-  const homeDir = options.homeDir ?? homedir()
   const env = options.env ?? process.env
-  const config = probeDurableConfig(options.configPath, homeDir)
+  const homeDir = options.homeDir ?? nonEmptyEnvValue(env.HOME) ?? homedir()
+  let cwd = options.cwd
+  if (cwd === undefined) {
+    try { cwd = process.cwd() } catch { cwd = homeDir }
+  }
+  const config = probeDurableConfig(options.configPath, homeDir, env, cwd)
   return {
     censusNames: options.censusNames ?? [],
     skillsStaged: countStagedSkills(skillsDir) >= EXPECTED_STAGED_SKILL_COUNT,
     engineAvailable: probeEngineAvailable({ ...options, homeDir, env }),
     configValid: config.valid,
     ...(config.note ? { configNote: config.note } : {}),
+    ...(config.source ? { configSource: config.source } : {}),
     credentialStoreAvailable: false,
     which: options.which ?? createPathWhich(env),
     binaryVersion: options.binaryVersion ?? defaultBinaryVersion,
@@ -464,6 +600,7 @@ function doctorDepsFrom(value: unknown): Partial<DoctorDeps> {
   if (typeof value["engineAvailable"] === "boolean") out.engineAvailable = value["engineAvailable"]
   if (typeof value["configValid"] === "boolean") out.configValid = value["configValid"]
   if (typeof value["configNote"] === "string") out.configNote = value["configNote"]
+  if (typeof value["configSource"] === "string") out.configSource = value["configSource"]
   if (typeof value["which"] === "function") out.which = value["which"] as DoctorWhichFn
   if (typeof value["binaryVersion"] === "function") out.binaryVersion = value["binaryVersion"] as DoctorVersionFn
   if (isRecord(value["env"])) {

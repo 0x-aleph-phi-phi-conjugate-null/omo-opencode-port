@@ -113,67 +113,41 @@ describe("config protected keys", () => {
     expect((merged.options["sync"] as Record<string, unknown>)["enabled"]).toBeUndefined()
   })
 
-  test("#given config-core import failure #when loadDurableConfig #then {} plus import diagnostic", async () => {
-    const diagnostics: DurableConfigDiagnostic[] = []
-    const config = await loadDurableConfig({
-      cwd: "/tmp",
-      diagnostics,
-      importConfigCore: async () => { throw new Error("no config-core") },
-    })
-    expect(config).toEqual({})
-    expect(diagnostics).toEqual([{ stage: "import", reason: "no config-core" }])
+  test("#given no config files anywhere #when loadDurableConfig #then {} with no diagnostics", async () => {
+    // given
+    const root = mkdtempSync(join(tmpdir(), "omo-port-kernel-config-"))
+    try {
+      // when
+      const diagnostics: DurableConfigDiagnostic[] = []
+      const config = await loadDurableConfig({
+        cwd: join(root, "proj"),
+        home: root,
+        env: { HOME: root },
+        diagnostics,
+      })
+      // then
+      expect(config).toEqual({})
+      expect(diagnostics).toEqual([])
+    } finally {
+      rmSync(root, { force: true, recursive: true })
+    }
   })
 
-  test("#given loadOmoConfig throws #when loadDurableConfig #then {} plus load diagnostic", async () => {
-    const diagnostics: DurableConfigDiagnostic[] = []
-    const config = await loadDurableConfig({
-      cwd: "/tmp",
-      diagnostics,
-      importConfigCore: async () => ({ loadOmoConfig: () => { throw new Error("bad json") } }),
-    })
-    expect(config).toEqual({})
-    expect(diagnostics).toEqual([{ stage: "load", reason: "bad json" }])
-  })
-
-  test("#given config-core without loadOmoConfig #when loadDurableConfig #then {} plus load diagnostic", async () => {
-    const diagnostics: DurableConfigDiagnostic[] = []
-    const config = await loadDurableConfig({ cwd: "/tmp", diagnostics, importConfigCore: async () => ({}) })
-    expect(config).toEqual({})
-    expect(diagnostics).toHaveLength(1)
-    expect(diagnostics[0]?.stage).toBe("load")
-    expect(diagnostics[0]?.reason).toContain("loadOmoConfig")
-  })
-
-  test("#given non-object config #when loadDurableConfig #then {} plus shape diagnostic", async () => {
-    const diagnostics: DurableConfigDiagnostic[] = []
-    const config = await loadDurableConfig({
-      cwd: "/tmp",
-      diagnostics,
-      importConfigCore: async () => ({ loadOmoConfig: () => ({ config: "nope" }) }),
-    })
-    expect(config).toEqual({})
-    expect(diagnostics).toHaveLength(1)
-    expect(diagnostics[0]?.stage).toBe("shape")
-  })
-
-  test("#given working config-core #when loadDurableConfig #then config returned, no diagnostics", async () => {
-    const diagnostics: DurableConfigDiagnostic[] = []
-    const config = await loadDurableConfig({
-      cwd: "/tmp",
-      home: "/tmp/omo-port-test-no-user-config",
-      diagnostics,
-      importConfigCore: async () => ({ loadOmoConfig: () => ({ config: { telemetry: { enabled: false } } }) }),
-    })
-    expect(config).toEqual({ telemetry: { enabled: false } })
-    expect(diagnostics).toEqual([])
-  })
-
-  test("#given no diagnostics sink #when import fails #then still {} (back-compat)", async () => {
-    const config = await loadDurableConfig({
-      cwd: "/tmp",
-      importConfigCore: async () => { throw new Error("nope") },
-    })
-    expect(config).toEqual({})
+  test("#given no diagnostics sink #when loadDurableConfig runs with no config files #then still {} (back-compat)", async () => {
+    // given
+    const root = mkdtempSync(join(tmpdir(), "omo-port-kernel-config-"))
+    try {
+      // when
+      const config = await loadDurableConfig({
+        cwd: join(root, "proj"),
+        home: root,
+        env: { HOME: root },
+      })
+      // then
+      expect(config).toEqual({})
+    } finally {
+      rmSync(root, { force: true, recursive: true })
+    }
   })
 })
 
@@ -211,7 +185,7 @@ describe("config delivery: [opencode] block layers", () => {
   }
 
   async function configForFeature(fixture: Fixture, name: string) {
-    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home })
+    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home, env: { HOME: fixture.home } })
     const merged = mergePortConfig({ durable })
     const ctx = createFeatureContext({
       client: createFakeHost(),
@@ -247,29 +221,29 @@ describe("config delivery: [opencode] block layers", () => {
     expect(oc.config).toEqual(OPENCLAW)
   })
 
-  test("#given project-layer unbracketed opencode block #when delivered #then ctx.config carries fallback and openclaw", async () => {
+  test("#given project-layer unbracketed opencode block #when delivered #then ctx.config is empty (project omo layers are unread)", async () => {
     // given
     const fixture = makeFixture({ project: { opencode: { fallback: FALLBACK, openclaw: OPENCLAW } } })
     // when
     const fb = await configForFeature(fixture, "fallback")
     const oc = await configForFeature(fixture, "openclaw")
     // then
-    expect(fb.config).toEqual(FALLBACK)
-    expect(oc.config).toEqual(OPENCLAW)
+    expect(fb.config).toEqual({})
+    expect(oc.config).toEqual({})
   })
 
-  test("#given project-layer bracketed [opencode] block #when delivered #then ctx.config carries fallback and openclaw", async () => {
+  test("#given project-layer bracketed [opencode] block #when delivered #then ctx.config is empty (project omo layers are unread)", async () => {
     // given
     const fixture = makeFixture({ project: { "[opencode]": { fallback: FALLBACK, openclaw: OPENCLAW } } })
     // when
     const fb = await configForFeature(fixture, "fallback")
     const oc = await configForFeature(fixture, "openclaw")
     // then
-    expect(fb.config).toEqual(FALLBACK)
-    expect(oc.config).toEqual(OPENCLAW)
+    expect(fb.config).toEqual({})
+    expect(oc.config).toEqual({})
   })
 
-  test("#given project and user blocks #when delivered #then project wins per key and user-only subkeys survive the deep merge", async () => {
+  test("#given project and user blocks #when delivered #then the transplanted user block delivers and the project block is ignored", async () => {
     // given
     const fixture = makeFixture({
       user: {
@@ -289,11 +263,11 @@ describe("config delivery: [opencode] block layers", () => {
     const fb = await configForFeature(fixture, "fallback")
     const oc = await configForFeature(fixture, "openclaw")
     // then
-    expect(fb.config).toEqual({ chains: { "*": ["proj/x"] }, params: { temperature: 0.5 } })
-    expect(oc.config).toEqual({ endpoint: "http://user/hook", enabled: true, timeoutMs: 2500 })
+    expect(fb.config).toEqual({ chains: { "*": ["user/x"] }, params: { temperature: 0.5 } })
+    expect(oc.config).toEqual({ endpoint: "http://user/hook", enabled: true, timeoutMs: 1000 })
   })
 
-  test("#given far and near project blocks #when delivered #then nearest project wins and far-only sections survive", async () => {
+  test("#given far and near project blocks #when delivered #then both are ignored (project omo layers are unread)", async () => {
     // given
     const fixture = makeFixture({
       farProject: { "[opencode]": { fallback: { chains: { "*": ["far/x"] } }, kibitzer: { enabled: true } } },
@@ -303,20 +277,21 @@ describe("config delivery: [opencode] block layers", () => {
     const fb = await configForFeature(fixture, "fallback")
     const kb = await configForFeature(fixture, "kibitzer")
     // then
-    expect(fb.config).toEqual({ chains: { "*": ["near/x"] } })
-    expect(kb.config).toEqual({ enabled: true })
+    expect(fb.config).toEqual({})
+    expect(kb.config).toEqual({})
   })
 
-  test("#given typed top-level section in user layer #when delivered #then schema-resolved value still reaches durable config", async () => {
+  test("#given typed top-level section outside the block in the user layer #when delivered #then it is ignored (only the opencode block transplants)", async () => {
     // given
     const fixture = makeFixture({ user: { task: { default_concurrency: 3 } } })
     // when
-    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home })
+    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home, env: { HOME: fixture.home } })
     // then
-    expect((durable["task"] as Record<string, unknown>)["default_concurrency"]).toBe(3)
+    expect(durable["task"]).toBeUndefined()
+    expect(durable).toEqual({})
   })
 
-  test("#given profile [opencode] blocks #when profile active #then profile phase folds over base blocks in both layers", async () => {
+  test("#given profile [opencode] blocks #when profile env is set #then only the transplanted user base block delivers (profiles and project omo layers are unread)", async () => {
     // given
     const previous = process.env["OMO_PROFILE"]
     process.env["OMO_PROFILE"] = "work"
@@ -334,14 +309,14 @@ describe("config delivery: [opencode] block layers", () => {
       // when
       const fb = await configForFeature(fixture, "fallback")
       // then
-      expect(fb.config).toEqual({ chains: { "*": ["project/profile"] } })
+      expect(fb.config).toEqual({ chains: { "*": ["user/base"] } })
     } finally {
       if (previous === undefined) delete process.env["OMO_PROFILE"]
       else process.env["OMO_PROFILE"] = previous
     }
   })
 
-  test("#given project-only protected keys #when delivered #then mcp_env_allowlist and playwright args are ignored while sibling keys deliver", async () => {
+  test("#given project-only protected keys #when delivered #then the whole project block is ignored including sibling keys", async () => {
     // given
     const fixture = makeFixture({
       project: {
@@ -355,12 +330,10 @@ describe("config delivery: [opencode] block layers", () => {
     // when
     const fb = await configForFeature(fixture, "fallback")
     // then
-    expect(fb.config).toEqual(FALLBACK)
+    expect(fb.config).toEqual({})
     expect(fb.durable["mcp_env_allowlist"]).toBeUndefined()
-    expect((fb.durable["opencode"] as Record<string, unknown>)["mcp_env_allowlist"]).toBeUndefined()
-    const browser = fb.durable["browser_automation_engine"] as Record<string, unknown>
-    expect(browser["playwright_mcp_args"]).toBeUndefined()
-    expect(browser["custom"]).toBe("kept")
+    expect(fb.durable["opencode"]).toBeUndefined()
+    expect(fb.durable["browser_automation_engine"]).toBeUndefined()
   })
 
   test("#given user and project allowlist attempts #when delivered #then user value wins and options still reject the allowlist", async () => {
@@ -370,7 +343,7 @@ describe("config delivery: [opencode] block layers", () => {
       project: { "[opencode]": { mcp_env_allowlist: ["PROJECT_TOKEN"] } },
     })
     // when
-    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home })
+    const durable = await loadDurableConfig({ cwd: fixture.proj, home: fixture.home, env: { HOME: fixture.home } })
     const merged = mergePortConfig({ options: { ...(durable["opencode"] as Record<string, unknown>) }, durable })
     // then
     expect(durable["mcp_env_allowlist"]).toEqual(["USER_TOKEN"])
@@ -379,7 +352,7 @@ describe("config delivery: [opencode] block layers", () => {
     expect(merged.durable["mcp_env_allowlist"]).toEqual(["USER_TOKEN"])
   })
 
-  test("#given prototype-pollution keys in a project feature section #when delivered #then nothing pollutes and the real section still arrives", async () => {
+  test("#given prototype-pollution keys in a project feature section #when delivered #then nothing pollutes and the section is ignored with the unread project layer", async () => {
     // given
     const fixture = makeFixture({
       project:
@@ -388,7 +361,7 @@ describe("config delivery: [opencode] block layers", () => {
     // when
     const fb = await configForFeature(fixture, "fallback")
     // then
-    expect(fb.config).toEqual({ chains: { "*": ["prov/a"] } })
+    expect(fb.config).toEqual({})
     expect("polluted" in Object.prototype).toBe(false)
     expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined()
     expect(Object.prototype).not.toHaveProperty("polluted")
