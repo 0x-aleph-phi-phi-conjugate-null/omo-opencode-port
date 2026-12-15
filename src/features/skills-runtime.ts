@@ -1,7 +1,9 @@
-import { closeSync, existsSync, openSync, readSync } from "node:fs"
-import { basename, join } from "node:path"
+import { createHash } from "node:crypto"
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync } from "node:fs"
+import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defineFeature, type MicroFeature, type Registration } from "../kernel/micro-feature.ts"
+import { resolveOpencodeRoots } from "../kernel/paths.ts"
 
 // Staged skills manifest for the port package. Resolution prefers an injected
 // root, then the staged copy under the package assets tree, then the
@@ -57,6 +59,9 @@ export interface SkillsRuntimeDeps {
   skillsRoot?: string
   stagedRoot?: string
   sharedSkillsRoot?: string
+  // Host config skills root (<configRoot>/skills). Defaults to
+  // join(resolveOpencodeRoots().config, "skills"); tests inject a tmpdir.
+  configSkillsRoot?: string
 }
 
 export interface StagedSkillEntry {
@@ -86,6 +91,8 @@ export interface SkillsRuntimeRegistration extends Registration {
   skillsComplete: boolean
   missingSkills: string[]
   incompleteSkills: IncompleteSkill[]
+  materializedFiles: number
+  materializeFailures: string[]
 }
 
 const FEATURES_DIR = fileURLToPath(new URL(".", import.meta.url))
@@ -105,6 +112,7 @@ interface Roots {
   injected?: string
   stagedRoot: string
   sharedRoot: string
+  configSkillsRoot: string
 }
 
 function rootsFromDeps(deps?: SkillsRuntimeDeps): Roots {
@@ -112,6 +120,7 @@ function rootsFromDeps(deps?: SkillsRuntimeDeps): Roots {
     injected: deps?.skillsRoot,
     stagedRoot: deps?.stagedRoot ?? DEFAULT_STAGED_ROOT,
     sharedRoot: deps?.sharedSkillsRoot ?? DEFAULT_REPO_SKILLS_ROOT,
+    configSkillsRoot: deps?.configSkillsRoot ?? join(resolveOpencodeRoots().config, "skills"),
   }
 }
 
@@ -245,6 +254,78 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
 }
 
+// Skill subtrees materialized into the host config skills dir. Same
+// exclusions as script/build-assets.ts staging: .git, node_modules,
+// tests/ and test/ dirs, and *.test.* / *.spec.* files, at any depth,
+// never carry over (test material is not a runtime reference).
+const MATERIALIZE_EXCLUDED_DIRS = new Set([".git", "node_modules", "tests", "test"])
+const MATERIALIZE_EXCLUDED_FILE_RE = /\.(test|spec)\.[^.]+$/
+
+function collectSkillTreeFiles(root: string): string[] {
+  const out: string[] = []
+  const walk = (dir: string, prefix: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        if (!MATERIALIZE_EXCLUDED_DIRS.has(entry.name)) walk(join(dir, entry.name), rel)
+      } else if (entry.isFile() && !MATERIALIZE_EXCLUDED_FILE_RE.test(entry.name)) {
+        out.push(rel)
+      }
+    }
+  }
+  walk(root, "")
+  return out
+}
+
+function sha256OfFile(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex")
+}
+
+interface MaterializeResult {
+  copied: number
+  failures: string[]
+}
+
+// Sync each registered skill's subtree (minus the root SKILL.md, which the
+// host manages in its own config skills dir) into
+// <configSkillsRoot>/<name>/. Only missing or hash-differing files are
+// copied; dest files are never deleted. A skill whose dest dir is its
+// resolved source dir is already materialized and skipped entirely.
+// Failures are collected, never thrown: a broken host dir must not break
+// plugin init.
+function materializeSkillTrees(entries: readonly RegisteredSkillEntry[], configSkillsRoot: string): MaterializeResult {
+  let copied = 0
+  const failures: string[] = []
+  for (const entry of entries) {
+    if (!entry.dir || !isSafeSkillName(entry.name)) continue
+    const sourceDir = entry.dir
+    const destDir = join(configSkillsRoot, entry.name)
+    if (resolve(destDir) === resolve(sourceDir)) continue
+    let files: string[]
+    try {
+      files = collectSkillTreeFiles(sourceDir)
+    } catch (err) {
+      failures.push(`${entry.name}: cannot list source tree at ${sourceDir}: ${err instanceof Error ? err.message : String(err)}`)
+      continue
+    }
+    for (const rel of files) {
+      if (rel === "SKILL.md") continue
+      const source = join(sourceDir, ...rel.split("/"))
+      const dest = join(destDir, ...rel.split("/"))
+      try {
+        if (existsSync(dest) && sha256OfFile(dest) === sha256OfFile(source)) continue
+        mkdirSync(dirname(dest), { recursive: true })
+        copyFileSync(source, dest)
+        copied++
+      } catch (err) {
+        failures.push(`${entry.name}/${rel}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  }
+  return { copied, failures }
+}
+
 export function createSkillsRuntimeFeature(deps?: SkillsRuntimeDeps): MicroFeature {
   const roots = rootsFromDeps(deps)
   return defineFeature({
@@ -263,11 +344,26 @@ export function createSkillsRuntimeFeature(deps?: SkillsRuntimeDeps): MicroFeatu
           incompleteSkills: summary.incompleteSkills,
         })
       }
+      const materialized = materializeSkillTrees(entries, roots.configSkillsRoot)
+      if (materialized.failures.length > 0) {
+        ctx.log(`[skills-runtime] skill subtree materialization failures: ${materialized.failures.join("; ")}`, {
+          materializedFiles: materialized.copied,
+          materializeFailures: materialized.failures,
+          configSkillsRoot: roots.configSkillsRoot,
+        })
+      } else if (materialized.copied > 0) {
+        ctx.log(`[skills-runtime] materialized ${materialized.copied} skill subtree file(s) into ${roots.configSkillsRoot}`, {
+          materializedFiles: materialized.copied,
+          configSkillsRoot: roots.configSkillsRoot,
+        })
+      }
       const registration: SkillsRuntimeRegistration = {
         skills,
         skillsComplete: summary.skillsComplete,
         missingSkills: summary.missingSkills,
         incompleteSkills: summary.incompleteSkills,
+        materializedFiles: materialized.copied,
+        materializeFailures: materialized.failures,
         hooks: [
           {
             slot: "contributions",

@@ -48,15 +48,54 @@ const expectedTools = ["account_profiles", "account_status", "backlog_add", "bac
 const actualTools = Object.keys(hooks.tool ?? {}).sort()
 check("B composed tools == 158 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
 
-// --- C. Skills: 31 staged (20 shared + 7 senpi byte-identical to their
-// sources, plus the own-source dori-mode and doriterm trio skills). Those
-// staged files ARE their sources (assets/skills/<name>/SKILL.md), so byte
-// equality would be self-comparison; instead this asserts the staged files
-// exist and the registry census claims them (via skills-runtime SKILL_NAMES).
+// --- C. Skills: 31 staged (20 shared + 7 senpi + own-source dori-mode and
+// doriterm trio). Staging copies FULL source trees (root files +
+// references/ + scripts/ + any subdir; .git/node_modules/tests/test dirs
+// and *.test.* / *.spec.* files excluded at any depth, mirroring
+// script/build-assets.ts), because
+// SKILL.md bodies read those relative files at runtime. The SKILL.md-only
+// byte checks below stay, plus a full-tree check per skill: expected file
+// list derived from the source tree under the same exclusions, sha256
+// compared per file, a missing staged file FAILs, and a staged file with
+// no source counterpart (orphan) FAILs. Own-source skills ARE their staged
+// files, so byte equality would be self-comparison; instead this asserts
+// the staged tree exists (SKILL.md present) and the registry census claims
+// them (via skills-runtime SKILL_NAMES).
 const sharedSkills = ["ast-grep", "browser", "coding-agent-sessions", "data-scientist", "debugging", "eval-integrity", "frontend", "git", "github", "init-deep", "lsp-setup", "programming", "refactor", "remove-ai-slops", "review-work", "ultimate-browsing", "ulw-execute", "ulw-plan", "ulw-research", "visual-qa"]
 const senpiSkills = ["visualize", "give-me-tips", "onboarding", "ultrawork", "ulw-loop", "mass-ulw", "hyperplan"]
 const ownSkills = ["dori-mode", "doriterm", "doriterm-setup", "doriterm-ultimate"]
+const SKILL_TREE_EXCLUDED = new Set([".git", "node_modules", "tests", "test"])
+const SKILL_TREE_EXCLUDED_FILE_RE = /\.(test|spec)\.[^.]+$/
+function collectSkillTree(root: string, excluded: boolean): string[] {
+  const out: string[] = []
+  const walk = (dir: string, prefix: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        if (!excluded || !SKILL_TREE_EXCLUDED.has(entry.name)) walk(join(dir, entry.name), rel)
+      } else if (entry.isFile() && (!excluded || !SKILL_TREE_EXCLUDED_FILE_RE.test(entry.name))) out.push(rel)
+    }
+  }
+  if (existsSync(root)) walk(root, "")
+  return out
+}
 let skillsOk = true
+let skillTreeFiles = 0
+function checkSkillTree(name: string, sourceDir: string): void {
+  const stagedDir = join(PKG, "assets/skills", name)
+  const expected = collectSkillTree(sourceDir, true)
+  const expectedSet = new Set(expected)
+  for (const rel of expected) {
+    skillTreeFiles++
+    const staged = join(stagedDir, ...rel.split("/"))
+    const source = join(sourceDir, ...rel.split("/"))
+    if (!existsSync(staged)) { skillsOk = false; console.log(`  skill tree missing staged file: ${name}/${rel}`); continue }
+    if (sha(staged) !== sha(source)) { skillsOk = false; console.log(`  skill tree mismatch: ${name}/${rel}`) }
+  }
+  for (const rel of collectSkillTree(stagedDir, false)) {
+    if (!expectedSet.has(rel)) { skillsOk = false; console.log(`  skill tree staged orphan: ${name}/${rel}`) }
+  }
+}
 for (const n of sharedSkills) {
   const staged = join(PKG, "assets/skills", n, "SKILL.md")
   const source = join(REPO_PACKAGES, "shared-skills/skills", n, "SKILL.md")
@@ -67,12 +106,16 @@ for (const n of senpiSkills) {
   const source = join(REPO_PACKAGES, "omo-senpi/skills", n, "SKILL.md")
   if (!existsSync(staged) || sha(staged) !== sha(source)) { skillsOk = false; console.log(`  skill mismatch: ${n}`) }
 }
+for (const n of sharedSkills) checkSkillTree(n, join(REPO_PACKAGES, "shared-skills/skills", n))
+for (const n of senpiSkills) checkSkillTree(n, join(REPO_PACKAGES, "omo-senpi/skills", n))
 const censusSkills = mod.createRegistry().census().skills
 for (const n of ownSkills) {
   const staged = join(PKG, "assets/skills", n, "SKILL.md")
-  if (!existsSync(staged) || !censusSkills.includes(n)) { skillsOk = false; console.log(`  own-source skill not staged+claimed: ${n}`) }
+  const ownTree = collectSkillTree(join(PKG, "assets/skills", n), true)
+  skillTreeFiles += ownTree.length
+  if (!existsSync(staged) || !ownTree.includes("SKILL.md") || !censusSkills.includes(n)) { skillsOk = false; console.log(`  own-source skill not staged+claimed: ${n}`) }
 }
-check("C 31 staged skills (20 shared + 7 senpi byte-identical, dori-mode + doriterm trio own-source staged + claimed)", skillsOk)
+check("C 31 staged skills (20 shared + 7 senpi full trees byte-identical, dori-mode + doriterm trio own-source staged + claimed)", skillsOk, `${skillTreeFiles} staged skill files checked`)
 
 // --- D. Ultrawork prompts: 6 files byte-identical to prompts-core ---
 let promptsOk = true
