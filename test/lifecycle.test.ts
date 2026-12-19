@@ -133,8 +133,8 @@ describe("lifecycle companion CLI", () => {
     const parsed = JSON.parse(result.lines.join("\n")) as DoctorReport
     expect(result.code).toBe(0)
     expect(parsed.ok).toBe(true)
-    // 5 core checks plus 4 binary probes, terminal-runtime, and messenger-token-refs from the real default deps.
-    expect(parsed.checks).toHaveLength(11)
+    // 6 core checks (incl. model-chains) plus 4 binary probes, terminal-runtime, and messenger-token-refs from the real default deps.
+    expect(parsed.checks).toHaveLength(12)
   })
 
   it("#given no TTY #when runCli runs setup --dry-run #then plan prints; without dry-run it refuses", () => {

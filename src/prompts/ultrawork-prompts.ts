@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { upstreamTreeRoots } from "../kernel/upstream-tree.ts"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -107,12 +108,19 @@ export function loadPromptDir(dirName: string, opts: LoadPromptDirOptions = {}):
   return out
 }
 const STAGED_DIR = STAGED_DIRS.find((dir) => existsSync(dir)) ?? STAGED_DIRS[0]!
-// Repo source candidates (dev src/prompts and bundle dist layouts).
+// Repo source candidates (dev src/prompts and bundle dist layouts), plus
+// upstream-tree roots so the standalone clone finds the sync worktree.
 const REPO_SOURCE_DIRS = [
+  ...upstreamTreeRoots(HERE).map((root) => join(root, "packages", "prompts-core", "prompts", "ultrawork")),
   join(HERE, "../../prompts-core/prompts/ultrawork"),
   join(HERE, "../../../prompts-core/prompts/ultrawork"),
   join(HERE, "../../../../prompts-core/prompts/ultrawork"),
 ]
+
+/** First repo-source prompts dir that exists on disk, if any. */
+export function resolveRepoPromptsDir(): string | undefined {
+  return REPO_SOURCE_DIRS.find((dir) => existsSync(dir)) ?? REPO_SOURCE_DIRS[0]
+}
 
 function normalizeVariant(variant?: string): string {
   if (!variant || variant === "codex") return "default"

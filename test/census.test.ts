@@ -43,6 +43,9 @@ const EXPECTED_MICROLITHS = [
   "mesh-pairing",
   "mesh-vault",
   "monitor",
+  "agent-usage-reminder",
+  "directory-readme-injector",
+  "no-sisyphus-gpt",
   "multi-account",
   "openclaw",
   "orchestration",
@@ -327,7 +330,7 @@ const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|o
 const FORBIDDEN_REMAINING = /^btw$/
 
 describe("registration census", () => {
-  test("#given full registry #when census #then exactly the 48 allowlisted microliths", () => {
+  test("#given full registry #when census #then exactly the 51 allowlisted microliths", () => {
     const registry = createRegistry()
     const c = registry.census()
     expect(c.features).toHaveLength(allMicroFeatures().length)

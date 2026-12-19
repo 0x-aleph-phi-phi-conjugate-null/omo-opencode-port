@@ -6,11 +6,19 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value ? value : undefined
 }
 
+/** The omo home: $OMO_HOME when set (trimmed, resolved), else <home>/.omo. Mirrors utils omoHomeDir. */
+export function omoHomeDir(env?: NodeJS.ProcessEnv, home?: string): string {
+  const effectiveEnv = env ?? process.env
+  const configured = effectiveEnv.OMO_HOME?.trim()
+  if (configured) return resolve(configured)
+  return join(nonEmpty(effectiveEnv.HOME) ?? nonEmpty(home) ?? homedir(), ".omo")
+}
+
 export function canonicalAgentDir(env?: NodeJS.ProcessEnv, home?: string): string {
   const effectiveEnv = env ?? process.env
   const explicit = effectiveEnv.OMO_CODING_AGENT_DIR || effectiveEnv.SENPI_CODING_AGENT_DIR || effectiveEnv.PI_CODING_AGENT_DIR
   if (explicit) return explicit
-  return join(nonEmpty(effectiveEnv.HOME) ?? nonEmpty(home) ?? homedir(), ".omo", "agent")
+  return join(omoHomeDir(effectiveEnv, home), "agent")
 }
 
 export type OpencodeRoots = {
@@ -42,7 +50,9 @@ export function resolvePortDataDir(opts: ResolvePortDataDirOptions = {}): string
   const explicit = nonEmpty(opts.explicit)
   if (explicit) return explicit
   const env = opts.env ?? process.env
-  const trioSet = Boolean(env.OMO_CODING_AGENT_DIR || env.SENPI_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR)
+  const trioSet = Boolean(
+    env.OMO_CODING_AGENT_DIR || env.SENPI_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR || env.OMO_HOME?.trim(),
+  )
   if (trioSet) {
     return join(nonEmpty(opts.agentDir) ?? canonicalAgentDir(env, opts.home), "opencode-port")
   }

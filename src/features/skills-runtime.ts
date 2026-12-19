@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defineFeature, type MicroFeature, type Registration } from "../kernel/micro-feature.ts"
 import { resolveOpencodeRoots } from "../kernel/paths.ts"
+import { upstreamPackagesDir } from "../kernel/upstream-tree.ts"
 
 // Staged skills manifest for the port package. Resolution prefers an injected
 // root, then the staged copy under the package assets tree, then the
@@ -104,7 +105,7 @@ function pickPkgRoot(): string {
   return candidates[0]!
 }
 const PKG_ROOT = pickPkgRoot()
-const PACKAGES_ROOT = join(FEATURES_DIR, "..", "..", "..")
+const PACKAGES_ROOT = upstreamPackagesDir(FEATURES_DIR) ?? join(FEATURES_DIR, "..", "..", "..")
 const DEFAULT_STAGED_ROOT = join(PKG_ROOT, "assets", "skills")
 const DEFAULT_REPO_SKILLS_ROOT = join(PACKAGES_ROOT, "shared-skills", "skills")
 

@@ -1345,10 +1345,27 @@ export function createV2PluginDef(deps: {
           const outputV1: Record<string, unknown> = { output: result, args: argsRec }
           if ("status" in input) outputV1["status"] = input["status"]
           if ("error" in input) outputV1["error"] = input["error"]
+          if (typeof input["title"] === "string") outputV1["title"] = input["title"]
           for (const handler of toolAfterHandlers) {
             try {
               await handler(inputV1, outputV1)
             } catch { /* best-effort: one handler failing must not block the rest */ }
+          }
+          // Write back string-output mutations (mirrors tool.before args
+          // write-back): handlers receive the raw host result (string on
+          // V1-shaped hosts, object/part arrays on V2); only the string
+          // case needs forwarding here — object results are mutated in
+          // place by handlers that understand them.
+          const finalOutput = outputV1["output"]
+          if (typeof finalOutput === "string" && typeof result === "string" && finalOutput !== result) {
+            for (const key of ["output", "result"]) {
+              if (key in input) {
+                try { input[key] = finalOutput } catch { /* host input record is read-only */ }
+              }
+            }
+            if (second && typeof second === "object" && !Array.isArray(second)) {
+              try { (second as Record<string, unknown>)["output"] = finalOutput } catch { /* read-only */ }
+            }
           }
         })
       }
