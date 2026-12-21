@@ -10,7 +10,7 @@ export interface TeamTask { id: string; title: string; status: string; createdAt
 export interface TeamMessage { to: string; body: string; at: number }
 export interface TeamState { name: string; status: string; createdAt: number; updatedAt: number; tasks: TeamTask[]; messages: TeamMessage[] }
 export interface TeamsConfig { enabled: boolean }
-export const HARD_REJECTED_AGENTS: readonly string[] = ["oracle", "librarian", "explore", "multimodal-looker", "metis", "momus", "prometheus"]
+export const HARD_REJECTED_AGENTS: readonly string[] = ["oracle", "explore", "multimodal-looker", "metis", "momus", "prometheus"]
 export const ELIGIBLE_AGENTS: readonly string[] = ["sisyphus", "atlas", "sisyphus-junior"]
 export const CONDITIONAL_AGENTS: readonly string[] = ["hephaestus"]
 export const KNOWN_CATEGORIES: readonly string[] = ["deep", "quick", "ultrabrain", "artistry", "unspecified-low", "unspecified-high", "visual-engineering", "writing"]
@@ -273,7 +273,7 @@ export function createTeamsFeature(): MicroFeature<TeamsConfig> {
       const gatedDesc = "Tools are disabled unless team_mode.enabled=true; when disabled they return a disabled notice instead of acting."
       const tools: Record<string, V1ToolDefinition> = {
         team_create: {
-          description: `Create a team persisted under .omo/teams/<name>/ (config.json, state.json, tasklist.jsonl, mailbox/). ${gatedDesc} Members are {agent,kind}; eligible subagent_type agents are sisyphus, atlas, sisyphus-junior; hephaestus is conditional (rejected by default), oracle/librarian/explore/multimodal-looker/metis/momus/prometheus are hard-rejected, and unknown agents or categories are rejected at validation.`,
+          description: `Create a team persisted under .omo/teams/<name>/ (config.json, state.json, tasklist.jsonl, mailbox/). ${gatedDesc} Members are {agent,kind}; eligible subagent_type agents are sisyphus, atlas, sisyphus-junior; hephaestus is conditional (rejected by default), oracle/explore/multimodal-looker/metis/momus/prometheus are hard-rejected, and unknown agents or categories are rejected at validation.`,
           args: { ...obj, properties: { name: { type: "string" }, members: { type: "array" } }, required: ["name", "members"] },
           execute: async (args) => guard(() => {
             const spec = validateTeamSpec({ name: strArg(args, "name"), members: args["members"] })
