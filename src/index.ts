@@ -40,6 +40,7 @@ import {
   createBtwSideFeature,
   createMeshVaultFeature,
   createMonitorFeature,
+  createSwarmFeature,
   createLspFeature,
   createMemoryFeature,
   createMultiAccountFeature,
@@ -123,6 +124,7 @@ export function allMicroFeatures(): MicroFeature[] {
     rec(createBunshinFeature()),
     rec(createMeshVaultFeature()),
     rec(createMonitorFeature()),
+    rec(createSwarmFeature()),
     rec(createBtwSideFeature()),
   ]
 }

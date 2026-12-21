@@ -56,6 +56,7 @@ const EXPECTED_MICROLITHS = [
   "rules-injector",
   "skills-runtime",
   "sync",
+  "swarm",
   "teams",
   "telemetry",
   "term-gateway",
@@ -72,7 +73,7 @@ const EXPECTED_MICROLITHS = [
 // device-relay-protocol 1, relay 3, lane-runtime 3, term-gateway 5,
 // dori-lanes 6, dori-gate 5, dori-watchers 7, dori-messenger 3,
 // mesh-pairing 3, remote-exec 10, fleet 3, bunshin 4, mesh-vault 4,
-// monitor 4).
+// monitor 4, swarm 24).
 const EXPECTED_TOOLS = [
   "account_profiles",
   "account_status",
@@ -198,6 +199,30 @@ const EXPECTED_TOOLS = [
   "sync_push",
   "sync_recover",
   "sync_status",
+  "swarm_ask_answer",
+  "swarm_ask_list",
+  "swarm_cloud_goal_create",
+  "swarm_cloud_goal_list",
+  "swarm_cloud_status",
+  "swarm_codemode_batch",
+  "swarm_compact_read",
+  "swarm_create",
+  "swarm_drive_history",
+  "swarm_drive_read",
+  "swarm_drive_write",
+  "swarm_execute",
+  "swarm_issue_claim",
+  "swarm_issue_create",
+  "swarm_issue_update",
+  "swarm_launch_crew",
+  "swarm_raise_limit",
+  "swarm_record_spend",
+  "swarm_send_message",
+  "swarm_status",
+  "swarm_verify_prepare",
+  "swarm_verify_record",
+  "swarm_wake_enqueue",
+  "swarm_wake_flush",
   "task_cancel",
   "task_create",
   "task_get",
@@ -330,7 +355,7 @@ const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|o
 const FORBIDDEN_REMAINING = /^btw$/
 
 describe("registration census", () => {
-  test("#given full registry #when census #then exactly the 51 allowlisted microliths", () => {
+  test("#given full registry #when census #then exactly the 52 allowlisted microliths", () => {
     const registry = createRegistry()
     const c = registry.census()
     expect(c.features).toHaveLength(allMicroFeatures().length)
