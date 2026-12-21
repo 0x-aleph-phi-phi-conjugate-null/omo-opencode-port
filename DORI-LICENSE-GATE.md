@@ -226,14 +226,14 @@ linked in the clones' READMEs. Absent below means absent, not assumed.
   (section 1.3); `gh` remains a doctor-checked hard dependency of the
   gate cluster only.
 
-### 2.7 Presence-probe summary (2026-12-13, this machine)
+### 2.7 Presence-probe summary (2026-12-13, re-probed 2026-12-20, this machine)
 
 | Binary | `command -v` result | `--version` probe | License text at install location |
 |---|---|---|---|
-| `hc` | not found | command not found | absent (binary absent); upstream Apache-2.0 read |
+| `hc` | `/home/supreme/.local/bin/hc` (not found on 2026-12-13) | `hc 0.1.22` | absent; upstream Apache-2.0 read |
 | `herdr` | `/home/supreme/.local/bin/herdr` | `herdr 0.7.5` | absent; upstream Apache-2.0 read |
-| `doriface-host` | not found | command not found | absent (binary absent); source repo AGPL-3.0-only read |
-| `gh` | `/usr/bin/gh` | `2.106.1 (2026-12-04)` | absent (`/usr/share/doc/github-cli/README.md` only, no license); upstream MIT read |
+| `doriface-host` | `/home/supreme/.local/bin/doriface-host` (not found on 2026-12-13) | `doriface-host 0.1.54` | absent; source repo AGPL-3.0-only read |
+| `gh` | `/usr/bin/gh` | `2.107.0 (2026-12-10)` | absent (`/usr/share/doc/github-cli/README.md` only, no license); upstream MIT read |
 
 ## 3. Release-gate checklist
 

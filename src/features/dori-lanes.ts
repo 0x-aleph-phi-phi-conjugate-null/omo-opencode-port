@@ -70,6 +70,7 @@ export const GUARD_SERVICE_KEY = "dori-watchers.guard"
 export const DONE_VERIFIER_SERVICE_KEY = "dori-gate.done-verifier"
 export const LANE_REGISTRY_SERVICE_KEY = "lane-registry"
 export const BRIEF_STORE_SERVICE_KEY = "brief-store"
+export const DORI_PROMPTS_SERVICE_KEY = "dori-prompts"
 export const MAX_GLOBAL_LESSONS = 4
 export const MAX_REPO_LESSONS = 8
 export const PLACEMENT_LINE_PATTERN = /^Placement:\s*(\S+)\s*$/m
@@ -94,6 +95,8 @@ export interface DoriLanePromptOverrides {
   lead?: string
   review?: string
   laneFooter?: string
+  duty?: string
+  nudge?: string
 }
 
 export interface DoriLanesDeps {
@@ -279,9 +282,11 @@ export function createDoriLanesFeature(deps: DoriLanesDeps = {}): MicroFeature {
       const serviceOf = (key: string): unknown => ctx.services?.get(key)
 
       // Prompt sourcing: injected overrides win, then the staged
-      // assets/prompts/dori files (lead, review, lane-footer; duty and nudge
-      // load too but have no consumer in this feature yet), then the inline
-      // fallbacks. A missing assets root is tolerant and keeps fallbacks.
+      // assets/prompts/dori files (all five names load through the generic
+      // loader; lead/review/lane-footer are consumed here, duty/nudge are
+      // exposed on the "dori-prompts" service for dori-watchers), then the
+      // inline fallbacks. A missing assets root is tolerant and keeps
+      // fallbacks.
       const loadedPrompts = loadPromptDir(
         "dori",
         deps.promptsRoot !== undefined ? { assetsRoot: deps.promptsRoot } : {},
@@ -290,6 +295,16 @@ export function createDoriLanesFeature(deps: DoriLanesDeps = {}): MicroFeature {
       const reviewPrompt = deps.prompts?.review ?? loadedPrompts["review"] ?? DORI_REVIEWER_PROMPT_FALLBACK
       const laneFooterAsset = deps.prompts?.laneFooter ?? loadedPrompts["lane-footer"]
       const laneFooterTemplate = laneFooterAsset !== undefined ? laneFooterAsset.trimEnd() : undefined
+      const dutyPrompt = deps.prompts?.duty ?? loadedPrompts["duty"]
+      const nudgePrompt = deps.prompts?.nudge ?? loadedPrompts["nudge"]
+      const doriPrompts: Record<string, string> = {
+        ...loadedPrompts,
+        lead: leadPrompt,
+        review: reviewPrompt,
+        ...(laneFooterAsset !== undefined ? { "lane-footer": laneFooterAsset } : {}),
+        ...(dutyPrompt !== undefined ? { duty: dutyPrompt } : {}),
+        ...(nudgePrompt !== undefined ? { nudge: nudgePrompt } : {}),
+      }
 
       const registerServices = (): void => {
         if (ctx.services === undefined || typeof ctx.services.set !== "function") return
@@ -305,6 +320,11 @@ export function createDoriLanesFeature(deps: DoriLanesDeps = {}): MicroFeature {
           dataDir: storeDir,
           readBrief: (key: string) => readBrief(storeDir, key),
           briefPath: (key: string) => briefFilePath(storeDir, key),
+        })
+        ctx.services.set(DORI_PROMPTS_SERVICE_KEY, {
+          dataDir: storeDir,
+          prompts: doriPrompts,
+          getPrompt: (name: string) => doriPrompts[name],
         })
       }
       registerServices()

@@ -20,6 +20,15 @@ import { wakeDevice, type WakeDeviceOptions, type WakeResult, type WakeRunner, t
 import { startDeviceDaemon } from "../daemon/server.ts"
 import { startDoriTimers, type DoriTimersHandle } from "../daemon/dori-timers.ts"
 import { startMessengerLoops, type MessengerLoopsHandle } from "../daemon/messenger-loops.ts"
+import { createDefaultMessengerWatchers } from "../daemon/messenger-live.ts"
+import {
+  createPushDelivery,
+  createWebPushSender,
+  pushLastFiredPath,
+  type PushDeliveryHandle,
+} from "../daemon/push-sender.ts"
+import { createPushStore } from "../daemon/push.ts"
+import { listLanes } from "../features/dori-lane-store.ts"
 import { MESSENGER_PLATFORMS, type MessengerPlatform } from "../features/dori-messenger.ts"
 import { dutyTick, hourlyTick, type GhRunner } from "../features/dori-watchers.ts"
 import { createTermGatewayPort, type TermGatewayPort, type TermGatewayRunner, type TermWhichFn } from "../features/term-gateway.ts"
@@ -439,6 +448,49 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
       agentDir: opts.agentDir,
     })
   }
+  const durable = await loadDurableConfig({
+    cwd: opts.agentDir,
+    env: opts.env ?? process.env,
+    ...(opts.homeDir !== undefined ? { home: opts.homeDir } : {}),
+  }).catch(() => ({}))
+  // Web Push delivery (gap 3): env-ref VAPID sender plus persisted dedupe,
+  // observed on duty ticks so a lane entering waiting/ready notifies every
+  // stored subscription. Values stay in env; only posture is reported.
+  let pushDelivery: PushDeliveryHandle | undefined
+  try {
+    const durableRecord = durable as Record<string, unknown>
+    const opencodeBlock = isRecordValue(durableRecord["opencode"]) ? durableRecord["opencode"] : undefined
+    const pushSectionRaw = isRecordValue(durableRecord["push"])
+      ? durableRecord["push"]
+      : opencodeBlock !== undefined && isRecordValue(opencodeBlock["push"])
+        ? opencodeBlock["push"]
+        : undefined
+    const pushSection = isRecordValue(pushSectionRaw) ? pushSectionRaw : undefined
+    const vapidName = (field: string): string | undefined => {
+      const value = pushSection?.[field]
+      return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined
+    }
+    const pushStore = createPushStore(opts.agentDir, { dataDir })
+    const webPushSender = createWebPushSender({
+      env,
+      vapidEnvNames: {
+        ...(vapidName("vapidPublicKeyEnv") !== undefined ? { publicKeyEnv: vapidName("vapidPublicKeyEnv") } : {}),
+        ...(vapidName("vapidPrivateKeyEnv") !== undefined ? { privateKeyEnv: vapidName("vapidPrivateKeyEnv") } : {}),
+        ...(vapidName("vapidSubjectEnv") !== undefined ? { subjectEnv: vapidName("vapidSubjectEnv") } : {}),
+      },
+    })
+    pushDelivery = createPushDelivery({
+      store: pushStore,
+      sender: webPushSender,
+      vapidConfigured: webPushSender.vapidConfigured,
+      lastFiredPath: pushLastFiredPath(dataDir),
+    })
+    lines.push(
+      `push delivery: ${webPushSender.vapidConfigured ? "vapid configured" : "vapid not configured"} subscriptions=${pushDelivery.status().subscriptions}`,
+    )
+  } catch (error) {
+    lines.push(`push delivery unavailable: ${errorLine(error)}`)
+  }
   let timers: DoriTimersHandle | undefined
   let messengerLoops: MessengerLoopsHandle | undefined
   try {
@@ -446,7 +498,21 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
       agentDir: opts.agentDir,
       dataDir,
       watchers: {
-        dutyTick: (deps) => dutyTick({ ...deps, dataDir }),
+        dutyTick: async (deps) => {
+          const result = await dutyTick({ ...deps, dataDir })
+          if (pushDelivery !== undefined) {
+            try {
+              const lanes = listLanes(join(dataDir, "dori")).lanes
+              await pushDelivery.observeTransitions(
+                lanes.map((lane) => ({ key: lane.key, status: lane.status })),
+                deps.now,
+              )
+            } catch {
+              // Push observation is best effort; the tick already succeeded.
+            }
+          }
+          return result
+        },
         hourlyTick: (deps) => hourlyTick({ ...deps, dataDir }),
       },
     })
@@ -455,18 +521,21 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
     lines.push(`dori timers unavailable: ${errorLine(error)}`)
   }
   try {
-    const durable = await loadDurableConfig({
-      cwd: opts.agentDir,
-      env: opts.env ?? process.env,
-      ...(opts.homeDir !== undefined ? { home: opts.homeDir } : {}),
-    }).catch(() => ({}))
     const messengerConfig = resolveMessengerDaemonConfig(durable)
+    const liveWatchers = createDefaultMessengerWatchers({
+      env,
+      fetchFn: fetch,
+      ...(messengerConfig.config !== undefined ? { config: messengerConfig.config } : {}),
+    })
+    for (const entry of liveWatchers.summary) lines.push(`messenger live: ${entry}`)
     messengerLoops = startMessengerLoops({
       agentDir: opts.agentDir,
       dataDir,
       ...(messengerConfig.config !== undefined ? { config: messengerConfig.config } : {}),
       enabled: messengerConfig.enabled,
       fetchFn: fetch,
+      watchRunners: liveWatchers.watchRunners,
+      presencePorts: liveWatchers.presencePorts,
     })
     const status = messengerLoops.status()
     const active = MESSENGER_PLATFORMS.filter((platform) => status.platforms[platform].mode !== "not_configured")
@@ -485,6 +554,7 @@ async function defaultDaemonServe(opts: DaemonServeOptions): Promise<DaemonServe
     ...(opts.port !== undefined ? { port: opts.port } : {}),
     ...(timers !== undefined ? { timers } : {}),
     ...(messengerLoops !== undefined ? { messenger: messengerLoops } : {}),
+    ...(pushDelivery !== undefined ? { push: pushDelivery } : {}),
   })
   return {
     baseUrl: handle.baseUrl,

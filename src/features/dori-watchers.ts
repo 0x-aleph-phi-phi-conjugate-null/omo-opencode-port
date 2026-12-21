@@ -89,6 +89,7 @@ import {
   type LoopLockHolder,
 } from "../kernel/dori-helpers.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
+import { loadDoriPrompts } from "../prompts/ultrawork-prompts.ts"
 import { mapProbeWord } from "./lane-runtime.ts"
 import {
   addBacklog,
@@ -287,6 +288,9 @@ export interface DoriTickDeps {
   thresholds?: Partial<WatcherThresholds>
   ghRunner?: GhRunner
   hourlyPorts?: HourlyPorts
+  /** Nudge inbox text template (assets/prompts/dori/nudge.md shape with
+   * <key> and <duration> placeholders). Absent keeps the inline fallback. */
+  nudgeTemplate?: string
 }
 
 export type DutyAction =
@@ -356,6 +360,12 @@ export interface DoriWatchersDeps {
   hourlyPorts?: HourlyPorts
   /** Default canonical dataDir for bound ticks and tools when ctx has none. */
   dataDir?: string
+  /** Prompt text overrides; wins over the staged dori assets. */
+  prompts?: { nudge?: string; duty?: string }
+  /** Assets root for the generic dori prompt loader (the `assets` dir
+   * holding `prompts/`). Omitted means the root resolved from the loader
+   * module. */
+  promptsRoot?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +701,7 @@ interface ResolvedTick {
   thresholds: WatcherThresholds
   ghRunner?: GhRunner
   hourlyPorts?: HourlyPorts
+  nudgeTemplate?: string
 }
 
 function resolveLaneStore(override: Partial<DoriLaneStorePort> | undefined): DoriLaneStorePort {
@@ -709,7 +720,22 @@ function resolveTick(deps: DoriTickDeps, defaults?: Partial<DoriTickDeps>): Reso
     thresholds,
     ghRunner: deps.ghRunner ?? defaults?.ghRunner,
     hourlyPorts: deps.hourlyPorts ?? defaults?.hourlyPorts,
+    nudgeTemplate: deps.nudgeTemplate ?? defaults?.nudgeTemplate,
   }
+}
+
+function buildNudgeText(tick: ResolvedTick, lane: LaneRecord, nextCount: number, waitMs: number): string {
+  const template = tick.nudgeTemplate
+  if (template !== undefined && template.trim() !== "") {
+    const text = template
+      .split("<key>")
+      .join(lane.key)
+      .split("<duration>")
+      .join(formatMinutes(waitMs))
+      .trimEnd()
+    if (text.trim() !== "") return text
+  }
+  return `[dori duty] Nudge ${nextCount} for lane "${lane.key}": waiting ${formatMinutes(waitMs)} with no new report. Please send a lane report when you can.`
 }
 
 function waitingBasisMs(lane: LaneRecord): number {
@@ -940,7 +966,7 @@ async function processDutyLane(
             doriDir,
             lane.key,
             {
-              text: `[dori duty] Nudge ${nextCount} for lane "${lane.key}": waiting ${formatMinutes(waitMs)} with no new report. Please send a lane report when you can.`,
+              text: buildNudgeText(tick, lane, nextCount, waitMs),
               from: "dori-watchers",
               at: nowMs,
               kind: "nudge",
@@ -1538,6 +1564,15 @@ export function createDoriWatchersFeature(deps: DoriWatchersDeps = {}): MicroFea
     claims: { tools: [...DORI_WATCHERS_TOOLS] },
     init(ctx: FeatureContext) {
       const canonicalDataDir = ctx.paths?.dataDir ?? deps.dataDir ?? ""
+      // Generic dori prompt assets: injected overrides win, then the staged
+      // assets/prompts/dori files (nudge/duty), then inline fallbacks. The
+      // duty.md rules are the semantics this tick implements; nudge.md is
+      // the inbox text template for waiting lanes.
+      const loadedDoriPrompts = loadDoriPrompts(
+        deps.promptsRoot !== undefined ? { assetsRoot: deps.promptsRoot } : {},
+      )
+      const nudgeTemplate = deps.prompts?.nudge ?? loadedDoriPrompts["nudge"]
+      const dutyPromptPresent = (deps.prompts?.duty ?? loadedDoriPrompts["duty"]) !== undefined
       const defaults: Partial<DoriTickDeps> = {
         ...(canonicalDataDir !== "" ? { dataDir: canonicalDataDir } : {}),
         now: factoryNow,
@@ -1545,6 +1580,7 @@ export function createDoriWatchersFeature(deps: DoriWatchersDeps = {}): MicroFea
         ...(deps.thresholds !== undefined ? { thresholds: deps.thresholds } : {}),
         ...(deps.ghRunner !== undefined ? { ghRunner: deps.ghRunner } : {}),
         ...(deps.hourlyPorts !== undefined ? { hourlyPorts: deps.hourlyPorts } : {}),
+        ...(nudgeTemplate !== undefined ? { nudgeTemplate } : {}),
       }
       const serviceRuntime = (): unknown => ctx.services?.get(SESSION_RUNTIME_SERVICE_KEY)
       const withServiceRuntime = (tickDeps: DoriTickDeps): DoriTickDeps => ({
@@ -1692,6 +1728,10 @@ export function createDoriWatchersFeature(deps: DoriWatchersDeps = {}): MicroFea
             lanesByStatus,
             laneCount: lanes.length,
             corruptCount,
+            prompts: {
+              dutyLoaded: dutyPromptPresent,
+              nudgeLoaded: nudgeTemplate !== undefined,
+            },
           }
         } catch (err) {
           return fromError(err)

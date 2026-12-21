@@ -28,6 +28,7 @@
 // token substring with "[redacted]". Slack/Discord watch runners own their
 // own auth externally; this module never loads those tokens.
 
+import { timingSafeEqual } from "node:crypto"
 import { join } from "node:path"
 import {
   appendJsonlFirstCloseWins,
@@ -534,9 +535,22 @@ export interface MessengerTickNowResult {
   presence: Partial<Record<MessengerPlatform, MessengerPresenceTickResult>>
 }
 
+export interface MessengerIngestResult {
+  accepted: boolean
+  reason?: string
+  error?: string
+  message?: MessengerInboundMessage
+  appended?: boolean
+}
+
 export interface MessengerLoopsHandle {
   stop(): void
   tickNow(platform?: MessengerPlatform): Promise<MessengerTickNowResult>
+  /** Webhook/bridge ingress: process one externally delivered event through
+   * the same owner/chat gates and inbound.jsonl append as the watch ticks.
+   * Optional on the structural type so partial test fakes stay valid; the
+   * daemon route refuses 503 when a handle has no ingest. */
+  ingest?(platform: MessengerPlatform, event: unknown): MessengerIngestResult
   status(): MessengerLoopsStatus
   doriRoot: string
   dataDir: string
@@ -1029,11 +1043,54 @@ export function startMessengerLoops(deps: StartMessengerLoopsDeps): MessengerLoo
     return presence !== undefined ? { tick, presence } : { tick }
   }
 
+  const ingestEvent = (platform: MessengerPlatform, event: unknown): MessengerIngestResult => {
+    const state = states.get(platform) as PlatformState
+    const ctx: MessengerProcessContext = {
+      ownerIds: ownerIdsOf(platform),
+      allowedChatIds: allowedOf(platform),
+      nowMs: safeNow(),
+    }
+    let processed: TelegramProcessResult | SlackProcessResult | DiscordProcessResult
+    if (platform === "telegram") {
+      processed = processTelegramUpdate(event, ctx)
+    } else if (platform === "slack") {
+      processed = processSlackEvent(event, ctx)
+    } else {
+      // Accept a raw gateway dispatch ({t:"MESSAGE_CREATE", d:{...}}) as
+      // well as the bare message object bridges usually POST.
+      const payload =
+        isRecord(event) && event["t"] === "MESSAGE_CREATE" && isRecord(event["d"]) ? event["d"] : event
+      processed = processDiscordMessage(payload, ctx)
+    }
+    if (!processed.accepted || processed.message === undefined) {
+      return { accepted: false, reason: processed.reason ?? "rejected" }
+    }
+    try {
+      const result = appendInbound(doriRoot, processed.message)
+      return { accepted: true, message: processed.message, appended: result.appended }
+    } catch (err) {
+      const message = recordError(state, err)
+      return { accepted: false, reason: "append_failed", error: message }
+    }
+  }
+
+  const closeLivePort = (closer: unknown): void => {
+    if (closer === null || (typeof closer !== "object" && typeof closer !== "function")) return
+    const closeFn = (closer as { close?: unknown })["close"]
+    if (typeof closeFn !== "function") return
+    try {
+      ;(closeFn as () => void).call(closer)
+    } catch {
+      // Closing a live socket is best effort; stop still completes.
+    }
+  }
+
   const handle: MessengerLoopsHandle = {
     doriRoot,
     dataDir: resolved.dataDir,
     inboundPath,
     telegramOffsetPath: offsetPath,
+    ingest: ingestEvent,
     stop(): void {
       if (!running) return
       running = false
@@ -1043,6 +1100,12 @@ export function startMessengerLoops(deps: StartMessengerLoopsDeps): MessengerLoo
         } catch {
           // Clearing is best effort; stopping still completes.
         }
+      }
+      // Close live watch sockets (slack socket mode / discord gateway) and
+      // presence connections so daemon shutdown does not leak websockets.
+      for (const platform of MESSENGER_PLATFORMS) {
+        closeLivePort(deps.watchRunners?.[platform])
+        closeLivePort(deps.presencePorts?.[platform])
       }
     },
     async tickNow(platform?: MessengerPlatform): Promise<MessengerTickNowResult> {
@@ -1127,6 +1190,14 @@ export interface MessengerDaemonRouteContext {
   handle?: MessengerLoopsHandle | null
   /** Alternative status source when no handle is threaded through. */
   loopsStatus?: MessengerLoopsStatusSource
+  /** Parsed JSON body for the POST /messenger/inbound/<platform> route. */
+  body?: unknown
+  /** Shared webhook secret the bridge must present. Empty/absent disables
+   * the check (loopback bind is then the boundary); the daemon reads it
+   * from OMO_MESSENGER_WEBHOOK_SECRET by default. */
+  webhookSecret?: string
+  /** Secret presented by the caller (x-omo-webhook-secret header). */
+  providedSecret?: string
 }
 
 export interface MessengerDaemonRouteResult {
@@ -1137,6 +1208,55 @@ export interface MessengerDaemonRouteResult {
 function normalizeMessengerRoutePath(path: string): string {
   const withoutQuery = (typeof path === "string" ? path : "").split("?")[0] ?? ""
   return withoutQuery.length > 1 && withoutQuery.endsWith("/") ? withoutQuery.slice(0, -1) : withoutQuery
+}
+
+function secretMatches(provided: string | undefined, expected: string): boolean {
+  if (provided === undefined || provided === "") return false
+  const providedBytes = Buffer.from(provided, "utf8")
+  const expectedBytes = Buffer.from(expected, "utf8")
+  if (providedBytes.length !== expectedBytes.length) return false
+  try {
+    return timingSafeEqual(providedBytes, expectedBytes)
+  } catch {
+    return false
+  }
+}
+
+const MESSENGER_INBOUND_PATH = /^\/messenger\/inbound\/(telegram|slack|discord)$/
+
+function handleMessengerInboundRoute(
+  platform: MessengerPlatform,
+  method: string,
+  ctx: MessengerDaemonRouteContext,
+): MessengerDaemonRouteResult {
+  if (method !== "POST") return { status: 405, body: { error: "method not allowed" } }
+  const expectedSecret = typeof ctx.webhookSecret === "string" ? ctx.webhookSecret : ""
+  if (expectedSecret !== "" && !secretMatches(ctx.providedSecret, expectedSecret)) {
+    return { status: 401, body: { error: "unauthorized" } }
+  }
+  const body = ctx.body
+  if (!isRecord(body)) return { status: 400, body: { error: "body must be a JSON object" } }
+  // Slack Events API URL verification handshake.
+  if (platform === "slack" && body["type"] === "url_verification" && typeof body["challenge"] === "string") {
+    return { status: 200, body: { challenge: body["challenge"] } }
+  }
+  // Slack wraps the event in an envelope when POSTed directly by Slack.
+  const event =
+    platform === "slack" && body["type"] === "event_callback" && isRecord(body["event"]) ? body["event"] : body
+  const handle = ctx.handle
+  if (handle === undefined || handle === null || typeof handle.ingest !== "function") {
+    return { status: 503, body: { error: "messenger loops not running" } }
+  }
+  const result = handle.ingest(platform, event)
+  return {
+    status: 200,
+    body: {
+      accepted: result.accepted,
+      ...(result.reason !== undefined ? { reason: result.reason } : {}),
+      ...(result.error !== undefined ? { error: result.error } : {}),
+      ...(result.message !== undefined ? { id: result.message.id, appended: result.appended ?? false } : {}),
+    },
+  }
 }
 
 function resolveLoopsStatusValue(ctx: MessengerDaemonRouteContext): MessengerLoopsStatus | undefined {
@@ -1164,7 +1284,12 @@ function absentMessengerPlatformStatus(platform: MessengerPlatform): MessengerPl
 }
 
 /**
- * Handles GET /messenger/status. With a live handle (or loopsStatus source)
+ * Handles GET /messenger/status and POST /messenger/inbound/<platform>
+ * (the external-bridge ingress: the JSON body is the platform event shape
+ * the pure processors expect, owner/chat gates apply, accepted messages
+ * append to inbound.jsonl; when a webhook secret is configured the caller
+ * must present it in x-omo-webhook-secret). With a live handle (or
+ * loopsStatus source)
  * the body is that status() value unchanged, including doriRoot, dataDir and
  * inboundPath. Without one the body is the honest not-running shape matching
  * MessengerLoopsStatus minus the paths: running false, every platform
@@ -1182,7 +1307,21 @@ export function handleMessengerDaemonRoute(
   method: string,
   ctx: MessengerDaemonRouteContext = {},
 ): MessengerDaemonRouteResult | undefined {
-  if (normalizeMessengerRoutePath(path) !== MESSENGER_STATUS_PATH) return undefined
+  const normalizedPath = normalizeMessengerRoutePath(path)
+  const normalizedMethodEarly = typeof method === "string" ? method.toUpperCase() : ""
+  const inboundMatch = MESSENGER_INBOUND_PATH.exec(normalizedPath)
+  if (inboundMatch !== null) {
+    const platform = inboundMatch[1] as MessengerPlatform
+    try {
+      return handleMessengerInboundRoute(platform, normalizedMethodEarly, ctx)
+    } catch (error) {
+      if (error instanceof DoriSdkError && error.kind === "usage") {
+        return { status: 400, body: { error: errorText(error) } }
+      }
+      return { status: 500, body: { error: errorText(error) } }
+    }
+  }
+  if (normalizedPath !== MESSENGER_STATUS_PATH) return undefined
   const normalizedMethod = typeof method === "string" ? method.toUpperCase() : ""
   if (normalizedMethod !== "GET") return { status: 405, body: { error: "method not allowed" } }
   try {

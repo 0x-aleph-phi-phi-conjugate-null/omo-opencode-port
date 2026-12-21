@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "All OMO features as microlithic modules in one monolithic OpenCode plugin (dual V1+V2 export). Desktop Toolkit, Browser Bridge, relay/bunshin, remote sessions and custom TUI are excluded by design.",
+  "description": "All OMO features plus the Dori lane/messenger/term substrate as microlithic modules in one dual V1+V2 OpenCode plugin. Host-owned app/window/VT/webview surfaces (39 of 162 mapped Dori rows) stay out by design; see WHATS-NOT-DONE.md.",
   "exports": {
     ".": {
       "import": "./dist/index.js"

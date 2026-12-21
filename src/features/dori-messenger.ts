@@ -7,8 +7,11 @@
 // with transport_not_configured naming the platform; it never pretends a
 // message was sent. If deps.fetchFn is supplied, compact fetch adapters
 // (createFetchMessengerTransport) are built per platform as defaults and
-// explicit transports still win. Inbound and presence loops are daemon
-// surfaces (plan 2.6), not this microlith.
+// explicit transports still win. The shipped plugin wires
+// createArgvSttRunner() as the default sttRunner (shell-free spawnSync of
+// the configured sttArgv); a bare createDoriMessengerFeature() without a
+// runner still refuses stt_not_configured. Inbound and presence loops are
+// daemon surfaces (plan 2.6), not this microlith.
 //
 // Config shape (ctx.config, durableConfig["dori-messenger"], refs only):
 //   {
@@ -72,6 +75,7 @@
 // stt_not_configured; empty or whitespace stdout refuses with
 // empty_transcript.
 
+import { spawnSync } from "node:child_process"
 import { readFileSync, statSync } from "node:fs"
 import { basename, join } from "node:path"
 import type { V1ToolDefinition } from "../kernel/host-types.ts"
@@ -152,6 +156,63 @@ export interface SttRunnerPortObject {
 }
 
 export type SttRunnerPort = SttRunnerFn | SttRunnerPortObject
+
+export const DEFAULT_STT_TIMEOUT_MS = 300_000
+export const DEFAULT_STT_MAX_BUFFER_BYTES = 10 * 1024 * 1024
+
+export interface ArgvSttRunnerDeps {
+  /** spawnSync seam for tests; defaults to node:child_process spawnSync. */
+  spawnSyncFn?: typeof spawnSync
+  /** Kill the STT process after this many milliseconds. Default 300000. */
+  timeoutMs?: number
+  /** Max stdout+stderr buffering before the process is killed. Default 10 MiB. */
+  maxBuffer?: number
+}
+
+/**
+ * Default shell-free STT runner: executes the configured sttArgv directly
+ * (spawnSync, shell:false, argv elements passed through untouched) and
+ * returns stdout/stderr/status. An empty argv, a non-string or NUL-bearing
+ * element, or a process that cannot start returns an error result instead
+ * of throwing. Error text names only the executable basename slot the
+ * operator configured, never file contents or transcript text.
+ */
+export function createArgvSttRunner(deps: ArgvSttRunnerDeps = {}): SttRunnerPortObject {
+  const spawnFn = deps.spawnSyncFn ?? spawnSync
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_STT_TIMEOUT_MS
+  const maxBuffer = deps.maxBuffer ?? DEFAULT_STT_MAX_BUFFER_BYTES
+  return {
+    run(argv: string[], _inputPath: string, _language?: string): SttRunResult {
+      void _inputPath
+      void _language
+      if (!Array.isArray(argv) || argv.length === 0 || argv.some((entry) => typeof entry !== "string" || entry === "" || entry.includes("\0"))) {
+        return { stdout: "", error: "stt argv is empty or contains an invalid element" }
+      }
+      const binary = argv[0] as string
+      const args = argv.slice(1)
+      let spawned: ReturnType<typeof spawnSync>
+      try {
+        spawned = spawnFn(binary, args, { shell: false, timeout: timeoutMs, maxBuffer, encoding: "utf8" })
+      } catch (err) {
+        return { stdout: "", error: `stt runner failed to start: ${errorText(err).replace(/\s+/g, " ").trim().slice(0, 200)}` }
+      }
+      const spawnError = spawned.error
+      if (spawnError !== undefined && spawnError !== null) {
+        const code = (spawnError as { code?: unknown })["code"]
+        const detail =
+          typeof code === "string" && code !== ""
+            ? `stt executable could not start (${code.replace(/\s+/g, " ").trim().slice(0, 64)})`
+            : "stt executable could not start"
+        return { stdout: "", stderr: typeof spawned.stderr === "string" ? spawned.stderr : "", error: detail }
+      }
+      return {
+        stdout: typeof spawned.stdout === "string" ? spawned.stdout : "",
+        stderr: typeof spawned.stderr === "string" ? spawned.stderr : "",
+        status: typeof spawned.status === "number" ? spawned.status : 1,
+      }
+    },
+  }
+}
 
 export interface DoriMessengerFeatureDeps {
   transports?: Partial<Record<MessengerPlatform, MessengerTransport>>

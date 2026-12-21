@@ -68,7 +68,6 @@ export const SOURCE_ALIASES: Readonly<Record<string, SourceId>> = {
   "aside-browser": "aside",
   antigravity: "agy",
   harness: "omo-harness",
-  "fap-drivers": "omo-harness",
 }
 
 export type SourceSelection =

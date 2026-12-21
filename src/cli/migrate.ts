@@ -31,7 +31,7 @@ import {
   type InboxEntry,
 } from "../features/dori-lane-store.ts"
 import { resolveRemoteHeaders } from "../features/remote-sessions.ts"
-import { atomicWriteJson, DoriSdkError } from "../kernel/dori-helpers.ts"
+import { atomicWriteJson, DoriSdkError, readJsonSafe } from "../kernel/dori-helpers.ts"
 
 // `omo-port migrate` CLI half of session migrate (DORI-COMPAT-PLAN sections
 // 2.4 session-migrate row, 3.6 W5c migrate half, 7 W5c exit). Mirrors the
@@ -350,11 +350,15 @@ export async function runMigrateCli(argv: readonly string[], deps: MigrateCliDep
 // returns both from one deps object. The integrator wires these into
 // runMigrateCli deps (lanePort/inboxPort injection points are unchanged).
 //
-// Handoff text and staged target ids live in factory closure maps keyed by
-// laneKey, so capture, stage, deliver, verify, and rollback must run through
-// the same factory instance (one migrate_run plus its rollback). That is an
-// honest limit: a rollback replayed by a fresh process cannot abort a
-// session staged by a dead process, and reports nothing staged instead.
+// Handoff text lives in a factory closure map keyed by laneKey, so capture
+// and deliver must run through the same factory instance. Staged target ids
+// additionally persist to <doriRoot>/migrations/<lane>.staged.json (remote
+// name/baseUrl, session or terminal id, HTTP shape, kind; never header or
+// password values): a rollback replayed by a fresh process loads that
+// record, resolves the remote by name from its own config (falling back to
+// the persisted baseUrl), and can still abort/interrupt the staged target
+// instead of reporting nothing staged. Delivering a handoff from a fresh
+// process stays impossible because the handoff text itself is not persisted.
 //
 // Routing is by migrate kind: "opencode" goes to the first reachable
 // configured opencode remote (probe selects it, stage reuses the selection),
@@ -459,6 +463,11 @@ export interface RealMigratePorts {
 /** Inbox ref that queued entries re-point to for a lane migrated to `to`. */
 export function migrateInboxTargetRef(laneKey: string, to: MigrateKind): string {
   return `${laneKey}:${to}`
+}
+
+/** Persisted staged-target record: <dataDir>/dori/migrations/<lane>.staged.json. */
+export function migrateStagedStatePath(dataDir: string, laneKey: string): string {
+  return join(dataDir, "dori", "migrations", `${laneKey.replace(/[^A-Za-z0-9._-]/g, "_")}.staged.json`)
 }
 
 function isRecordValue(value: unknown): value is Record<string, unknown> {
@@ -682,6 +691,66 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
   const selectedRemotes = new Map<string, NormalizedMigrateRemote>()
   const selectedShapes = new Map<string, MigrateHttpShape>()
 
+  const stagedStatePath = (laneKey: string): string =>
+    join(doriRoot, "migrations", `${laneKey.replace(/[^A-Za-z0-9._-]/g, "_")}.staged.json`)
+
+  const persistStaged = (laneKey: string): void => {
+    const target = staged.get(laneKey)
+    if (target === undefined) return
+    try {
+      atomicWriteJson(stagedStatePath(laneKey), {
+        laneKey,
+        kind: target.kind,
+        ...(target.remote !== undefined ? { remoteName: target.remote.name, baseUrl: target.remote.baseUrl } : {}),
+        ...(target.sessionId !== undefined ? { sessionId: target.sessionId } : {}),
+        ...(target.terminalId !== undefined ? { terminalId: target.terminalId } : {}),
+        ...(target.shape !== undefined ? { shape: target.shape } : {}),
+      })
+    } catch {
+      // Persistence is best effort; the in-memory staged map still serves
+      // this factory instance, and rollback stays honest about that limit.
+    }
+  }
+
+  const clearPersistedStaged = (laneKey: string): void => {
+    try {
+      rmSync(stagedStatePath(laneKey), { force: true })
+    } catch {
+      // Best effort: a stale record only risks a redundant abort attempt.
+    }
+  }
+
+  const loadPersistedStaged = (laneKey: string): StagedMigrateTarget | undefined => {
+    const raw = readJsonSafe<unknown>(stagedStatePath(laneKey))
+    if (!isRecordValue(raw)) return undefined
+    const kind = normalizeMigrateKind(raw["kind"])
+    if (kind === undefined) return undefined
+    const sessionId = trimmedValue(raw["sessionId"])
+    const terminalId = trimmedValue(raw["terminalId"])
+    if (sessionId === undefined && terminalId === undefined) return undefined
+    const shapeRaw = raw["shape"]
+    const shape: MigrateHttpShape | undefined = shapeRaw === "v1" || shapeRaw === "v2" ? shapeRaw : undefined
+    let remote: NormalizedMigrateRemote | undefined
+    if (sessionId !== undefined) {
+      const remoteName = trimmedValue(raw["remoteName"])
+      const baseUrl = trimmedValue(raw["baseUrl"])
+      remote =
+        remotes.find((candidate) => remoteName !== undefined && candidate.name === remoteName) ??
+        (baseUrl !== undefined ? { name: remoteName ?? "remote", baseUrl: baseUrl.replace(/\/+$/, "") } : undefined)
+      if (remote === undefined) return undefined
+    }
+    return {
+      kind,
+      ...(remote !== undefined ? { remote } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(terminalId !== undefined ? { terminalId } : {}),
+      ...(shape !== undefined ? { shape } : {}),
+    }
+  }
+
+  const stagedTargetOf = (laneKey: string): StagedMigrateTarget | undefined =>
+    staged.get(laneKey) ?? loadPersistedStaged(laneKey)
+
   const isTerminalKind = (kind: MigrateKind): boolean =>
     kind === "hc" || kind === "herdr" || terminalNames.has(kind.toLowerCase())
 
@@ -722,7 +791,7 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
   }
 
   async function probeOpencode(laneKey: string): Promise<MigrateTargetAvailability> {
-    const existing = staged.get(laneKey)
+    const existing = stagedTargetOf(laneKey)
     if (existing?.sessionId !== undefined && existing.remote !== undefined) {
       const remote = existing.remote
       const sessionId = existing.sessionId
@@ -785,7 +854,7 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
 
   async function probeTerminal(laneKey: string, kind: MigrateKind): Promise<MigrateTargetAvailability> {
     const binaryName = kind === "herdr" ? "herdr" : "hc"
-    const existing = staged.get(laneKey)
+    const existing = stagedTargetOf(laneKey)
     if (existing?.terminalId !== undefined) {
       if (termPort?.read !== undefined) {
         try {
@@ -911,6 +980,7 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
     selectedRemotes.set(input.laneKey, remote)
     selectedShapes.set(input.laneKey, shape)
     staged.set(input.laneKey, { kind: input.to, remote, sessionId, shape })
+    persistStaged(input.laneKey)
     return { ok: true }
   }
 
@@ -943,6 +1013,7 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
       throw new Error(`stage-target failed: terminal run returned no terminal id for lane "${input.laneKey}"`)
     }
     staged.set(input.laneKey, { kind: input.to, terminalId })
+    persistStaged(input.laneKey)
     return { ok: true }
   }
 
@@ -1016,7 +1087,7 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
       return { ok: true }
     }
     if (input.step === "retract-handoff" || input.step === "deliver-handoff") {
-      const target = staged.get(laneKey)
+      const target = stagedTargetOf(laneKey)
       if (target !== undefined) {
         await abortStagedOpencode(target)
         await interruptStagedTerminal(target)
@@ -1024,11 +1095,12 @@ export function createRealMigrateLanePort(deps: RealMigrateLanePortDeps): Migrat
       return { ok: true }
     }
     if (input.step === "unstage-target" || input.step === "stage-target") {
-      const target = staged.get(laneKey)
+      const target = stagedTargetOf(laneKey)
       if (target !== undefined) {
         await abortStagedOpencode(target)
         await interruptStagedTerminal(target)
         staged.delete(laneKey)
+        clearPersistedStaged(laneKey)
       }
       return { ok: true }
     }

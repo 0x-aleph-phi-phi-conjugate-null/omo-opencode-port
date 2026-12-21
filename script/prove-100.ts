@@ -35,9 +35,9 @@ const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("
 // registration named exactly btw stays banned).
 // Missing microliths FAIL loudly here until they are wired into the registry.
 const mod = await import("../src/index.ts")
-const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault", "monitor", "btw-side", "no-sisyphus-gpt", "agent-usage-reminder", "directory-readme-injector"]
+const expectedMicroliths = ["account", "agent-usage-reminder", "boulder", "browser", "browser-bridge", "btw-side", "bunshin", "cold-wake", "comment-checker", "computer-use", "desktop-toolkit", "device-bootstrap", "device-relay-protocol", "directory-readme-injector", "dori-gate", "dori-lanes", "dori-messenger", "dori-watchers", "fallback", "fleet", "goal", "hashline", "isolation", "keyword-modes", "kibitzer", "lane-runtime", "lifecycle", "lsp", "memory", "mesh-pairing", "mesh-vault", "monitor", "multi-account", "no-sisyphus-gpt", "openclaw", "orchestration", "planner", "relay", "remote-exec", "remote-sessions", "rules-injector", "skills-runtime", "swarm", "sync", "teams", "telemetry", "term-gateway", "tmux", "ulw-execute", "ulw-loop", "ulw-research", "workflow-dag"]
 const names = mod.createRegistry().names()
-check("A microlith registry == 51 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("A microlith registry == 52 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 
 // --- B. Composed tools: exactly the 158 allowlisted tools ---
 // 69 host-proven tools plus the new microlith claims on disk (browser-bridge
@@ -48,9 +48,9 @@ check("A microlith registry == 51 expected", JSON.stringify([...names].sort()) =
 // monitor 4).
 const { createFakeHost } = await import("../src/testing/fake-host.ts")
 const hooks = await mod.server({ client: createFakeHost(), directory: "/tmp", worktree: "/tmp" })
-const expectedTools = ["account_profiles", "account_status", "backlog_add", "backlog_import", "backlog_list", "boulder_set_todos", "boulder_status", "browser_bridge_attach", "browser_bridge_click", "browser_bridge_evaluate", "browser_bridge_list_targets", "browser_bridge_navigate", "browser_bridge_screenshot", "browser_bridge_state", "browser_bridge_status", "browser_bridge_stop", "browser_bridge_type", "browser_status", "bunshin_fanout", "bunshin_mint_capability", "bunshin_policy", "bunshin_result", "cold_wake", "cold_wake_status", "comment_check", "computer", "computer_resume", "computer_status", "computer_stop", "create_goal", "desktop_clipboard_read", "desktop_clipboard_write", "desktop_notify", "desktop_open", "desktop_show_html", "desktop_status", "desktop_toolkit", "desktop_window_activate", "desktop_windows", "device_bootstrap", "device_bootstrap_status", "device_relay_status", "doctor", "duty_resume", "duty_status", "duty_stop", "fleet_fanout", "fleet_list", "fleet_stats", "file_fetch", "file_parse_ref", "get_goal", "hashline_edit", "hashline_tag", "isolated_spawn", "kibitzer_drain", "kibitzer_enqueue", "kibitzer_grep", "kibitzer_memory_search", "kibitzer_nudge", "kibitzer_read", "kibitzer_session_entries", "kibitzer_status", "lane_claim_done", "lane_checkpoint", "lane_done", "lane_merge", "lane_object_done", "lane_probe", "lane_read", "lane_ready", "lane_report", "lane_review", "lane_sessions", "lane_start", "lane_status", "lane_verify_pr", "loop_status", "lsp_status", "memory_agreements", "memory_dream", "memory_facts", "memory_list", "memory_palace", "memory_people", "memory_recall", "memory_reflect", "memory_remember", "memory_search", "mesh_pair", "mesh_revoke", "mesh_status", "messenger_send", "messenger_status", "messenger_transcribe", "monitor_list", "monitor_output", "monitor_start", "monitor_stop", "net_close", "net_connect", "net_forward", "openclaw_dispatch", "relay_dispatch", "relay_result", "relay_status", "remote_create", "remote_exec", "remote_file_edit", "remote_file_list", "remote_file_read", "remote_file_write", "remote_interrupt", "remote_list", "remote_prompt", "remote_status", "restore_status", "setup_plan", "sync_approve", "sync_enable", "sync_pull", "sync_push", "sync_recover", "sync_status", "task_cancel", "task_create", "task_get", "task_list", "task_output", "task_send", "task_update", "team_create", "team_delete", "team_list", "team_send_message", "team_status", "team_task_create", "team_task_get", "team_task_list", "team_task_update", "telemetry_status", "term_list", "term_read", "term_run", "term_send", "term_wait", "tmux_capture", "tmux_send", "tmux_status", "ulw_execute", "ulw_loop", "ulw_research", "update_goal", "update_status", "vault_read", "vault_status", "vault_write", "workflow"]
+const expectedTools = ["account_profiles", "account_status", "backlog_add", "backlog_import", "backlog_list", "boulder_set_todos", "boulder_status", "browser_bridge_attach", "browser_bridge_click", "browser_bridge_evaluate", "browser_bridge_list_targets", "browser_bridge_navigate", "browser_bridge_screenshot", "browser_bridge_state", "browser_bridge_status", "browser_bridge_stop", "browser_bridge_type", "browser_status", "bunshin_fanout", "bunshin_mint_capability", "bunshin_policy", "bunshin_result", "cold_wake", "cold_wake_status", "comment_check", "computer", "computer_resume", "computer_status", "computer_stop", "create_goal", "desktop_clipboard_read", "desktop_clipboard_write", "desktop_notify", "desktop_open", "desktop_show_html", "desktop_status", "desktop_toolkit", "desktop_window_activate", "desktop_windows", "device_bootstrap", "device_bootstrap_status", "device_relay_status", "doctor", "duty_resume", "duty_status", "duty_stop", "file_fetch", "file_parse_ref", "fleet_fanout", "fleet_list", "fleet_stats", "get_goal", "hashline_edit", "hashline_tag", "isolated_spawn", "kibitzer_drain", "kibitzer_enqueue", "kibitzer_grep", "kibitzer_memory_search", "kibitzer_nudge", "kibitzer_read", "kibitzer_session_entries", "kibitzer_status", "lane_checkpoint", "lane_claim_done", "lane_done", "lane_merge", "lane_object_done", "lane_probe", "lane_read", "lane_ready", "lane_report", "lane_review", "lane_sessions", "lane_start", "lane_status", "lane_verify_pr", "loop_status", "lsp_status", "memory_agreements", "memory_dream", "memory_facts", "memory_list", "memory_palace", "memory_people", "memory_recall", "memory_reflect", "memory_remember", "memory_search", "mesh_pair", "mesh_revoke", "mesh_status", "messenger_send", "messenger_status", "messenger_transcribe", "monitor_list", "monitor_output", "monitor_start", "monitor_stop", "net_close", "net_connect", "net_forward", "openclaw_dispatch", "relay_dispatch", "relay_result", "relay_status", "remote_create", "remote_exec", "remote_file_edit", "remote_file_list", "remote_file_read", "remote_file_write", "remote_interrupt", "remote_list", "remote_prompt", "remote_status", "restore_status", "setup_plan", "swarm_ask_answer", "swarm_ask_list", "swarm_cloud_goal_create", "swarm_cloud_goal_list", "swarm_cloud_status", "swarm_codemode_batch", "swarm_compact_read", "swarm_create", "swarm_drive_history", "swarm_drive_read", "swarm_drive_write", "swarm_execute", "swarm_issue_claim", "swarm_issue_create", "swarm_issue_update", "swarm_launch_crew", "swarm_raise_limit", "swarm_record_spend", "swarm_send_message", "swarm_status", "swarm_verify_prepare", "swarm_verify_record", "swarm_wake_enqueue", "swarm_wake_flush", "sync_approve", "sync_enable", "sync_pull", "sync_push", "sync_recover", "sync_status", "task_cancel", "task_create", "task_get", "task_list", "task_output", "task_send", "task_update", "team_create", "team_delete", "team_list", "team_send_message", "team_status", "team_task_create", "team_task_get", "team_task_list", "team_task_update", "telemetry_status", "term_list", "term_read", "term_run", "term_send", "term_wait", "tmux_capture", "tmux_send", "tmux_status", "ulw_execute", "ulw_loop", "ulw_research", "update_goal", "update_status", "vault_read", "vault_status", "vault_write", "workflow"]
 const actualTools = Object.keys(hooks.tool ?? {}).sort()
-check("B composed tools == 158 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
+check("B composed tools == 182 expected", JSON.stringify(actualTools) === JSON.stringify([...expectedTools].sort()), `${actualTools.length} tools`)
 
 // --- C. Skills: 31 staged (20 shared + 7 senpi + own-source dori-mode and
 // doriterm trio). Staging copies FULL source trees (root files +
@@ -141,7 +141,7 @@ const census = mod.createRegistry().census()
 const allNames = [...census.features, ...census.tools, ...census.agents, ...census.commands, ...census.mcps, ...census.skills, ...actualTools]
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
 const FORBIDDEN_REMAINING = /^btw$/
-check("E microlith registry == 51 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("E microlith registry == 52 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 check("E2 no legacy Senpi tool spellings (omo_desktop_toolkit/omo_browser_bridge/remote_attach/omo_remote)", ![...census.tools, ...actualTools].some((t) => LEGACY_TOOL_NAME.test(t)))
 check("E3 exactly-btw registration absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
 
@@ -865,6 +865,149 @@ try {
   )
 } catch (err) {
   check("K9 btw-side boundary+guard: system boundary with canary injected, task blocked in side, task passes in main", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K10. Live messenger + STT + prompts (gap closure): the shipped
+// feature list carries a default argv STT runner, the live aggregator
+// builds slack socket-mode + discord gateway watchers with presence
+// ports, and the generic dori prompt loader returns duty and nudge ---
+try {
+  const { createDefaultMessengerWatchers } = await import("../src/daemon/messenger-live.ts")
+  const { loadDoriPrompts } = await import("../src/prompts/ultrawork-prompts.ts")
+  const messengerFeature = mod.allMicroFeatures().find((f) => f.name === "dori-messenger")
+  type K10Tool = { execute(args: Record<string, unknown>, ctx: { sessionID: string; ask(input: unknown): Promise<unknown>; abort(): void }): Promise<unknown> }
+  const k10ToolCtx: Parameters<K10Tool["execute"]>[1] = { sessionID: "ses-k10", ask: async () => undefined, abort: () => {} }
+  const asRec10 = (value: unknown): Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  const dataDir10 = mkdtempSync(join(tmpdir(), "k10-data-"))
+  type K10Ctx = Parameters<NonNullable<typeof messengerFeature>["init"]>[0]
+  const fakeSession10: Record<string, unknown> = {
+    prompt: async () => null,
+    promptAsync: async () => null,
+    abort: async () => null,
+    list: async () => [],
+    get: async () => null,
+    messages: async () => [],
+  }
+  const reg10 = messengerFeature !== undefined
+    ? await messengerFeature.init({
+        log: () => {},
+        location: { directory: dataDir10, worktree: dataDir10 },
+        options: {},
+        config: {},
+        client: { session: fakeSession10 } as unknown as K10Ctx["client"],
+        storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+        paths: { agentDir: dataDir10, dataDir: dataDir10, projectDir: dataDir10 },
+        injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+        services: new Map<string, unknown>(),
+        deferStartupWork: () => {},
+      } as K10Ctx)
+    : undefined
+  const tools10 = reg10?.tools as Record<string, K10Tool> | undefined
+  const status10 = tools10?.["messenger_status"] !== undefined
+    ? asRec10(await tools10["messenger_status"]!.execute({}, k10ToolCtx))
+    : {}
+  const live10 = createDefaultMessengerWatchers({
+    config: {
+      platforms: {
+        slack: { tokenRef: "env:SLACK_BOT_TOKEN", appTokenRef: "env:SLACK_APP_TOKEN" },
+        discord: { tokenRef: "env:DISCORD_BOT_TOKEN" },
+      },
+    },
+    env: { SLACK_BOT_TOKEN: "x", SLACK_APP_TOKEN: "y", DISCORD_BOT_TOKEN: "z" },
+    fetchFn: (async () => new Response(JSON.stringify({ ok: true, url: "wss://fake" }), { status: 200 })) as unknown as typeof fetch,
+    socketFactory: () => ({ send: () => {}, close: () => {}, addEventListener: () => {} }),
+  })
+  const prompts10 = loadDoriPrompts()
+  const ok =
+    status10["sttRunnerPresent"] === true &&
+    live10.watchRunners.slack !== undefined &&
+    live10.watchRunners.discord !== undefined &&
+    live10.presencePorts.slack !== undefined &&
+    live10.presencePorts.discord !== undefined &&
+    typeof prompts10["duty"] === "string" &&
+    typeof prompts10["nudge"] === "string"
+  live10.close()
+  rmSync(dataDir10, { recursive: true, force: true })
+  check(
+    "K10 live messenger+STT+prompts: shipped stt runner present, socket/gateway watchers + presence built, duty/nudge loaded",
+    ok,
+    ok ? "sttRunnerPresent, slack=socket-mode discord=gateway presence both, duty+nudge assets" : `status=${JSON.stringify(status10)} summary=${live10.summary.join(",")}`,
+  )
+} catch (err) {
+  check("K10 live messenger+STT+prompts: shipped stt runner present, socket/gateway watchers + presence built, duty/nudge loaded", false, err instanceof Error ? err.message : String(err))
+}
+
+// --- K11. Web Push wire (gap closure): a VAPID-signed RFC 8291 POST to a
+// fake push service decrypts independently to the exact payload ---
+try {
+  const crypto10 = await import("node:crypto")
+  const { createWebPushSender } = await import("../src/daemon/push-sender.ts")
+  const receiverPair = crypto10.generateKeyPairSync("ec", { namedCurve: "P-256" })
+  const receiverPubJwk = receiverPair.publicKey.export({ format: "jwk" }) as { x: string; y: string }
+  const receiverPubBytes = Buffer.concat([
+    Buffer.from([0x04]),
+    Buffer.from(receiverPubJwk.x, "base64url"),
+    Buffer.from(receiverPubJwk.y, "base64url"),
+  ])
+  const vapidPair = crypto10.generateKeyPairSync("ec", { namedCurve: "P-256" })
+  const vapidPrivJwk = vapidPair.privateKey.export({ format: "jwk" }) as { d: string }
+  const receiverSub = {
+    id: "k11-sub",
+    endpoint: "https://push.example.com/send/k11",
+    keys: { p256dh: receiverPubBytes.toString("base64url"), auth: crypto10.randomBytes(16).toString("base64url") },
+    createdAt: new Date(0).toISOString(),
+  }
+  let capturedBody: Uint8Array | undefined
+  let capturedAuth = ""
+  const sender11 = createWebPushSender({
+    env: { OMO_PUSH_VAPID_PRIVATE_KEY: vapidPrivJwk.d, OMO_PUSH_VAPID_SUBJECT: "mailto:ops@example.com" },
+    fetchFn: (async (_url: unknown, init?: RequestInit) => {
+      capturedBody = init?.body as Uint8Array
+      capturedAuth = String((init?.headers as Record<string, string>)["Authorization"] ?? "")
+      return new Response(null, { status: 201 })
+    }) as unknown as typeof fetch,
+  })
+  const payload11 = { title: "Lane ready: k11", laneKey: "k11", status: "ready", at: 1_700_000_000_000 }
+  await sender11.send(receiverSub, payload11)
+  // Independent RFC 8291 decryption with the receiver private key.
+  const wire = Buffer.from(capturedBody ?? new Uint8Array())
+  const salt11 = wire.subarray(0, 16)
+  const senderPub11 = wire.subarray(21, 86)
+  const cipher11 = wire.subarray(86)
+  const senderPubKey11 = crypto10.createPublicKey({
+    key: {
+      kty: "EC",
+      crv: "P-256",
+      x: Buffer.from(senderPub11.subarray(1, 33)).toString("base64url"),
+      y: Buffer.from(senderPub11.subarray(33, 65)).toString("base64url"),
+    },
+    format: "jwk",
+  })
+  const shared11 = crypto10.diffieHellman({ privateKey: receiverPair.privateKey, publicKey: senderPubKey11 })
+  const ikm11 = Buffer.from(
+    crypto10.hkdfSync(
+      "sha256",
+      shared11,
+      Buffer.from(receiverSub.keys.auth, "base64url"),
+      Buffer.concat([Buffer.from("WebPushInfo\0", "utf8"), receiverPubBytes, senderPub11]),
+      32,
+    ),
+  )
+  const cek11 = Buffer.from(crypto10.hkdfSync("sha256", ikm11, salt11, Buffer.from("Content-Encoding: aes128gcm\0", "utf8"), 16))
+  const nonce11 = Buffer.from(crypto10.hkdfSync("sha256", ikm11, salt11, Buffer.from("Content-Encoding: nonce\0", "utf8"), 12))
+  const decipher11 = crypto10.createDecipheriv("aes-128-gcm", cek11, nonce11)
+  decipher11.setAuthTag(cipher11.subarray(cipher11.length - 16))
+  const plain11 = Buffer.concat([decipher11.update(cipher11.subarray(0, cipher11.length - 16)), decipher11.final()])
+  const text11 = plain11.subarray(0, plain11.length - 1).toString("utf8")
+  const ok = text11 === JSON.stringify(payload11) && capturedAuth.startsWith("vapid t=")
+  check(
+    "K11 web push wire: VAPID-signed RFC8291 body decrypts independently to the exact payload",
+    ok,
+    ok ? "decrypted payload matches, Authorization vapid present" : `text=${text11} auth=${capturedAuth.slice(0, 24)}`,
+  )
+} catch (err) {
+  check("K11 web push wire: VAPID-signed RFC8291 body decrypts independently to the exact payload", false, err instanceof Error ? err.message : String(err))
 }
 
 console.log(`\nPROOF RESULT: ${pass} PASS, ${fail} FAIL`)

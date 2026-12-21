@@ -3,6 +3,7 @@ import { ackDelivery, enqueueDelivery, listDeliveries, pendingCount } from "./qu
 import { handleDoriDaemonRoute, type DoriTimersStatusSource } from "./dori-timers.ts"
 import { handleMessengerDaemonRoute, type MessengerLoopsHandle } from "./messenger-loops.ts"
 import { handlePushRoute } from "./push.ts"
+import { handlePushNotifyRoute, type PushDeliveryHandle } from "./push-sender.ts"
 
 export interface StartDeviceDaemonOptions {
   agentDir: string
@@ -16,6 +17,22 @@ export interface StartDeviceDaemonOptions {
   allowLan?: boolean
   timers?: unknown
   messenger?: unknown
+  /**
+   * Shared secret an external messenger bridge must present in the
+   * x-omo-webhook-secret header to POST /messenger/inbound/<platform>.
+   * Absent reads OMO_MESSENGER_WEBHOOK_SECRET from the environment at
+   * request time; absent there too means the loopback bind is the only
+   * boundary (documented, never silently LAN-exposed without a secret is
+   * the caller's choice via allowLan).
+   */
+  messengerWebhookSecret?: string
+  /**
+   * Live push delivery deps (see push-sender.ts createPushDelivery): the
+   * sender port and VAPID posture behind POST /push/notify and
+   * GET /push/status. Absent means push delivery is not configured and
+   * /push/notify refuses honestly with sender_not_configured.
+   */
+  push?: unknown
 }
 
 export interface DeviceDaemonHandle {
@@ -60,6 +77,8 @@ async function handleRequest(
   timers?: unknown,
   messenger?: unknown,
   dataDir?: string,
+  messengerWebhookSecret?: string,
+  push?: unknown,
 ): Promise<Response> {
   const url = new URL(req.url)
   const path = url.pathname.length > 1 && url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname
@@ -140,10 +159,50 @@ async function handleRequest(
   // Messenger status is disjoint from the dori and push paths, so dispatch
   // order relative to them is flexible; placing it after the dori block and
   // before push/404 keeps the existing routes evaluated first.
-  const messengerRouted = handleMessengerDaemonRoute(path, method, {
-    handle: (messenger ?? null) as MessengerLoopsHandle | null,
-  })
-  if (messengerRouted !== undefined) return jsonResponse(messengerRouted.body, messengerRouted.status)
+  if (path === "/messenger/status" || path.startsWith("/messenger/inbound/")) {
+    let parsedBody: unknown
+    if (method === "POST") {
+      const text = await req.text()
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return errorResponse("body too large", 413)
+      if (text.trim() !== "") {
+        try {
+          parsedBody = JSON.parse(text) as unknown
+        } catch {
+          return errorResponse("invalid JSON body", 400)
+        }
+      }
+    }
+    const messengerRouted = handleMessengerDaemonRoute(path, method, {
+      handle: (messenger ?? null) as MessengerLoopsHandle | null,
+      ...(parsedBody !== undefined ? { body: parsedBody } : {}),
+      webhookSecret: messengerWebhookSecret ?? process.env.OMO_MESSENGER_WEBHOOK_SECRET ?? "",
+      providedSecret:
+        req.headers.get("x-omo-webhook-secret") ?? req.headers.get("x-webhook-secret") ?? undefined,
+    })
+    if (messengerRouted !== undefined) return jsonResponse(messengerRouted.body, messengerRouted.status)
+  }
+
+  if (path === "/push/notify" || path === "/push/status") {
+    let parsedBody: unknown
+    if (method === "POST") {
+      const text = await req.text()
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return errorResponse("body too large", 413)
+      if (text.trim() !== "") {
+        try {
+          parsedBody = JSON.parse(text) as unknown
+        } catch {
+          return errorResponse("invalid JSON body", 400)
+        }
+      }
+    }
+    const routed = await handlePushNotifyRoute(path, method, {
+      delivery: (push ?? null) as PushDeliveryHandle | null,
+      agentDir,
+      ...(dataDir !== undefined ? { dataDir } : {}),
+      body: parsedBody,
+    })
+    if (routed !== undefined) return jsonResponse(routed.body, routed.status)
+  }
 
   if (path === "/push/subscribe" || path === "/push/subscriptions") {
     let parsedBody: unknown
@@ -193,13 +252,16 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
   const agentDir = opts.agentDir
   const timers = opts.timers
   const messenger = opts.messenger
+  const messengerWebhookSecret =
+    typeof opts.messengerWebhookSecret === "string" ? opts.messengerWebhookSecret : undefined
+  const push = opts.push
   const dataDir = typeof opts.dataDir === "string" && opts.dataDir !== "" ? opts.dataDir : undefined
   const server = Bun.serve({
     hostname: host,
     port,
     async fetch(req: Request): Promise<Response> {
       try {
-        return await handleRequest(req, agentDir, timers, messenger, dataDir)
+        return await handleRequest(req, agentDir, timers, messenger, dataDir, messengerWebhookSecret, push)
       } catch (error) {
         return errorResponse(errorMessage(error), 500)
       }

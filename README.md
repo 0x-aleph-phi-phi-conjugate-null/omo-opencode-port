@@ -1,6 +1,6 @@
 # OMO, inside OpenCode. One plugin.
 
-I took everything OMO does and rebuilt it as a single OpenCode plugin. Not a wrapper. Not a prompt pack with a logo on it. The actual machinery: Ultrawork, Mass-ULW, memory with a brain (Kibitzer included), computer use, teams, tasks, skills, the works. Twenty eight small modules stitched into one plugin, because that's how you build things that survive contact with reality.
+I took everything OMO does and rebuilt it as a single OpenCode plugin. Not a wrapper. Not a prompt pack with a logo on it. The actual machinery: Ultrawork, Mass-ULW, memory with a brain (Kibitzer included), computer use, teams, tasks, skills, the works. Fifty two small modules stitched into one plugin, because that's how you build things that survive contact with reality.
 
 You type `ulw` and the agent stops acting like an intern. You type `mass-ulw` and it builds a dependency graph and runs the pieces in order. Your memories live in a real git repo with a validation gate in front of them. The computer tool drives a real Rust engine and asks you before it does anything destructive. Every claim in this paragraph is backed by a test in this repo. Run them. I did.
 
@@ -18,7 +18,7 @@ printf 'export { default } from "%s/dist/index.js"\n' "$PWD" > ~/.config/opencod
 for d in assets/skills/*/; do ln -sfn "$PWD/$d" ~/.config/opencode/skills/$(basename "$d"); done
 ```
 
-Restart OpenCode. Done. The plugin registers 69 tools, 3 agents, and 27 skills on its own.
+Restart OpenCode. Done. The plugin registers 182 tools, 5 agents, and 31 staged skills on its own.
 
 Pair a device from a terminal before you use the remote or relay tools:
 
@@ -53,9 +53,9 @@ Computer use has three engines behind one tool: a simple NDJSON port protocol, t
 
 ## What's inside
 
-Twenty eight microliths: keyword modes, planner (markdown-only, enforced in code), ulw-execute, ulw-research, ulw-loop, workflow-dag, orchestration, teams, goal, boulder, memory, kibitzer, computer-use, browser, account, sync, multi-account, skills-runtime, lsp, hashline, rules-injector, comment-checker, tmux, openclaw, telemetry, lifecycle (doctor, setup, update), fallback, isolation.
+Fifty two microliths: keyword modes, planner (markdown-only, enforced in code), ulw-execute, ulw-research, ulw-loop, workflow-dag, orchestration, teams, goal, boulder, memory, kibitzer, computer-use, browser, account, sync, multi-account, skills-runtime, lsp, hashline, rules-injector, comment-checker, tmux, openclaw, telemetry, lifecycle (doctor, setup, update), fallback, isolation, device-relay-protocol, device-bootstrap, cold-wake, desktop-toolkit, browser-bridge, relay, remote-sessions, lane-runtime, term-gateway, dori-lanes, dori-gate, dori-watchers, dori-messenger, mesh-pairing, remote-exec, fleet, bunshin, mesh-vault, monitor, btw-side, no-sisyphus-gpt, agent-usage-reminder, directory-readme-injector, swarm.
 
-Sixty nine tools. Twenty seven skills, byte-identical to their OMO sources, staged by `script/build-assets.ts` with a sha256 check you can run yourself. Six Ultrawork prompt variants, also byte-identical. If a behavior in here sounds reduced, check the tool description; the degradations are written down in the code, not hidden in marketing copy.
+One hundred eighty two tools. Thirty one staged skills, byte-identical to their OMO sources, staged by `script/build-assets.ts` with a sha256 check you can run yourself. Six Ultrawork prompt variants, also byte-identical. If a behavior in here sounds reduced, check the tool description; the degradations are written down in the code, not hidden in marketing copy.
 
 Sync is local and encrypted. Device keys come from memory-core's keyring, payloads travel HPKE-wrapped over a file transport, and a tampered blob fails verification before it touches your repo. The ceremonies that mint trust live in the companion CLI behind a TTY check, because phrases do not belong in tool arguments. Ever.
 
@@ -89,22 +89,22 @@ Dori lanes, gates, watchers, messenger, mesh, and the terminal substrate now run
 - **W1 lane-runtime and term-gateway:** `lane-runtime` probes local, remote, and tmux sessions behind one status vocabulary. `term-gateway` wraps the `hc` CLI for list, run, read, send, and wait. When `hc` is absent the term tools refuse and name the missing binary.
 - **W2 dori-lanes:** lane registry, briefs, reports, checkpoints, and inbox files live under the agent data directory. `lane_start` refuses a brief without placement, `lane_ready` refuses without evidence, and `lane_done` checks the lane is ready and clean before it claims done.
 - **W3 gate, watchers, and TUI:** `dori-gate` pins review receipts to an exact PR head and re-reads `Done =` signals at their sources before trusting them. `dori-watchers` runs the duty and hourly ticks from the companion daemon, with backlog and host guard predicates. The TUI lane board and footer status render from snapshot files.
-- **W4 messenger and prompts:** `dori-messenger` sends through one dispatch tool for Telegram, Slack, and Discord, and tokens stay in token files, never in tool arguments. The dori prompts and the `dori-mode` skill are rewritten own assets. `/dori` is the entry command.
-- **W5 mesh, push, and hardening:** `mesh_pair` and `mesh_revoke` refuse inside the plugin and point at the TTY CLI, which drives stock `doriface-host`. Push subscriptions live in the daemon. Hardening added session migrate and the one-tool `doriterm` MCP claim.
+- **W4 messenger and prompts:** `dori-messenger` sends through one dispatch tool for Telegram, Slack, and Discord, and tokens stay in token files, never in tool arguments. Inbound runs in the companion daemon: Telegram polling, Slack Socket Mode (app token ref), a Discord gateway watch with presence, shell-free argv bridge runners (`watchArgv`), and a webhook ingress (`POST /messenger/inbound/<platform>`, shared secret via `OMO_MESSENGER_WEBHOOK_SECRET`). `messenger_transcribe` executes the configured `sttArgv` shell-free through the default argv STT runner. The dori prompts (lead, review, lane-footer, duty, nudge) load from staged assets through one generic loader, and the `dori-mode` skill is a rewritten own asset. `/dori` is the entry command.
+- **W5 mesh, push, and hardening:** `mesh_pair` and `mesh_revoke` refuse inside the plugin and point at the TTY CLI, which drives stock `doriface-host`. Push subscriptions live in the daemon, and needs-you transitions (a lane entering waiting/ready on a duty tick, or `POST /push/notify`) deliver real RFC 8291 Web Push notifications signed with VAPID keys read from env refs (`OMO_PUSH_VAPID_PRIVATE_KEY`, `OMO_PUSH_VAPID_PUBLIC_KEY`, `OMO_PUSH_VAPID_SUBJECT`); a 404/410 from a push service unsubscribes the dead record. Hardening added session migrate (OpenCode v2 shapes first, v1 fallback, staged targets persisted for fresh-process rollback) and the `doriterm` MCP claim.
 - **W6 remote substrate:** `remote-exec` runs argv-only commands and hash-checked file transfers. `fleet`, `bunshin`, and `mesh-vault` add fanout classification, idempotent executor steps, and secret-ref-only vault reads.
 
-Current counts: 46 microliths, 154 tools, 5 agents, 18 commands, 2 MCPs (`lsp` and `doriterm`), and 31 staged skills. `bun run script/prove-100.ts` reports 28 PASS and 0 FAIL against those counts.
+Current counts: 52 microliths, 182 tools, 5 agents, 19 commands, 2 MCPs (`lsp` and `doriterm`), and 31 staged skills. `bun run script/prove-100.ts` reports 31 PASS and 0 FAIL against those counts (on this machine run it with `OMO_PORT_UPSTREAM_DIR=/home/supreme/omo-oc`, since the older `omo-upstream-dev` snapshot predates the currently staged skill trees).
 
 License gate: see `DORI-LICENSE-GATE.md` in this package. Dori-superagent material is reimplemented here under SUL-1.0 terms. Doriterm code is AGPL-3.0-only and is not vendored into this plugin: `hc` and `doriface-host` run as external user-installed binaries, driven by CLI or loopback.
 
-Honest limits: 39 of the 162 mapped Dori capabilities are impossible on OpenCode surfaces by design and stay out. They are app shells, pane and window layouts, VT rendering, message-stream chrome, embedded browser panes, push receiver UI, and similar host-owned surfaces. A refusal that names an absent `hc` or `doriface-host` binary is correct behavior on a machine without those binaries, not a broken tool. Live dogfood against a real host is complete; see `DOGFOOD-PLAN.md` in the port plan directory. Final gates after the dogfood fix loop: 1602 pass / 0 fail, typecheck clean, prove 28 PASS.
+Honest limits: 39 of the 162 mapped Dori capabilities are impossible on OpenCode surfaces by design and stay out. They are app shells, pane and window layouts, VT rendering, message-stream chrome, embedded browser panes, push receiver UI, and similar host-owned surfaces. A refusal that names an absent `hc` or `doriface-host` binary is correct behavior on a machine without those binaries, not a broken tool. Live dogfood against a real host is complete; see `DOGFOOD-PLAN.md` in the port plan directory. Final gates after the gap-closure pass: 2042 pass / 2 skip / 2 fail by default (the 2 failures are ultrawork-prompt source-resolution against the older omo-upstream-dev snapshot and pass with `OMO_PORT_UPSTREAM_DIR=/home/supreme/omo-oc`), typecheck clean, prove 31 PASS under the same env.
 
 Quickstart: start a lane with `lane_start` using a brief that names its placement, then `lane_report` as work lands, `lane_ready` only when evidence exists, and the gate tools for review and merge. Type `/dori` in chat for the command surface. Watcher control runs through the `duty_status`, `duty_stop`, and `duty_resume` tools. From a terminal, use `omo-port mesh` for pairing ceremonies and the `omo-port heavy` and `omo-port build` groups for heavy slots and build gates.
 
 ## Develop
 
 ```bash
-bun test            # 372 tests
+bun test            # 2046 tests
 bun run typecheck
 bun run script/prove-100.ts
 bun run script/build-assets.ts --check

@@ -107,6 +107,21 @@ export function loadPromptDir(dirName: string, opts: LoadPromptDirOptions = {}):
   }
   return out
 }
+
+/** Staged dori prompt asset names under `assets/prompts/dori/`. */
+export const DORI_PROMPT_NAMES = ["lead", "review", "lane-footer", "duty", "nudge"] as const
+export type DoriPromptName = (typeof DORI_PROMPT_NAMES)[number]
+
+/**
+ * Generic loader for every staged dori prompt asset
+ * (`assets/prompts/dori/*.md`), keyed by file name without extension.
+ * Tolerant like loadPromptDir: missing assets yield {} so callers keep
+ * their inline fallbacks. Covers lead, review, lane-footer, duty, and
+ * nudge; consumers pick the names they need.
+ */
+export function loadDoriPrompts(opts: LoadPromptDirOptions = {}): Partial<Record<DoriPromptName, string>> {
+  return loadPromptDir("dori", opts) as Partial<Record<DoriPromptName, string>>
+}
 const STAGED_DIR = STAGED_DIRS.find((dir) => existsSync(dir)) ?? STAGED_DIRS[0]!
 // Repo source candidates (dev src/prompts and bundle dist layouts), plus
 // upstream-tree roots so the standalone clone finds the sync worktree.
