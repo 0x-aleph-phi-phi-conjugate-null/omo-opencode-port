@@ -15,6 +15,8 @@ export type CrewThread = {
   readonly worktreePath: string
   readonly isolated: boolean
   readonly parentCrewId: string | null
+  /** OpenCode child session dispatched for this crew thread, when launched with a prompt. */
+  readonly childSessionId?: string
   readonly status: "running" | "complete" | "failed"
 }
 

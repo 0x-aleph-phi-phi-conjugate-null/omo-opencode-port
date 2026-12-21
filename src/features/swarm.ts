@@ -98,6 +98,36 @@ function readEnabled(ctx: FeatureContext<SwarmConfig>): boolean {
   return false
 }
 
+// Child-session dispatch, mirroring workflow-dag's default session-runner:
+// session.create({body:{title,parentID,model:{providerID,id}}}) then the
+// prompt gate delivers the prompt. Hosts without session.create fail soft
+// (dispatchError on the result, crew worktree still allocated).
+function resolveSessionCreate(client: unknown): ((input: { body: Record<string, unknown> }) => Promise<unknown>) | undefined {
+  if (!isRecord(client)) return undefined
+  const session = client["session"]
+  if (!isRecord(session)) return undefined
+  const fn = session["create"]
+  if (typeof fn !== "function") return undefined
+  return (input) => (fn as (this: unknown, i: { body: Record<string, unknown> }) => Promise<unknown>).call(session, input)
+}
+function childSessionIdOf(raw: unknown): string | undefined {
+  let cur: unknown = raw
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (typeof cur === "string" && cur.length > 0) return cur
+    if (!isRecord(cur)) return undefined
+    const id = cur["id"] ?? cur["sessionID"] ?? cur["sessionId"]
+    if (typeof id === "string" && id.length > 0) return id
+    cur = cur["data"] ?? cur["session"]
+    if (cur === undefined) return undefined
+  }
+  return undefined
+}
+function modelRefOf(model: string): { providerID: string; id: string } | undefined {
+  const slash = model.indexOf("/")
+  if (slash <= 0 || slash === model.length - 1) return undefined
+  return { providerID: model.slice(0, slash), id: model.slice(slash + 1) }
+}
+
 const WAKE_KINDS: readonly WakeEventKind[] = ["complete", "progress", "failure", "refusal", "ask-open", "archive", "pr-merged"]
 
 export function createSwarmFeature(): MicroFeature<SwarmConfig> {
@@ -250,13 +280,13 @@ export function createSwarmFeature(): MicroFeature<SwarmConfig> {
             }),
         },
         swarm_launch_crew: {
-          description: `Launch one crew thread in its own isolated worktree (the local VM). Runs Captain checks first: model allowlist, spend below cap, crew-memory headroom. Blocked launches return the refusal and open one Ask. ${gatedDesc}`,
+          description: `Launch one crew thread in its own isolated worktree (the local VM) and, when prompt is given, dispatch a real OpenCode subagent session on the given model to do the work there. Runs Captain checks first: model allowlist, spend below cap, crew-memory headroom. Blocked launches return the refusal and open one Ask. ${gatedDesc}`,
           args: schema(
-            { swarm_id: S, crew_id: S, title: S, model: S, memory_gb: N, isolated: B, parent_crew_id: S },
+            { swarm_id: S, crew_id: S, title: S, model: S, prompt: S, memory_gb: N, isolated: B, parent_crew_id: S },
             ["swarm_id", "crew_id", "title", "model"],
           ),
-          execute: async (args) =>
-            guard(() => {
+          execute: async (args, toolCtx) =>
+            guardAsync(async () => {
               const swarmId = strArg(args, "swarm_id", "swarmId")
               const crewId = strArg(args, "crew_id", "crewId")
               const model = strArg(args, "model")
@@ -291,6 +321,42 @@ export function createSwarmFeature(): MicroFeature<SwarmConfig> {
                 parentWorktreePath: parent?.worktreePath ?? null,
                 isolated: boolArg(args, "isolated") ?? false,
               })
+              // Dispatch a real OpenCode subagent session when a prompt is
+              // given. Fail-soft: a host without session.create (or a failed
+              // prompt-gate dispatch) still launches the crew worktree and
+              // reports dispatchError instead of throwing the launch away.
+              const promptText = strArg(args, "prompt")
+              let childSessionId: string | undefined
+              let dispatchError: string | undefined
+              if (promptText) {
+                const create = resolveSessionCreate(ctx.client)
+                if (!create) {
+                  dispatchError = "host client cannot create child sessions: client.session.create is not a function"
+                } else {
+                  try {
+                    const ref = modelRefOf(model)
+                    const created = await create({
+                      body: {
+                        title: `${swarmId}/${crewId}: ${strArg(args, "title")}`,
+                        ...(toolCtx?.sessionID ? { parentID: toolCtx.sessionID } : {}),
+                        ...(ref ? { model: ref } : {}),
+                      },
+                    })
+                    childSessionId = childSessionIdOf(created)
+                    if (!childSessionId) {
+                      dispatchError = "client.session.create returned no session id"
+                    } else {
+                      const text = `You are crew ${crewId} in swarm ${swarmId}. Work in ${alloc.path} (your isolated worktree). Hand off files via swarm_drive_write and claim work via swarm_issue_claim. Task:\n\n${promptText}`
+                      const gate = await ctx.injector.inject({ sessionID: childSessionId, text, source: "swarm" })
+                      if (gate.status !== "dispatched") {
+                        dispatchError = `prompt gate did not dispatch to child session ${childSessionId}: status=${gate.status}`
+                      }
+                    }
+                  } catch (e) {
+                    dispatchError = errMsg(e)
+                  }
+                }
+              }
               const next = store.mutate((s) => ({
                 ...s,
                 runningMemoryGb: s.runningMemoryGb + memoryGb,
@@ -304,11 +370,20 @@ export function createSwarmFeature(): MicroFeature<SwarmConfig> {
                     worktreePath: alloc.path,
                     isolated: alloc.isolated,
                     parentCrewId,
+                    ...(childSessionId ? { childSessionId } : {}),
                     status: "running" as const,
                   },
                 ],
               }))
-              return { ok: true, crewId, worktreePath: alloc.path, isolated: alloc.isolated, status: next.status }
+              return {
+                ok: true,
+                crewId,
+                worktreePath: alloc.path,
+                isolated: alloc.isolated,
+                status: next.status,
+                ...(childSessionId ? { childSessionId } : {}),
+                ...(dispatchError ? { dispatchError } : {}),
+              }
             }),
         },
         swarm_record_spend: {

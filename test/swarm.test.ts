@@ -25,16 +25,24 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function makeCtx(config: SwarmConfig, options: Record<string, unknown> = {}): FeatureContext<SwarmConfig> {
+function makeCtx(
+  config: SwarmConfig,
+  options: Record<string, unknown> = {},
+  deps: { client?: HostClient; inject?: FeatureContext<SwarmConfig>["injector"]["inject"] } = {},
+): FeatureContext<SwarmConfig> {
   return {
-    log: () => {}, location: { directory: root, worktree: root }, options, config, client,
+    log: () => {}, location: { directory: root, worktree: root }, options, config, client: deps.client ?? client,
     storage: new MemStorage(), paths: { agentDir: root, dataDir: root, projectDir: root },
-    injector: { inject: async () => ({ status: "dispatched" as const }), isActive: async () => false },
+    injector: { inject: deps.inject ?? (async () => ({ status: "dispatched" as const })), isActive: async () => false },
     services: new Map(), deferStartupWork: () => {},
   }
 }
-async function toolsFor(config: SwarmConfig, options: Record<string, unknown> = {}): Promise<Record<string, V1ToolDefinition>> {
-  const reg = await createSwarmFeature().init(makeCtx(config, options))
+async function toolsFor(
+  config: SwarmConfig,
+  options: Record<string, unknown> = {},
+  deps: { client?: HostClient; inject?: FeatureContext<SwarmConfig>["injector"]["inject"] } = {},
+): Promise<Record<string, V1ToolDefinition>> {
+  const reg = await createSwarmFeature().init(makeCtx(config, options, deps))
   return (reg.tools ?? {}) as Record<string, V1ToolDefinition>
 }
 async function call(tools: Record<string, V1ToolDefinition>, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -166,6 +174,41 @@ describe("swarm captain flow", () => {
     expect(read["omittedCount"]).toBe(8)
     expect((read["messages"] as { text: string }[])[0]?.text).toBe("m8")
     expect(read["drivePaths"]).toEqual(["briefs/old.md"])
+  })
+
+  it("given a prompt on launch, when host can create child sessions, then a subagent session is dispatched on the crew model and recorded", async () => {
+    const injected: { sessionID: string; text: string }[] = []
+    const dispatchClient: HostClient = {
+      session: {
+        prompt: async () => ({}), promptAsync: async () => ({}), messages: async () => ({}), abort: async () => ({}),
+        create: async () => ({ id: "ses-child-1" }),
+      },
+    }
+    const tools = await toolsFor({ enabled: true }, {}, {
+      client: dispatchClient,
+      inject: async (input) => { injected.push({ sessionID: input.sessionID, text: input.text }); return { status: "dispatched" as const } },
+    })
+    await call(tools, "swarm_create", { swarm_id: "flow7", goal: "g", spend_cap_usd: 100 })
+    const askList = await call(tools, "swarm_ask_list", { swarm_id: "flow7" })
+    const ask = (askList["asks"] as { id: string }[])[0]!
+    await call(tools, "swarm_ask_answer", { swarm_id: "flow7", ask_id: ask.id, status: "approved", actor: "user" })
+    const launched = await call(tools, "swarm_launch_crew", {
+      swarm_id: "flow7", crew_id: "crew-1", title: "scan auth", model: "anthropic/claude-opus-4-5", prompt: "audit src/auth.ts",
+    })
+    expect(launched["childSessionId"]).toBe("ses-child-1")
+    expect(injected).toHaveLength(1)
+    expect(injected[0]?.sessionID).toBe("ses-child-1")
+    expect(injected[0]?.text).toContain("audit src/auth.ts")
+    const status = await call(tools, "swarm_status", { swarm_id: "flow7" })
+    expect((status["crew"] as { childSessionId?: string }[])[0]?.childSessionId).toBe("ses-child-1")
+
+    // No session.create on the host: launch still succeeds, dispatchError reported.
+    const plain = await toolsFor({ enabled: true })
+    const fallback = await call(plain, "swarm_launch_crew", {
+      swarm_id: "flow7", crew_id: "crew-2", title: "manual", model: "anthropic/claude-opus-4-5", prompt: "audit later",
+    })
+    expect(fallback["ok"]).toBe(true)
+    expect(String(fallback["dispatchError"])).toContain("session.create")
   })
 
   it("given same-family verifier, when prepare attempted, then refused; different family with control verdict verifies", async () => {
