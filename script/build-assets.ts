@@ -20,6 +20,12 @@ const SENPI_SKILLS = ["visualize", "give-me-tips", "onboarding", "ultrawork", "u
 // proves the staged file exists; copy mode skips the self-copy and prunes
 // nothing (the staged tree IS the source tree).
 const OWN_SKILLS = ["dori-mode", "doriterm", "doriterm-setup", "doriterm-ultimate"]
+// Hermes skill corpus (W6): 43 bundled + 142 optional trees vendored under
+// assets/skills-hermes/<name>/ (separate root so Hermes names never collide
+// with the 31 shared staged skills). Self-staged like OWN_SKILLS: the staged
+// tree IS the source tree; check mode proves every manifest entry exists.
+const HERMES_SKILLS_DEST = join(PKG_ROOT, "assets/skills-hermes")
+import { STAGING_MANIFEST } from "../src/features/hermes-skills-corpus.ts"
 
 // A staged skill is the FULL source tree (root files + references/ +
 // scripts/ + assets/ + any other subdir), because SKILL.md bodies read
@@ -131,7 +137,16 @@ function ownSkillJobs(): SkillJob[] {
   }))
 }
 
-const skillJobs: SkillJob[] = [...sharedSkillJobs(), ...senpiSkillJobs(), ...ownSkillJobs()]
+function hermesSkillJobs(): SkillJob[] {
+  return [...STAGING_MANIFEST.bundled.entries, ...STAGING_MANIFEST.optional.entries].map((entry) => ({
+    name: entry.name,
+    sourceDir: join(HERMES_SKILLS_DEST, entry.name),
+    destDir: join(HERMES_SKILLS_DEST, entry.name),
+    selfStaged: true,
+  }))
+}
+
+const skillJobs: SkillJob[] = [...sharedSkillJobs(), ...senpiSkillJobs(), ...ownSkillJobs(), ...hermesSkillJobs()]
 
 function jobExpectedFiles(job: SkillJob): string[] {
   const files = collectTreeFiles(job.sourceDir)

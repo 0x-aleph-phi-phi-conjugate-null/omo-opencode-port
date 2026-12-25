@@ -27,8 +27,6 @@ type OpDefinition<I, O> = {
   readonly output?: Schema<O>;
   readonly annotations?: Annotations;
   readonly run: (input: I) => O | Promise<O>;
-  /** The CLI's exit code for a result this op returned (default 0), e.g. 1 for a failed verdict. */
-  readonly exitStatus?: (result: O) => number;
 };
 
 /** An operation: its documentation, its schemas and `invoke`, which validates and then runs. */
@@ -43,7 +41,6 @@ export type AnyOp = {
   readonly output?: { readonly json: JsonSchema };
   readonly annotations?: Annotations;
   readonly invoke: (input: unknown) => Promise<unknown>;
-  exitStatus?(result: unknown): number;
 };
 
 export type Ops = { readonly [name: string]: AnyOp | Ops };

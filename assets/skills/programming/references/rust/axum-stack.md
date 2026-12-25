@@ -23,8 +23,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 color-eyre = "0.6"
 
 # Database
-sqlx = { version = "0.9", features = [
-    "runtime-tokio", "tls-rustls", "postgres", "uuid", "macros",
+sqlx = { version = "0.8", features = [
+    "runtime-tokio-rustls", "postgres", "uuid", "macros",
     "migrate", "json",
 ] }
 
@@ -35,8 +35,7 @@ validator = { version = "0.18", features = ["derive"] }
 
 # Types
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
-jiff = { version = "1", features = ["serde"] }
-jiff-sqlx = "1"
+jiff = { version = "0.1", features = ["serde"] }
 
 # Config
 config = { version = "0.14", features = ["toml", "yaml"] }
@@ -44,8 +43,8 @@ secrecy = { version = "0.10", features = ["serde"] }
 
 # OpenAPI (optional but recommended)
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-axum = "0.2"
-utoipa-swagger-ui = { version = "9", features = ["axum"] }
+utoipa-axum = "0.1"
+utoipa-swagger-ui = { version = "8", features = ["axum"] }
 ```
 
 ## Project structure
@@ -250,7 +249,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health::handler))
         .route("/users", post(users::create_user))
-        .route("/users/{id}", get(users::get_user))
+        .route("/users/:id", get(users::get_user))
         .with_state(state);
 
     Router::new()
@@ -268,10 +267,7 @@ pub fn router(state: AppState) -> Router {
                         .on_response(DefaultOnResponse::new().latency_unit(tower_http::LatencyUnit::Millis)),
                 )
                 .layer(PropagateRequestIdLayer::x_request_id())
-                .layer(TimeoutLayer::with_status_code(
-                    StatusCode::REQUEST_TIMEOUT,
-                    Duration::from_secs(30),
-                ))
+                .layer(TimeoutLayer::new(Duration::from_secs(30)))
                 .layer(CompressionLayer::new())
                 .layer(CorsLayer::permissive()), // tighten in production
         )
@@ -380,18 +376,18 @@ async fn creates_user() {
 
 ```rust
 // src/config.rs
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{Secret, ExposeSecret};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Settings {
     pub bind: String,
     pub db: Database,
-    pub jwt_secret: SecretString,
+    pub jwt_secret: Secret<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Database {
-    pub url: SecretString,
+    pub url: Secret<String>,
     pub max_connections: u32,
 }
 
@@ -409,7 +405,7 @@ impl Settings {
 }
 ```
 
-`SecretString` from the `secrecy` crate hides the value in `Debug`/`Display` to prevent accidental log leakage. Access via `.expose_secret()` only where needed.
+`Secret<T>` from the `secrecy` crate hides the value in `Debug`/`Display` to prevent accidental log leakage. Access via `.expose_secret()` only where needed.
 
 ## OpenAPI (optional)
 

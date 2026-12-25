@@ -2,8 +2,29 @@ import { loadRegistry } from "./registry.ts"
 import { ackDelivery, enqueueDelivery, listDeliveries, pendingCount } from "./queue.ts"
 import { handleDoriDaemonRoute, type DoriTimersStatusSource } from "./dori-timers.ts"
 import { handleMessengerDaemonRoute, type MessengerLoopsHandle } from "./messenger-loops.ts"
+import {
+  createHermesAuthGrantStore,
+  handleHermesAuthCallbackRoute,
+  type HermesAuthGrantStore,
+} from "./hermes-auth-callback.ts"
+import { handleHermesSecretsDaemonRoute } from "./hermes-secrets-route.ts"
 import { handlePushRoute } from "./push.ts"
 import { handlePushNotifyRoute, type PushDeliveryHandle } from "./push-sender.ts"
+import { driveAuxWatchdogs } from "../features/hermes-aux-router.ts"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+import {
+  makeProfileScope,
+  openHermesPersistence,
+  storeLocation,
+} from "../features/hermes-state-db.ts"
+import { createRetentionDriver } from "../features/hermes-retention.ts"
+import { startHermesCronDaemon } from "./hermes-cron.ts"
+import { HermesCronStore } from "../features/hermes-cron-store.ts"
+import { createHermesCronService } from "../features/hermes-cron-engine.ts"
+import { startHermesGatewayDaemon } from "./hermes-gateway.ts"
+import { startHermesTuiRpcServer } from "./hermes-tui-rpc.ts"
+import { buildHermesTuiGatewayMethods } from "../features/hermes-tui-gateway.ts"
 
 export interface StartDeviceDaemonOptions {
   agentDir: string
@@ -156,6 +177,23 @@ async function handleRequest(
     if (routed !== undefined) return jsonResponse(routed.body, routed.status)
   }
 
+  if (path === "/hermes/secrets/check" || path === "/hermes/secrets/scope") {
+    let parsedBody: unknown
+    if (method === "POST") {
+      const text = await req.text()
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return errorResponse("body too large", 413)
+      if (text.trim() !== "") {
+        try {
+          parsedBody = JSON.parse(text) as unknown
+        } catch {
+          return errorResponse("invalid JSON body", 400)
+        }
+      }
+    }
+    const routed = await handleHermesSecretsDaemonRoute(path, method, { env: process.env, body: parsedBody }, parsedBody)
+    if (routed !== undefined) return jsonResponse(routed.body, routed.status)
+  }
+
   // Messenger status is disjoint from the dori and push paths, so dispatch
   // order relative to them is flexible; placing it after the dori block and
   // before push/404 keeps the existing routes evaluated first.
@@ -229,8 +267,30 @@ async function handleRequest(
     if (routed !== undefined) return jsonResponse(routed.body, routed.status)
   }
 
+  // Hermes OAuth callbacks (GET, query-carried): one grant store per
+  // dataDir, module-cached so begin->callback survives across requests.
+  {
+    const storeKey = dataDir ?? agentDir
+    let store = hermesAuthStores.get(storeKey)
+    if (store === undefined) {
+      store = createHermesAuthGrantStore({ dataDir: storeKey })
+      hermesAuthStores.set(storeKey, store)
+    }
+    const query: Record<string, string> = {}
+    for (const [key, value] of url.searchParams.entries()) query[key] = value
+    const routed = await handleHermesAuthCallbackRoute(
+      path,
+      method,
+      { store, query },
+      undefined,
+    )
+    if (routed !== undefined) return jsonResponse(routed.body, routed.status)
+  }
+
   return errorResponse("not found", 404)
 }
+
+const hermesAuthStores = new Map<string, HermesAuthGrantStore>()
 
 /**
  * Starts the companion-daemon HTTP JSON API on loopback by default.
@@ -268,6 +328,47 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
     },
   })
   const actualPort = server.port ?? port
+  // Sole-timer-owner tick: drives Hermes aux stream watchdogs (pure tick
+  // machines) once per second. Fired streams stay registered until their
+  // owner calls finish(); teardown remains the owner's job.
+  let lastRetentionSweepMs = 0
+  const watchdogTimer = setInterval(() => {
+    driveAuxWatchdogs(Date.now())
+    // Retention sweeps (archive/prune/VACUUM gates live in hermes-retention
+    // and self-throttle via state_meta): only when a Hermes state.db already
+    // exists under the hermes home, at most once a minute from this tick.
+    const nowMs = Date.now()
+    if (nowMs - lastRetentionSweepMs >= 60_000) {
+      lastRetentionSweepMs = nowMs
+      try {
+        const scope = makeProfileScope(join(dataDir ?? agentDir, "hermes"))
+        if (existsSync(storeLocation(scope))) {
+          createRetentionDriver(openHermesPersistence(scope)).tick()
+        }
+      } catch {
+        // Retention tick is fail-open; the next tick retries.
+      }
+    }
+  }, 1000)
+  watchdogTimer.unref?.()
+  // Hermes cron daemon (sole owner of its 60s interval): ticks the cron
+  // engine over the per-profile store. Turn/delivery deps are absent in
+  // standalone daemon mode, so due jobs refuse by exact dep name inside
+  // the tick instead of advancing - fail-open and counted by the daemon.
+  const cronStore = new HermesCronStore(join(dataDir ?? agentDir, "hermes"))
+  const cronDaemon = startHermesCronDaemon({
+    tick: (nowMs) => createHermesCronService({ store: cronStore }).tick(nowMs),
+  })
+  // Hermes gateway daemon on its own loopback port (46 api routes +
+  // webhooks; token-gated by env:HERMES_API_SERVER_KEY ref, absent token
+  // means every request 401s by exact code - never an open surface).
+  const gatewayDaemon = startHermesGatewayDaemon({})
+  // Hermes TUI RPC (307 methods) on its own loopback port; token floor:
+  // HERMES_TUI_RPC_TOKEN env value gates every call (absent = all refused).
+  const tuiRpcDaemon = startHermesTuiRpcServer({
+    methods: buildHermesTuiGatewayMethods({}),
+    token: process.env["HERMES_TUI_RPC_TOKEN"],
+  })
   let closed = false
   return {
     baseUrl: `http://${displayHost(host)}:${actualPort}`,
@@ -275,6 +376,10 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
     async close(): Promise<void> {
       if (closed) return
       closed = true
+      clearInterval(watchdogTimer)
+      cronDaemon.stop()
+      gatewayDaemon.close()
+      await tuiRpcDaemon.close()
       await server.stop(true)
     },
   }

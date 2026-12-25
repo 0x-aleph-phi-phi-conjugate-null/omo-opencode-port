@@ -14,14 +14,6 @@ import {
   ensureIsolation,
 } from "@oh-my-opencode/isolation-core"
 import { defineFeature, type MicroFeature, type Registration } from "../kernel/micro-feature.ts"
-import {
-  allowedChainEntries,
-  allowedProvidersRefusal,
-  disallowedProvider,
-  narrowAllowedProviders,
-  parseAllowedProviders,
-  readAllowedProvidersFrom,
-} from "../kernel/allowed-providers.ts"
 
 // fallback: reactive model fallback on failure events. V1 hosts emit
 // "session.error" with a properties payload; V2 hosts emit
@@ -100,17 +92,11 @@ export interface FallbackParamsConfig {
 
 export interface FallbackConfig {
   chains?: Record<string, string[]>
-  /** Per-rung detail by chain key then model ref: reasoning kept across a switch (upstream #9918). */
-  chainDetails?: Record<string, Record<string, { reasoning?: string }>>
-  /** task.allowedProviders section-local copy; the canonical read is the omo.json task block. */
-  allowedProviders?: readonly string[]
   params?: FallbackParamsConfig
 }
 
 export interface FallbackFeatureDeps {
   switchModel?: SwitchModelPort | ((input: SwitchModelInput) => Promise<unknown> | unknown)
-  /** Test seam / host injection for task.allowedProviders; unset reads ctx options/config. */
-  allowedProviders?: readonly string[]
 }
 
 export const MODEL_SWITCHER_KEY = "model-switcher"
@@ -196,45 +182,17 @@ function paramsConfigOf(ctx: { config: FallbackConfig; options: Record<string, u
   return mergeParamsConfig(fromOptions, fromDurable)
 }
 
-export function parseFallbackConfig(input: unknown): FallbackConfig {
+function parseFallbackConfig(input: unknown): FallbackConfig {
   if (!isRecord(input)) return {}
   const out: FallbackConfig = {}
   const raw = input["chains"]
   if (isRecord(raw)) {
     const chains: Record<string, string[]> = {}
-    const chainDetails: Record<string, Record<string, { reasoning?: string }>> = {}
     for (const [key, value] of Object.entries(raw)) {
-      if (!Array.isArray(value)) continue
-      const refs: string[] = []
-      for (const entry of value) {
-        if (typeof entry === "string" && entry.length > 0) {
-          refs.push(entry)
-        } else if (isRecord(entry)) {
-          // Object rung: {model, reasoning?} or {providerID, modelID|id, reasoning?}.
-          const modelRef =
-            strField(entry, "model") ??
-            (() => {
-              const providerID = strField(entry, "providerID")
-              const modelID = strField(entry, "modelID") ?? strField(entry, "id")
-              return providerID && modelID ? `${providerID}/${modelID}` : modelID
-            })()
-          if (modelRef) {
-            refs.push(modelRef)
-            const reasoning = strField(entry, "reasoning") ?? strField(entry, "reasoningEffort")
-            if (reasoning) {
-              const details = chainDetails[key] ?? (chainDetails[key] = {})
-              details[modelRef] = { reasoning }
-            }
-          }
-        }
-      }
-      chains[key] = refs
+      if (Array.isArray(value)) chains[key] = value.filter((v): v is string => typeof v === "string")
     }
     out.chains = chains
-    if (Object.keys(chainDetails).length > 0) out.chainDetails = chainDetails
   }
-  const allowed = parseAllowedProviders(input["allowedProviders"])
-  if (allowed !== undefined) out.allowedProviders = allowed
   const params = parseParamsConfig(input["params"])
   if (params) out.params = params
   return out
@@ -410,10 +368,7 @@ function errorViewOf(input: unknown): SessionErrorView | undefined {
   }
 }
 
-function chainEntryFor(
-  config: FallbackConfig,
-  view: SessionErrorView,
-): { key: string; chain: string[] } | undefined {
+function chainFor(config: FallbackConfig, view: SessionErrorView): string[] | undefined {
   const chains = config.chains ?? {}
   const providerID = view.providerID ?? ""
   const modelID = view.modelID ?? ""
@@ -425,13 +380,9 @@ function chainEntryFor(
     "default",
   ]
   for (const key of keys) {
-    if (key && Array.isArray(chains[key]) && chains[key].length > 0) return { key, chain: chains[key] }
+    if (key && Array.isArray(chains[key]) && chains[key].length > 0) return chains[key]
   }
   return undefined
-}
-
-function chainFor(config: FallbackConfig, view: SessionErrorView): string[] | undefined {
-  return chainEntryFor(config, view)?.chain
 }
 
 // Provider/model of a params request, both host shapes: V2 bridge passes
@@ -537,70 +488,12 @@ export function createFallbackFeature(deps: FallbackFeatureDeps = {}): MicroFeat
         ctx.log("[fallback] no chains configured; reactive fallback inactive. Set durable opencode.fallback.chains in ~/.omo/omo.jsonc under the [opencode] block (a top-level fallback key is stripped by schema resolution).")
       }
       const paramsConfig = paramsConfigOf(ctx)
-      // task.allowedProviders (omo#10378): deps injection wins, then the
-      // section-local copy narrowed by the canonical task-block read.
-      const allowed: readonly string[] | undefined =
-        deps.allowedProviders !== undefined
-          ? deps.allowedProviders
-          : narrowAllowedProviders(
-              ctx.config?.allowedProviders,
-              readAllowedProvidersFrom(ctx.options, ctx.config),
-            )
-      // Rung reasoning kept across a switch (upstream #9918): the next
-      // rung's configured reasoning is applied to that session's params
-      // after the static params config, until the next switch overwrites it.
-      const rungReasoning = new Map<string, string>()
-      ctx.services.set("modelChains", {
-        chains: ctx.config?.chains ?? {},
-        effort: paramsConfig?.effort,
-      })
-      const assertAllowedDispatch = async (
-        input: Record<string, unknown>,
-      ): Promise<void> => {
-        if (allowed === undefined) return
-        const nestedSession = isRecord(input["session"]) ? input["session"] : undefined
-        const sessionID =
-          strField(input, "sessionID") ?? strField(input, "sessionId") ??
-          (nestedSession ? strField(nestedSession, "id") : undefined)
-        if (!sessionID) {
-          throw new Error(
-            "task.allowedProviders is set and this model request names no session, so it is refused",
-          )
-        }
-        const get = ctx.client?.session?.get
-        if (typeof get !== "function") {
-          throw new Error(
-            "task.allowedProviders is set and this session's parent cannot be proven, so it is refused",
-          )
-        }
-        const record: unknown = await get.call(ctx.client.session, { path: { id: sessionID } })
-        const parentID = isRecord(record)
-          ? (strField(record, "parentID") ?? strField(record, "parentId"))
-          : undefined
-        if (!parentID) return // root session: not a delegated child
-        const { providerID, modelID } = paramsRequestModelOf(input)
-        const selector = providerID && modelID ? `${providerID}/${modelID}` : modelID
-        if (disallowedProvider(selector, allowed) !== undefined) {
-          throw new Error(allowedProvidersRefusal(selector, allowed))
-        }
-      }
       const paramsHandler = async (...args: unknown[]): Promise<void> => {
+        if (!paramsConfig) return
         const input = isRecord(args[0]) ? args[0] : {}
         const output = isRecord(args[1]) ? args[1] : undefined
         if (!output) return
-        await assertAllowedDispatch(input)
-        if (paramsConfig) applyParamsConfig(paramsConfig, input, output)
-        const nestedSession = isRecord(input["session"]) ? input["session"] : undefined
-        const sessionID =
-          strField(input, "sessionID") ?? strField(input, "sessionId") ??
-          (nestedSession ? strField(nestedSession, "id") : undefined)
-        const reasoning = sessionID ? rungReasoning.get(sessionID) : undefined
-        if (reasoning) {
-          const { providerID, modelID } = paramsRequestModelOf(input)
-          const bag = isRecord(output["options"]) ? output["options"] : (output["options"] = {})
-          if (isAnthropicParamsRequest(providerID, modelID)) bag["effort"] = reasoning
-          else if (isOpenAIParamsRequest(providerID, modelID)) bag["reasoningEffort"] = reasoning
-        }
+        applyParamsConfig(paramsConfig, input, output)
       }
       const handler = async (...args: unknown[]): Promise<void> => {
         const view = errorViewOf(args[0])
@@ -638,8 +531,7 @@ export function createFallbackFeature(deps: FallbackFeatureDeps = {}): MicroFeat
           return
         }
         const effective: SessionErrorView = { ...view, providerID: providerID || undefined, modelID: modelID || undefined, ...(agent ? { agent } : {}) }
-        const entry = chainEntryFor(ctx.config, effective)
-        const chain = entry ? allowedChainEntries(entry.chain, allowed) : undefined
+        const chain = chainFor(ctx.config, effective)
         if (!chain) {
           ctx.log(`[fallback] switch skipped reason=no-chain type=${view.type} sessionID=${sessionLabel} providerID=${providerID || "-"} modelID=${modelID || "-"}; configure durable opencode.fallback.chains in ~/.omo/omo.jsonc under the [opencode] block`, { type: view.type, sessionID: view.sessionID, providerID, modelID })
           return
@@ -674,8 +566,6 @@ export function createFallbackFeature(deps: FallbackFeatureDeps = {}): MicroFeat
             if (agent) nextTrack.agent = agent
             if (episodeKey !== undefined) nextTrack.switchedEpisode = episodeKey
             tracks.set(view.sessionID, nextTrack)
-            const detail = entry ? ctx.config.chainDetails?.[entry.key]?.[next] : undefined
-            if (detail?.reasoning) rungReasoning.set(view.sessionID, detail.reasoning)
           }
         } catch (err) {
           ctx.log("[fallback] model switch failed", {
@@ -694,7 +584,7 @@ export function createFallbackFeature(deps: FallbackFeatureDeps = {}): MicroFeat
           handler: handler as (...args: never[]) => unknown,
         },
       ]
-      if (paramsConfig || allowed !== undefined) {
+      if (paramsConfig) {
         hooks.push({
           slot: "request.context.params",
           mode: "open",

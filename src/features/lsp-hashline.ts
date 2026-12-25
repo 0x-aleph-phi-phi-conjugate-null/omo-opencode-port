@@ -3,7 +3,6 @@ import { readFile, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defineFeature, type MicroFeature } from "../kernel/micro-feature.ts"
-import { upstreamTreeRoots } from "../kernel/upstream-tree.ts"
 
 interface FeatureDirsLike {
   paths?: { projectDir?: string }
@@ -114,25 +113,11 @@ export function lspToolsMcpCandidates(options: LspProbeOptions = {}): string[] {
       candidates.push(join(ancestor, "lsp-tools-mcp"))
     }
   }
-  // Standalone clone: peer upstream trees (sync worktree, main checkout).
-  for (const root of upstreamTreeRoots(moduleDir)) {
-    candidates.push(join(root, "packages", "lsp-tools-mcp"))
-  }
   return [...new Set(candidates)]
 }
 
 export function resolveLspToolsMcpDir(options: LspProbeOptions = {}): string {
   const candidates = lspToolsMcpCandidates(options)
-  // Prefer a dir that is actually runnable (package + built dist entry) so
-  // the probe, the lsp_status tool and the MCP registration all agree; a
-  // bare source checkout without dist falls through to the bunx fallback.
-  const runnable = candidates.find(
-    (candidate) =>
-      isDirectory(candidate) &&
-      isFile(join(candidate, "package.json")) &&
-      findDistEntry(join(candidate, "dist")) !== undefined,
-  )
-  if (runnable) return runnable
   return candidates.find((candidate) => isDirectory(candidate)) ?? candidates[0] ?? resolve(moduleDir, "../../../lsp-tools-mcp")
 }
 

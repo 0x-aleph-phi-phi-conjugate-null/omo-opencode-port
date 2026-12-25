@@ -1,6 +1,6 @@
 # Python Debugging
 
-Covers CPython 3.10+, pytest, asyncio, Django, FastAPI. Setup commands, attach mechanisms, state-query patterns, gotchas, silent-failure signatures.
+Covers CPython 3.9+, pytest, asyncio, Django, FastAPI. Setup commands, attach mechanisms, state-query patterns, gotchas, silent-failure signatures.
 
 ---
 
@@ -172,7 +172,7 @@ async def main():
     await asyncio.sleep(10)
 ```
 
-To catch these, set `loop.set_exception_handler(...)`.
+To catch these, set `loop.set_exception_handler(...)` or upgrade to Python 3.12+ which warns louder by default.
 
 ---
 
@@ -256,6 +256,6 @@ git checkout <file>
 unset PYTHONBREAKPOINT
 
 # Kill any leftover debugpy listeners
-kill <recorded-pid> || true
+pkill -f 'debugpy' || true
 lsof -iTCP:5678 -sTCP:LISTEN -nP 2>/dev/null    # confirm free
 ```

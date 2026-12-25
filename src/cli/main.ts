@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 import { canonicalAgentDir, resolveOpencodeRoots, resolvePortDataDir } from "../kernel/paths.ts"
 import {
   RefusedForeignShimError,
+  mergeOpencodeBlockIntoText,
   removeDropInShim,
   upsertPluginSpecIntoText,
   writeOpencodeConfigFile,
@@ -20,6 +21,13 @@ import { wakeDevice, type WakeDeviceOptions, type WakeResult, type WakeRunner, t
 import { startDeviceDaemon } from "../daemon/server.ts"
 import { startDoriTimers, type DoriTimersHandle } from "../daemon/dori-timers.ts"
 import { startMessengerLoops, type MessengerLoopsHandle } from "../daemon/messenger-loops.ts"
+import { runHermesCommandsCli } from "./hermes-commands.ts"
+import {
+  createBrowserOpener,
+  createFetchTransport,
+  createHermesTokenStore,
+  createTtyPrompter,
+} from "./hermes-auth-transport.ts"
 import { createDefaultMessengerWatchers } from "../daemon/messenger-live.ts"
 import {
   createPushDelivery,
@@ -1189,6 +1197,42 @@ if (import.meta.main) {
     }
     if (normalized[0] === "term") {
       const outcome = await runTermCli(normalized.slice(1), buildTermCliDeps({ env: process.env }))
+      for (const line of outcome.lines) console.log(line)
+      process.exit(outcome.code)
+    }
+    if (normalized[0] === "hermes") {
+      const durable = await loadDurableConfig({ cwd: process.cwd() }).catch(() => ({} as Record<string, unknown>))
+      const record = durable as Record<string, unknown>
+      const opencodeBlock = record["opencode"]
+      const hermesBlock =
+        record["hermes"] ??
+        (opencodeBlock !== null && typeof opencodeBlock === "object" && !Array.isArray(opencodeBlock)
+          ? (opencodeBlock as Record<string, unknown>)["hermes"]
+          : undefined)
+      const hermesArgs = normalized.slice(1)
+      const hermesDataDir = resolvePortDataDir({ env: process.env })
+      // One mount for all 71 Hermes CLI verbs (W10): config/profile/secrets/
+      // approvals delegate to the W1 substrate CLI and login/logout/auth/
+      // model/fallback to the W2 auth CLI inside hermes-commands.ts.
+      const outcome = await runHermesCommandsCli(
+        {
+          dataDir: hermesDataDir,
+          env: process.env,
+          config: hermesBlock,
+          transport: createFetchTransport({}),
+          prompter: createTtyPrompter({ input: process.stdin, output: process.stderr, isTTY }),
+          tokenStore: createHermesTokenStore(hermesDataDir),
+          browser: createBrowserOpener(),
+          services: {},
+          applyConfig: (block) => {
+            const configPath = join(resolveOpencodeRoots(process.env).config, "opencode.json")
+            writeOpencodeConfigFile(configPath, (text) =>
+              mergeOpencodeBlockIntoText(text, { hermes: block }, { prefer: "incoming" }),
+            )
+          },
+        },
+        hermesArgs,
+      )
       for (const line of outcome.lines) console.log(line)
       process.exit(outcome.code)
     }

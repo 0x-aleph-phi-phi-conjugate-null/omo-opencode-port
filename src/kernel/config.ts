@@ -20,6 +20,10 @@ export const PROTECTED_KEYS = [
   "browser_automation_engine.playwright_mcp_args",
   "account.keystore",
   "sync.enabled",
+  "hermes.approvals.mode",
+  "hermes.approvals.tools",
+  "hermes.command_allowlist",
+  "hermes.secrets.backend",
 ] as const
 
 export interface LayeredValue {

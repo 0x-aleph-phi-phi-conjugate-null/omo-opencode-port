@@ -155,6 +155,7 @@ import { resolveEffectivePortDataDir } from "./data-migration.ts"
 import { canonicalAgentDir, resolvePortDataDir } from "./paths.ts"
 import type { HostClient } from "./host-types.ts"
 import type { ComposerDeps } from "./context.ts"
+import { PromptGate } from "./prompt-gate.ts"
 
 export interface V2ToolEditor {
   namespace(ns: { name: string; description?: string }): void
@@ -828,8 +829,10 @@ export function createV2PluginDef(deps: {
       } catch {
         effectiveDataDir = resolvePortDataDir({ env: process.env, agentDir: agentDirForMigration })
       }
+      const hermesPromptGate = new PromptGate(clientFromV2(ctx))
       const composerDeps: ComposerDeps = {
         client: clientFromV2(ctx),
+        promptGate: hermesPromptGate,
         directory,
         worktree: directory,
         // Plugin options win; durable [opencode] block fills feature flags
@@ -1272,10 +1275,23 @@ export function createV2PluginDef(deps: {
       if (compactionHandlers.length > 0) {
         await registerBridgedHook("compaction", async (input) => {
           if (typeof input["sessionID"] === "string") pendingContextTexts.delete(input["sessionID"])
+          // One shared output across handlers: context texts mutations from
+          // earlier handlers are visible to later ones, and the accumulated
+          // texts fold into pending context for the next request.
+          const compactionOutput: Record<string, unknown> = { context: [] }
           for (const handler of compactionHandlers) {
             try {
-              await handler(input, { context: [] })
+              await handler(input, compactionOutput)
             } catch { /* one handler failing must not block the remaining handlers */ }
+          }
+          const sessionID = typeof input["sessionID"] === "string" ? input["sessionID"] : ""
+          const ctxTexts = Array.isArray(compactionOutput["context"]) ? compactionOutput["context"] : []
+          if (sessionID && ctxTexts.length > 0) {
+            const held = pendingContextTexts.get(sessionID) ?? []
+            for (const text of ctxTexts) {
+              if (typeof text === "string" && text !== "") held.push(text)
+            }
+            pendingContextTexts.set(sessionID, held)
           }
         })
       }
@@ -1345,27 +1361,10 @@ export function createV2PluginDef(deps: {
           const outputV1: Record<string, unknown> = { output: result, args: argsRec }
           if ("status" in input) outputV1["status"] = input["status"]
           if ("error" in input) outputV1["error"] = input["error"]
-          if (typeof input["title"] === "string") outputV1["title"] = input["title"]
           for (const handler of toolAfterHandlers) {
             try {
               await handler(inputV1, outputV1)
             } catch { /* best-effort: one handler failing must not block the rest */ }
-          }
-          // Write back string-output mutations (mirrors tool.before args
-          // write-back): handlers receive the raw host result (string on
-          // V1-shaped hosts, object/part arrays on V2); only the string
-          // case needs forwarding here — object results are mutated in
-          // place by handlers that understand them.
-          const finalOutput = outputV1["output"]
-          if (typeof finalOutput === "string" && typeof result === "string" && finalOutput !== result) {
-            for (const key of ["output", "result"]) {
-              if (key in input) {
-                try { input[key] = finalOutput } catch { /* host input record is read-only */ }
-              }
-            }
-            if (second && typeof second === "object" && !Array.isArray(second)) {
-              try { (second as Record<string, unknown>)["output"] = finalOutput } catch { /* read-only */ }
-            }
           }
         })
       }
@@ -1399,6 +1398,25 @@ export function createV2PluginDef(deps: {
               try {
                 process.stderr.write(`[omo-event] type=${String(payloadRec["type"] ?? "-")} keys=${Object.keys(payloadRec).join(",")} rawKeys=${Object.keys(asRecord(raw)).join(",")} sessionID=${String(payloadRec["sessionID"] ?? propsRec?.["sessionID"] ?? dataRec?.["sessionID"] ?? "-")}\n`)
               } catch { /* stderr unavailable */ }
+            }
+            // Drive the PromptGate active set from host events: step start
+            // marks active, idle/deleted clear it. Admission and fork
+            // dedupe in hermes-agent-loop read this via ctx.injector.
+            const gateEventType = typeof payloadRec["type"] === "string" ? payloadRec["type"] : ""
+            const gatePropsRec: Record<string, unknown> = isRecordValue(payloadRec["properties"]) ? payloadRec["properties"] : (dataRec ?? {})
+            const gateSessionID =
+              (typeof payloadRec["sessionID"] === "string" ? payloadRec["sessionID"] : undefined) ??
+              (typeof gatePropsRec["sessionID"] === "string" ? (gatePropsRec["sessionID"] as string) : undefined)
+            if (gateSessionID) {
+              if (gateEventType === "session.idle" || gateEventType === "session.deleted") {
+                hermesPromptGate.setActive(gateSessionID, false)
+              } else if (gateEventType === "session.step.started") {
+                hermesPromptGate.setActive(gateSessionID, true)
+              } else if (gateEventType === "session.status") {
+                const statusRec = asRecord(gatePropsRec["status"])
+                if (statusRec["type"] === "busy") hermesPromptGate.setActive(gateSessionID, true)
+                else if (statusRec["type"] === "idle") hermesPromptGate.setActive(gateSessionID, false)
+              }
             }
             for (const handler of eventHandlers) {
               try {
@@ -1459,6 +1477,7 @@ export function createV2PluginDef(deps: {
               // subagent work is pending, return without dispatching; the
               // hook runs again when that work finishes and wakes it.
               if (ownBackground.length > 0) return
+              hermesPromptGate.setActive(sessionID, false)
               const idleEvent = { type: "session.idle", sessionID, properties: { sessionID }, data: { sessionID } }
               for (const handler of eventHandlers) {
                 try {

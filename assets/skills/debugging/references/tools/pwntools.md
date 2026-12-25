@@ -69,11 +69,10 @@ Timeouts:
 ```python
 try:
     data = p.recvuntil(b'done', timeout=5)
-except EOFError:
+except pwnlib.exception.EOFError:
     print('process died')
-else:
-    if not data:
-        print('no response in 5s')
+except TimeoutError:
+    print('no response in 5s')
 ```
 
 ### 3. context — set arch/OS once, tools align
@@ -253,11 +252,11 @@ This is the best way to debug a specific crash repeatably — pwntools drives in
 
 ```bash
 # Remove pwntools debug scripts
-rm -f <recorded-debug-script-path>
+rm -f /tmp/debug-*.py
 rm -f /tmp/debug-crashes.txt
 
 # Kill orphan target processes from failed runs
-kill <recorded-pid> || true
+pkill -f './target' || true     # adjust to actual binary name
 
 # Restore ASLR if disabled
 # echo 2 | sudo tee /proc/sys/kernel/randomize_va_space     # Linux default

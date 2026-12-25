@@ -52,10 +52,6 @@ export interface DoctorDeps {
   which?: DoctorWhichFn
   binaryVersion?: DoctorVersionFn
   env?: NodeJS.ProcessEnv
-  /** Configured fallback model chains by key (agent/provider/"*"), when a config source supplied them. */
-  modelChains?: Record<string, readonly string[]>
-  /** Configured fallback reasoning/effort applied to chained params requests, when supplied. */
-  modelReasoning?: string
 }
 export interface DoctorCheckResult { id: string; status: DoctorCheckStatus; detail: string }
 export interface DoctorCheck { id: string; run(deps: DoctorDeps): DoctorCheckResult }
@@ -90,21 +86,6 @@ export const CHECKS: DoctorCheck[] = [
       return hits.length > 0
         ? { id: "exclusions-absent", status: "fail", detail: `excluded names present: ${hits.join(", ")}` }
         : { id: "exclusions-absent", status: "pass", detail: "no excluded tool or agent names present" }
-    },
-  },
-  {
-    // Configured model chains + reasoning (upstream doctor #11531): show what
-    // fallback would actually walk. Absent config is a warn, never a fail.
-    id: "model-chains",
-    run: (d) => {
-      const chains = d.modelChains ?? {}
-      const keys = Object.keys(chains).filter((key) => chains[key] && chains[key].length > 0)
-      if (keys.length === 0) {
-        return { id: "model-chains", status: "pass", detail: "no fallback model chains configured" }
-      }
-      const parts = keys.map((key) => `${key}: ${chains[key].join(" -> ")}`)
-      const reasoning = d.modelReasoning ? `; reasoning: ${d.modelReasoning}` : ""
-      return { id: "model-chains", status: "pass", detail: `model chains ${parts.join("; ")}${reasoning}` }
     },
   },
 ]
@@ -632,22 +613,10 @@ function doctorDepsFrom(value: unknown): Partial<DoctorDeps> {
   for (const key of ["credentialStoreAvailable", "hasCredentialStore", "keystoreAvailable", "credentialStore"]) {
     if (typeof value[key] === "boolean") { out.credentialStoreAvailable = value[key]; break }
   }
-  // Model chains: plain Record<string,string[]> or the fallback feature's
-  // published {chains, effort} service shape.
-  const chainsRaw = isRecord(value["modelChains"]) ? value["modelChains"] : isRecord(value["chains"]) ? value["chains"] : undefined
-  if (chainsRaw) {
-    const chains: Record<string, readonly string[]> = {}
-    for (const [key, entry] of Object.entries(chainsRaw)) {
-      if (Array.isArray(entry)) chains[key] = entry.filter((v): v is string => typeof v === "string")
-    }
-    out.modelChains = chains
-  }
-  if (typeof value["modelReasoning"] === "string") out.modelReasoning = value["modelReasoning"]
-  else if (typeof value["effort"] === "string") out.modelReasoning = value["effort"]
   return out
 }
 
-const DOCTOR_SERVICE_KEYS = ["lifecycle", "doctorDeps", "lifecycleDeps", "modelChains"] as const
+const DOCTOR_SERVICE_KEYS = ["lifecycle", "doctorDeps", "lifecycleDeps"] as const
 
 function resolveDoctorDeps(services: Map<string, unknown>, overrides: Partial<DoctorDeps>): DoctorDeps {
   const merged: DoctorDeps = { ...computeDefaultDoctorDeps() }

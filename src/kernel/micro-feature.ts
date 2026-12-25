@@ -60,6 +60,8 @@ export interface PromptGatePort {
     source: string
   }): Promise<{ status: "dispatched" | "skipped-active" | "skipped-duplicate" | "failed"; restored?: boolean; error?: string }>
   isActive(sessionID: string): Promise<boolean>
+  /** Host-event driving of the active set (optional: ports without it rely on reserve/hold semantics only). */
+  setActive?(sessionID: string, active: boolean): void
 }
 
 export function defineFeature<C>(feature: MicroFeature<C>): MicroFeature<C> {

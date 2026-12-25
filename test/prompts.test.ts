@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   listUltraworkVariants,
   loadUltraworkPrompt,
-  resolveRepoPromptsDir,
   ultraworkPromptSha256,
   verifyStagedMatchesSource,
 } from "../src/prompts/ultrawork-prompts.ts"
 
-const REPO_DEFAULT = join(resolveRepoPromptsDir() ?? "", "default.md")
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO_DEFAULT = join(HERE, "../../prompts-core/prompts/ultrawork/default.md")
 
 function sha256OfFile(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex")

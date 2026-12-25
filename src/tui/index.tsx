@@ -92,6 +92,20 @@ export type {
   SidePickerOption,
 } from "./btw.tsx"
 export { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
+export {
+  HermesApprovalPrompt,
+  HermesClarifyPrompt,
+  HermesCronJobsView,
+  HermesFooterStatus,
+  HermesGatewayStatus,
+  HermesModelPicker,
+  HermesQueuedMessages,
+  HermesSessionList,
+  HermesSkillsBrowser,
+  HermesSlashCatalog,
+  HermesToolCallBlock,
+  HermesTranscript,
+} from "./hermes-widgets.tsx"
 export type { PageChartSpec, PageSpec, PageTableSpec } from "./artifact-store.ts"
 export {
   LaneBoard,

@@ -149,7 +149,7 @@ function connectTransport(write, read, close = read) {
 function connectSocket(socket) {
   connectTransport(socket, socket, socket)
 }
-async function startAdapter(spec, adapterArgs = []) {
+async function startAdapter(spec) {
   if (isTcpAdapterSpec(spec)) {
     const separator = spec.lastIndexOf(":")
     const socket = createConnection(Number(spec.slice(separator + 1)), spec.slice(0, separator))
@@ -163,7 +163,7 @@ async function startAdapter(spec, adapterArgs = []) {
     // fixture adapter); any other spec is an adapter executable (lldb-dap, debugpy, dlv)
     // spawned directly with its own argv.
     const isScript = /\.(mjs|cjs|ts)$/.test(spec)
-    const [cmd, argv] = isScript ? [process.execPath, [spec, ...adapterArgs]] : [spec, adapterArgs]
+    const [cmd, argv] = isScript ? [process.execPath, [spec]] : [spec, []]
     const child = spawn(cmd, argv, { stdio: ["pipe", "pipe", "inherit"] })
     connectTransport(child.stdin, child.stdout, child)
     child.on("error", () => error("adapter-failed"))
@@ -195,10 +195,10 @@ function adapterIdFor(spec) {
   if (base.includes("gdb")) return "gdb"
   return "omo"
 }
-async function launch(adapter, program, args, adapterArgs = []) {
+async function launch(adapter, program, args) {
   if (transport) return error("adapter-error", "session already exists")
   try {
-    await startAdapter(adapter, adapterArgs)
+    await startAdapter(adapter)
     await request("initialize", {
       clientID: "omo-dap",
       adapterID: adapterIdFor(adapter),
@@ -275,14 +275,7 @@ async function command(input) {
     transport?.destroy?.()
     process.exit(0)
   }
-  if (cmd === "launch") {
-    const adapter = parts.shift()
-    const separator = parts.indexOf("--")
-    if (separator < 0) return launch(adapter, parts.shift(), parts)
-    const adapterArgs = parts.splice(0, separator)
-    parts.shift()
-    return launch(adapter, parts.shift(), parts, adapterArgs)
-  }
+  if (cmd === "launch") return launch(parts.shift(), parts.shift(), parts)
   if (cmd === "attach") {
     const [host, port] = (parts.shift() || "").split(":")
     try {
