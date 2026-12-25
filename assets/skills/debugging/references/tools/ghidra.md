@@ -208,5 +208,5 @@ ls ~/ghidra-projects/ 2>/dev/null
 # If you promoted the project (kept it), it's not cleanup — note it in the final summary to the user
 
 # Kill any running Ghidra headless processes
-kill <recorded-pid> || true
+pkill -f 'analyzeHeadless' || true
 ```

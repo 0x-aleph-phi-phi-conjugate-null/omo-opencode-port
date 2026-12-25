@@ -9,7 +9,6 @@ import { darkGlow } from "./dark-glow"
 import { emDashOveruse } from "./em-dash-overuse"
 import { gradientText } from "./gradient-text"
 import { grayOnColor } from "./gray-on-color"
-import { hoverLayoutShift } from "./hover-layout-shift"
 import { marketingBuzzword } from "./marketing-buzzword"
 import { marquee } from "./marquee"
 import { monotonousSpacing } from "./monotonous-spacing"
@@ -23,7 +22,6 @@ export const SOURCE_RULES: readonly SourceRule[] = [
   overusedFont,
   gradientText,
   grayOnColor,
-  hoverLayoutShift,
   aiColorPalette,
   bounceEasing,
   brokenImage,

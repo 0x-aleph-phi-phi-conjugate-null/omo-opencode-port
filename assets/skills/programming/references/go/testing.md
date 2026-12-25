@@ -16,8 +16,8 @@ TDD shape, table-driven tests, `require` vs `assert`, snapshot tests, property-b
 | HTTP mocks (outbound) | `h2non/gock` |
 | HTTP test server (inbound) | stdlib `net/http/httptest` |
 | Integration containers | `testcontainers/testcontainers-go` |
-| TUI | `charm.land/x/exp/teatest/v2` |
-| Bench tooling | stdlib `testing.B` + `golang.org/x/perf/cmd/benchstat` |
+| TUI | `charm.land/bubbletea/v2/teatest` |
+| Bench tooling | stdlib `testing.B` + `perf.dev/benchstat` |
 
 ---
 
@@ -423,7 +423,7 @@ The `golangci-lint` config does not enforce a minimum — coverage as a CI gate 
 ## TUI testing — `teatest`
 
 ```go
-import teatest "charm.land/x/exp/teatest/v2"
+import teatest "charm.land/bubbletea/v2/teatest"
 
 func Test_Counter_increments_on_space(t *testing.T) {
     // Given

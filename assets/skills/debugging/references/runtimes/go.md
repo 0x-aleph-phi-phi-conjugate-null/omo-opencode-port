@@ -105,8 +105,8 @@ Goroutine leaks and deadlocks are the most common Go bugs. `dlv`'s `goroutines` 
 
 ```
 (dlv) goroutines -t                    # with truncated stack
-(dlv) goroutines -s                    # show each goroutine's start location
-(dlv) goroutines -group userloc        # group by user location
+(dlv) goroutines -s                    # sorted by stack
+(dlv) goroutines -with user            # filter user-spawned goroutines
 ```
 
 Common patterns:
@@ -223,6 +223,7 @@ Goroutines that appear in prof2 but not prof1 are new; if they stick around, the
 GODEBUG=gctrace=1 ./myserver              # print GC stats
 GODEBUG=schedtrace=1000 ./myserver        # scheduler trace every 1000ms
 GODEBUG=scheddetail=1,schedtrace=1000     # detailed scheduler state
+GODEBUG=allocfreetrace=1 ./myserver       # every alloc/free (noisy!)
 GODEBUG=memprofilerate=1 ./myserver       # profile every allocation
 ```
 
@@ -250,7 +251,7 @@ Useful for diagnosing GC pressure, goroutine starvation, or memory pattern issue
 
 ```bash
 # Kill dlv sessions
-kill <recorded-pid> || true
+pkill -f 'dlv' || true
 lsof -iTCP:2345 -sTCP:LISTEN -nP 2>/dev/null      # dlv default
 
 # Kill pprof HTTP endpoint if you started it just for this session

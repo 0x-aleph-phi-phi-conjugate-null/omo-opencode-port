@@ -154,6 +154,7 @@ if len(errs) > 0 {
   ```
 - `default:` case of an exhaustive sealed-interface switch — see `type-patterns.md`.
 
+The `revive` linter rule `error-return` will flag suspect panic sites; treat them as bugs.
 
 ---
 
@@ -346,7 +347,7 @@ if err := bad(); err != nil {
 }
 ```
 
-Fix: return explicit `nil`, not a typed nil. `nilaway` reports this interface mismatch.
+Fix: return explicit `nil`, not a typed nil. The `nilnil` linter catches this in `(T, error)` returns.
 
 ---
 

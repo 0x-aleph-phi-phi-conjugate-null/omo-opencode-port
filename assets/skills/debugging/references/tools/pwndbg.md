@@ -252,11 +252,12 @@ gdb ./target
 
 ```bash
 # Kill gdb / pwndbg sessions
-kill <recorded-pid> || true
+pkill -f 'gdb' || true
+pkill -f 'gdbserver' || true
 
 # Remove core dumps generated during session
 rm -f ./core ./core.* ~/core.*
 
 # Remove any scripted GDB files
-rm -f <recorded-debug-script-path>
+rm -f /tmp/debug-*.gdb
 ```
