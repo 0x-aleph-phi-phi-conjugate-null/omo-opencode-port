@@ -511,7 +511,47 @@ export function parseHermesApprovalsConfig(input: unknown): HermesApprovalsPolic
   return policy
 }
 
+export interface HermesMemoryWriteApproveInput {
+  tool: string
+  args?: unknown
+  operations?: readonly { action?: string; content?: string; newText?: string }[]
+}
+
+export type HermesMemoryWriteApproveFn = (input: HermesMemoryWriteApproveInput) => Promise<boolean>
+
+/**
+ * D11 write-approval adapter for memory/skill writes: evaluates the batch
+ * through the same policy funnel (hardline > per-tool > grants > mode).
+ * YOLO/off/allow verdicts pass; prompt verdicts pass only through an
+ * explicitly wired promptApprove dep; everything else refuses (false).
+ */
+export async function approveHermesMemoryWrite(
+  input: HermesMemoryWriteApproveInput,
+  policy: HermesApprovalsPolicy = {},
+  state: HermesApprovalSessionState = {},
+  deps: HermesApprovalDeps & { promptApprove?: (input: HermesMemoryWriteApproveInput) => Promise<boolean> | boolean } = {},
+): Promise<boolean> {
+  const count = Array.isArray(input.operations) ? input.operations.length : 0
+  const verdict = await evaluateHermesApproval(
+    {
+      command: `memory write (${count} operations)`,
+      argv: ["memory", "write"],
+      tool: input.tool,
+      toolArgs: input.args !== null && typeof input.args === "object" && !Array.isArray(input.args) ? (input.args as Record<string, unknown>) : undefined,
+    },
+    policy,
+    state,
+    deps,
+  )
+  if (verdict.verdict === "allow") return true
+  if (verdict.verdict === "prompt" && deps.promptApprove !== undefined) {
+    return (await deps.promptApprove(input)) === true
+  }
+  return false
+}
+
 export interface HermesApprovalsFeatureDeps extends HermesApprovalDeps {
+  promptApprove?: (input: HermesMemoryWriteApproveInput) => Promise<boolean> | boolean
   policy?: HermesApprovalsPolicy
   history?: readonly HermesApprovalHistoryEntry[]
 }
@@ -563,6 +603,8 @@ export function createHermesApprovalsFeature(deps: HermesApprovalsFeatureDeps = 
         resolveMode: (input: unknown) => resolveHermesApprovalMode(input),
       }
       ctx.services.set("hermes-approvals", service)
+      ctx.services.set("hermes-memory-write-approve", ((input: HermesMemoryWriteApproveInput) =>
+        approveHermesMemoryWrite(input, policyOf(), state, deps)) as HermesMemoryWriteApproveFn)
       ctx.log("hermes-approvals ready", {})
       return {}
     },

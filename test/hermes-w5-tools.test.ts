@@ -218,6 +218,21 @@ describe("hermes-w5 memory tool (REAL W3 layers)", () => {
       ctx,
     )
     expect(codeOf(refused)).toBe("hermes_memory_write_approval_missing")
+
+    const askYes = await noApprove["memory"]!(
+      { target: "memory", operations: [{ action: "add", content: "second harmless fact" }] },
+      { sessionID: "w5-mem", ask: async () => ({ approve_memory_write: ["yes"] }) },
+    )
+    expect(isRecord(askYes)).toBe(true)
+    if (isRecord(askYes)) expect(askYes["success"]).toBe(true)
+    expect(store.memoryEntries).toContain("second harmless fact")
+
+    const askNo = await noApprove["memory"]!(
+      { target: "memory", operations: [{ action: "add", content: "third harmless fact" }] },
+      { sessionID: "w5-mem", ask: async () => ({ approve_memory_write: ["no"] }) },
+    )
+    expect(codeOf(askNo)).toBe("hermes_memory_write_approval_refused")
+    expect(store.memoryEntries).not.toContain("third harmless fact")
   })
 })
 

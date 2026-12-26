@@ -350,11 +350,33 @@ export function createHermesSkillsMemoryHandlers(deps: HermesSkillsMemoryDeps = 
     const approve: HermesMemoryWriteApprove | undefined =
       deps.writeApprove ??
       (typeof approveCandidate === "function" ? (approveCandidate as HermesMemoryWriteApprove) : undefined)
-    if (approve === undefined) {
-      return refusal("hermes_memory_write_approval_missing", "memory", "hermes-memory-write-approve")
-    }
-    const approved = await approve({ tool: "memory", args, operations })
+    let approved = approve !== undefined ? await approve({ tool: "memory", args, operations }) : false
     if (approved !== true) {
+      // Interactive fallback: the host ask surface (same one clarify uses)
+      // puts the exact batch in front of the user in this session.
+      const askCandidate = callCtx["ask"]
+      const ask = deps.ask ?? (typeof askCandidate === "function" ? (askCandidate as (i: Record<string, unknown>) => Promise<unknown>) : undefined)
+      if (ask !== undefined) {
+        const summary = operations.map((op) => `${op.action}: ${String(op.content ?? op.newText ?? "").slice(0, 120)}`).join("; ")
+        const answers = await ask({
+          questions: [{ id: "approve_memory_write", question: `Approve this memory write batch? ${summary}` }],
+          sessionID: callCtx["sessionID"],
+        })
+        const values: string[] = []
+        const collect = (v: unknown): void => {
+          if (typeof v === "string") values.push(v)
+          else if (v === true) values.push("yes")
+          else if (Array.isArray(v)) v.forEach(collect)
+          else if (v !== null && typeof v === "object") Object.values(v as Record<string, unknown>).forEach(collect)
+        }
+        collect(answers)
+        approved = values.some((v) => ["yes", "approve", "approved", "allow", "true"].includes(v.trim().toLowerCase()))
+      }
+    }
+    if (approved !== true) {
+      if (approve === undefined && callCtx["ask"] === undefined && deps.ask === undefined) {
+        return refusal("hermes_memory_write_approval_missing", "memory", "hermes-memory-write-approve")
+      }
       return {
         ok: false,
         code: "hermes_memory_write_approval_refused",

@@ -7,6 +7,7 @@ import {
   createHermesSpeechCommandRunner,
   createHermesTerminalRunner,
 } from "../src/kernel/local-runners.ts"
+import { approveHermesMemoryWrite } from "../src/features/hermes-approvals.ts"
 
 describe("hermes local runners", () => {
   test("#given printf argv #when terminal runner spawns #then captured stdout + exit 0", async () => {
@@ -100,5 +101,14 @@ describe("hermes local runners", () => {
     })
     expect(result.status).toBe("error")
     expect(result.error).toContain("hermes_delegation_host_create_missing")
+  })
+
+  test("#given yolo policy #when memory write approval evaluated #then allowed; manual without prompt refused; manual with promptApprove honors it", async () => {
+    const input = { tool: "memory", operations: [{ action: "add", content: "fact" }] }
+    expect(await approveHermesMemoryWrite(input, {}, { yolo: true })).toBe(true)
+    expect(await approveHermesMemoryWrite(input, { mode: "off" }, {})).toBe(true)
+    expect(await approveHermesMemoryWrite(input, { mode: "manual" }, {})).toBe(false)
+    expect(await approveHermesMemoryWrite(input, { mode: "manual" }, {}, { promptApprove: () => true })).toBe(true)
+    expect(await approveHermesMemoryWrite(input, { mode: "manual" }, {}, { promptApprove: () => false })).toBe(false)
   })
 })
