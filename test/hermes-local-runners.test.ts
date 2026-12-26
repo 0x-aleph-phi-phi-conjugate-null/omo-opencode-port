@@ -112,3 +112,63 @@ describe("hermes local runners", () => {
     expect(await approveHermesMemoryWrite(input, { mode: "manual" }, {}, { promptApprove: () => false })).toBe(false)
   })
 })
+
+describe("hermes dogfood defaults (telegram/todo)", () => {
+  test("#given stub telegram API #when poll transport connects #then inbound dispatched normalized and send posts sendMessage without token echo in errors", async () => {
+    const { createHermesTelegramPollTransport } = await import("../src/kernel/local-runners.ts")
+    const { getGatewayPlatformAdapter } = await import("../src/features/hermes-platforms.ts")
+    const adapter = getGatewayPlatformAdapter("telegram")!
+    const sent: unknown[] = []
+    let polls = 0
+    const fetcher = async (req: { url: string; method: string; body?: unknown }) => {
+      if (req.url.includes("getUpdates")) {
+        polls += 1
+        if (polls === 1) {
+          return {
+            status: 200,
+            json: { ok: true, result: [{ update_id: 41, message: { message_id: 7, text: "hello bot", chat: { id: 99, type: "private" }, from: { id: 55 } } }] },
+          }
+        }
+        return { status: 200, json: { ok: true, result: [] } }
+      }
+      sent.push(req.body)
+      return { status: 200, json: { ok: true, result: { message_id: 123 } } }
+    }
+    const transport = createHermesTelegramPollTransport({
+      token: "TESTTOKEN",
+      fetcher: fetcher as never,
+      normalize: (p: unknown) => adapter.normalize(p),
+      render: (o: import("../src/features/hermes-gateway-core.ts").NormalizedOutbound) => adapter.render(o) as Record<string, unknown>,
+      sleepMs: async () => undefined,
+    })
+    const seen: string[] = []
+    let resolveSeen: () => void = () => undefined
+    const seenPromise = new Promise<void>((resolve) => { resolveSeen = resolve })
+    const ok = await transport.connect({
+      dispatch: (event: { text: string }) => { seen.push(event.text); resolveSeen() },
+      reportFailure: () => undefined,
+      isReconnect: false,
+    })
+    expect(ok).toBe(true)
+    await seenPromise
+    expect(seen).toEqual(["hello bot"])
+    const delivery = await transport.send({ platform: "telegram", chatId: "99", text: "pong" })
+    expect(delivery.ok).toBe(true)
+    expect(delivery.messageId).toBe("123")
+    expect(JSON.stringify(sent)).toContain("pong")
+    expect(JSON.stringify(sent)).not.toContain("TESTTOKEN")
+    await transport.disconnect()
+  })
+
+  test("#given no todo dep #when todo_list replaces/merges/lists #then in-session store round-trips", async () => {
+    const { createHermesSkillsMemoryHandlers } = await import("../src/features/hermes-tools-skills-memory.ts")
+    const handlers = createHermesSkillsMemoryHandlers({})
+    const ctx = { sessionID: "ses-todo" }
+    const first = await handlers["todo_list"]!({ todos: [{ id: "1", text: "one", status: "pending" }] }, ctx)
+    expect(first).toMatchObject({ ok: true, todos: [{ id: "1" }] })
+    const merged = await handlers["todo_list"]!({ todos: [{ id: "2", text: "two", status: "pending" }], merge: true }, ctx)
+    expect(merged).toMatchObject({ todos: [{ id: "1" }, { id: "2" }] })
+    const listed = await handlers["todo_list"]!({}, ctx)
+    expect(listed).toMatchObject({ todos: [{ id: "1" }, { id: "2" }] })
+  })
+})

@@ -27,6 +27,7 @@
 // Hermes re-encodes them with Pillow, which the confined-runtime seam owns
 // (see the image-loader dep contract in HermesVisionDeps).
 
+import { createHermesDefaultImageLoader } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { HermesHttpResponse, HermesSecretResolver } from "./hermes-image-gen.ts"
 import { checkHermesExtractTarget } from "./hermes-web-search.ts"
@@ -726,7 +727,7 @@ export function createHermesVisionAnalyzeFeature(deps: HermesVisionDeps = {}): M
     provides: ["hermes-vision-analyze"],
     configSchema: { parse: parseHermesVisionAnalyzeConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-vision-service", createHermesVisionAnalyzeService(deps))
+      ctx.services.set("hermes-vision-service", createHermesVisionAnalyzeService({ loadImage: createHermesDefaultImageLoader(), ...deps }))
       ctx.log("hermes-vision-analyze ready", { providers: HERMES_VISION_PROVIDERS.length })
       return {}
     },

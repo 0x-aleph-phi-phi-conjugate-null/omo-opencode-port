@@ -14,6 +14,7 @@
 // over fixture payloads; live connect requires an injected transport
 // dep and refuses by exact transport/ref name (no SDK, no network).
 
+import { createHermesGatewayTurnRunner, createHermesTelegramPollTransport } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import {
   connectGatewayAdapter,
@@ -971,6 +972,42 @@ export function createHermesPlatformsFeature(): MicroFeature<Record<string, unkn
     provides: ["hermes-platforms"],
     configSchema: { parse: (input: unknown) => (isRecord(input) ? input : {}) },
     init(ctx: FeatureContext<Record<string, unknown>>) {
+      registerHermesPlatformServices(ctx.services, {})
+      const telegramAdapter = getGatewayPlatformAdapter("telegram")
+      const telegramTransport =
+        telegramAdapter !== undefined
+          ? createHermesTelegramPollTransport({
+              normalize: (payload: unknown) => telegramAdapter.normalize(payload),
+              render: (outbound: NormalizedOutbound) => telegramAdapter.render(outbound) as Record<string, unknown>,
+            })
+          : undefined
+      if (telegramTransport !== undefined) ctx.services.set("transport:telegram-poll", telegramTransport)
+      if (telegramTransport !== undefined && telegramAdapter !== undefined && (process.env["TELEGRAM_BOT_TOKEN"] ?? "") !== "") {
+        const pipeline = ctx.services.get("hermes-gateway-pipeline") as { processInbound?: unknown; pairing?: unknown; ledger?: unknown; deadTargets?: unknown; mutes?: unknown; botGuard?: unknown } | undefined
+        if (pipeline !== undefined && typeof pipeline.processInbound === "function") {
+          const processInbound = pipeline.processInbound as (event: NormalizedInbound, deps: Record<string, unknown>) => Promise<unknown>
+          void connectGatewayAdapter(telegramAdapter, {
+            transport: telegramTransport,
+            hasSecret: (refName: string) => (process.env[refName] ?? "") !== "",
+            onEvent: async (event: NormalizedInbound) => {
+              await processInbound(event, {
+                pairing: pipeline.pairing,
+                ledger: pipeline.ledger,
+                deadTargets: pipeline.deadTargets,
+                mutes: pipeline.mutes,
+                botGuard: pipeline.botGuard,
+                runTurn: createHermesGatewayTurnRunner(ctx.injector),
+                deliver: (outbound: NormalizedOutbound) => telegramTransport.send(outbound),
+              })
+            },
+            onFailure: (failure: { error: string }) => ctx.log("hermes-telegram transport failure", { error: failure.error }),
+          }).then((result) => {
+            ctx.log("hermes-telegram auto-connect", { ok: result.ok, code: result.ok ? "connected" : result.code })
+          }).catch((err: unknown) => {
+            ctx.log("hermes-telegram auto-connect failed", { error: err instanceof Error ? err.message : String(err) })
+          })
+        }
+      }
       const service: HermesPlatformsService = {
         adapters: GATEWAY_PLATFORM_ADAPTERS,
         registry: createGatewayPlatformRegistry(),

@@ -18,6 +18,8 @@
 // `deliverCronResult`. Absent deps refuse by exact name BEFORE any
 // occurrence is advanced, so a missing lane can never lose a slot.
 
+import { createHermesCronMonitorFetcher, createHermesCronScriptRunner, createHermesCronTurnRunner, createHermesHttpFetcher, createHermesSpeechCommandRunner } from "../kernel/local-runners.ts"
+import type { GatewayDeliveryResult, NormalizedOutbound } from "./hermes-gateway-core.ts"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -1691,7 +1693,18 @@ export function createHermesCronEngineFeature(deps: HermesCronEngineFeatureDeps 
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const home = deps.profileHome ?? join(deps.dataDir ?? ctx.paths.dataDir, "hermes")
       const store = deps.store ?? new HermesCronStore(home, deps.storeOpts)
-      const engineDeps: HermesCronEngineDeps = { ...deps, store }
+      const speechRunner = createHermesSpeechCommandRunner()
+      const pipelineSvc = ctx.services.get("hermes-gateway-pipeline") as { createCronDeliverer?: unknown } | undefined
+      const engineDeps: HermesCronEngineDeps = {
+        runTurn: createHermesCronTurnRunner(ctx.injector),
+        runCronScript: createHermesCronScriptRunner(speechRunner),
+        fetchCronMonitorSource: createHermesCronMonitorFetcher(createHermesHttpFetcher()),
+        ...deps,
+        store,
+        ...(deps.deliverCronResult === undefined && pipelineSvc !== undefined && typeof pipelineSvc.createCronDeliverer === "function"
+          ? { deliverCronResult: (pipelineSvc.createCronDeliverer as unknown as (d: { deliver: (o: NormalizedOutbound) => Promise<GatewayDeliveryResult> }) => HermesCronDeliveryDep)({ deliver: async () => ({ ok: false, errorKind: "unknown", error: "no platform transport connected for cron delivery" }) }) }
+          : {}),
+      }
       const service = createHermesCronService(engineDeps)
       ctx.services.set("hermes-cron-engine", service)
       ctx.services.set("hermes-cron-service", service)

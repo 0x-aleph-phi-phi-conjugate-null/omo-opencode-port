@@ -270,3 +270,260 @@ export function createHermesMcpStdioRunner(): HermesMcpStdioRunner {
     },
   }
 }
+
+// ---------------------------------------------------------------------------
+// Default dep implementations for remaining Hermes seams (dogfood wiring):
+// telegram poll transport, image/video loaders, ffmpeg frame sampler,
+// child-session turn runners (gateway + cron), cron script + monitor deps.
+// ---------------------------------------------------------------------------
+
+import { readFile } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join as pathJoin } from "node:path"
+import type {
+  GatewayDeliveryResult,
+  GatewayTransport,
+  NormalizedInbound,
+  NormalizedOutbound,
+} from "../features/hermes-gateway-core.ts"
+import type { GatewayTurnRunner } from "../features/hermes-gateway-pipeline.ts"
+import type {
+  HermesCronScriptRunner,
+  HermesCronTurnRunner,
+} from "../features/hermes-cron-engine.ts"
+import type { HermesImageLoader } from "../features/hermes-vision-analyze.ts"
+import type {
+  HermesFrameSampler,
+  HermesVideoLoader,
+} from "../features/hermes-video-analyze.ts"
+
+export function extractHermesChildText(result: unknown): string {
+  return textOfPromptResult(result)
+}
+
+/** Gateway turn runner over the PromptGate child prompt. */
+export function createHermesGatewayTurnRunner(gate: HermesChildPromptGate): GatewayTurnRunner {
+  return async (input) => {
+    if (typeof gate.createAndPromptChild !== "function") {
+      return { text: "", failed: true }
+    }
+    const prompt = input.event.text.trim() !== "" ? input.event.text : "(empty message)"
+    const result = await gate.createAndPromptChild({
+      title: `hermes-gateway:${input.event.platform}`,
+      metadata: { sessionKey: input.sessionKey },
+      text: prompt,
+      signal: input.signal,
+    })
+    return { text: extractHermesChildText(result) }
+  }
+}
+
+/** Cron turn runner over the PromptGate child prompt. */
+export function createHermesCronTurnRunner(gate: HermesChildPromptGate): HermesCronTurnRunner {
+  return async (input) => {
+    if (typeof gate.createAndPromptChild !== "function") {
+      return { status: "error", error: "hermes_cron_turn_runner_missing: host PromptGate child prompt unavailable" }
+    }
+    try {
+      const result = await gate.createAndPromptChild({
+        title: `hermes-cron:${input.job.name}`,
+        metadata: { cronJobId: input.job.id, executionId: input.executionId },
+        text: input.prompt,
+        signal: input.signal,
+      })
+      if (input.isCancelled()) return { status: "error", error: "cron turn cancelled" }
+      const output = extractHermesChildText(result)
+      return { status: "completed", output, summary: output }
+    } catch (err) {
+      return { status: "error", error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+}
+
+/** Cron script runner: executes the job script FILE via sh argv (no -c string). */
+export function createHermesCronScriptRunner(runner: HermesSpeechCommandRunner): HermesCronScriptRunner {
+  return async (input) => {
+    const res = await runner.run(["sh", input.script], {
+      env: { PATH: process.env["PATH"] ?? "" },
+      ...(input.workdir !== null ? {} : {}),
+    })
+    return { stdout: res.stdout, exitCode: res.exitCode, ...(res.exitCode !== 0 ? { error: res.stderr.slice(0, 500) } : {}) }
+  }
+}
+
+/** Cron monitor source fetcher over the HTTP fetcher dep. */
+export function createHermesCronMonitorFetcher(fetcher: HermesHttpFetcher) {
+  return async (input: { job: unknown; source: string }): Promise<string> => {
+    const res = await fetcher({ url: input.source, method: "GET", headers: { Accept: "text/plain, application/json" } })
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`cron monitor source HTTP ${res.status}`)
+    }
+    return res.text ?? (res.json !== undefined ? JSON.stringify(res.json) : "")
+  }
+}
+
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png"
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg"
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif"
+  if (bytes.length >= 12 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp"
+  return undefined
+}
+
+const MAX_LOCAL_IMAGE_BYTES = 20 * 1024 * 1024
+
+/** Default local image loader: fs read with magic-byte mime sniff. */
+export function createHermesDefaultImageLoader(): HermesImageLoader {
+  return async (path) => {
+    const bytes = new Uint8Array(await readFile(path))
+    if (bytes.length > MAX_LOCAL_IMAGE_BYTES) throw new Error(`hermes vision loader refused: image exceeds ${MAX_LOCAL_IMAGE_BYTES} bytes`)
+    return { bytes, mimeType: sniffImageMime(bytes) }
+  }
+}
+
+/** Default local video loader: fs read whole file (bounded by caller job size). */
+export function createHermesDefaultVideoLoader(): HermesVideoLoader {
+  return async (path) => {
+    const bytes = new Uint8Array(await readFile(path))
+    const lower = path.toLowerCase()
+    const mimeType = lower.endsWith(".mp4") ? "video/mp4" : lower.endsWith(".webm") ? "video/webm" : lower.endsWith(".mov") ? "video/quicktime" : undefined
+    return { bytes, ...(mimeType !== undefined ? { mimeType } : {}) }
+  }
+}
+
+/** Default ffmpeg frame sampler: extracts one PNG per requested timestamp via argv spawn. */
+export function createHermesFfmpegFrameSampler(runner: HermesSpeechCommandRunner): HermesFrameSampler {
+  return async (input, timestamps) => {
+    const dir = await mkdtemp(pathJoin(tmpdir(), "hermes-frames-"))
+    try {
+      let sourcePath = input.source
+      if (input.kind === "data-url") {
+        const comma = input.source.indexOf(",")
+        if (comma < 0) throw new Error("hermes frame sampler refused: malformed data URL")
+        const bytes = Buffer.from(input.source.slice(comma + 1), "base64")
+        sourcePath = pathJoin(dir, "input.mp4")
+        await writeFile(sourcePath, bytes)
+      }
+      const frames: { timestampSeconds: number; bytesBase64: string; mimeType: string }[] = []
+      for (let i = 0; i < timestamps.length; i += 1) {
+        const t = timestamps[i] ?? 0
+        const out = pathJoin(dir, `frame-${i}.png`)
+        const res = await runner.run(["ffmpeg", "-y", "-ss", String(t), "-i", sourcePath, "-frames:v", "1", out], { env: { PATH: process.env["PATH"] ?? "" } })
+        if (res.exitCode !== 0) continue
+        const bytes = new Uint8Array(await readFile(out))
+        frames.push({ timestampSeconds: t, bytesBase64: Buffer.from(bytes).toString("base64"), mimeType: "image/png" })
+      }
+      return frames as never
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+}
+
+export interface HermesTelegramPollDeps {
+  token?: string
+  envName?: string
+  fetcher?: HermesHttpFetcher
+  normalize: (payload: unknown) => NormalizedInbound | null
+  render: (outbound: NormalizedOutbound) => Record<string, unknown>
+  pollTimeoutSec?: number
+  sleepMs?: (ms: number) => Promise<void>
+}
+
+/**
+ * Telegram long-poll transport (transport:telegram-poll): getUpdates loop
+ * dispatching normalized inbound events, sendMessage delivery. Token comes
+ * from an explicit dep or the TELEGRAM_BOT_TOKEN env var (name only here);
+ * error text never echoes the token or request URL.
+ */
+export function createHermesTelegramPollTransport(deps: HermesTelegramPollDeps): GatewayTransport {
+  const fetcher = deps.fetcher ?? createHermesHttpFetcher({ timeoutMs: 40_000 })
+  const sleep = deps.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  let stopped = true
+  let offset = 0
+  const tokenOf = (): string => {
+    if (deps.token !== undefined && deps.token !== "") return deps.token
+    return process.env[deps.envName ?? "TELEGRAM_BOT_TOKEN"] ?? ""
+  }
+  const api = async (method: string, body?: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> => {
+    const token = tokenOf()
+    const res = await fetcher({
+      url: `https://api.telegram.org/bot${token}/${method}`,
+      method: body !== undefined ? "POST" : "GET",
+      headers: { "Content-Type": "application/json" },
+      ...(body !== undefined ? { body } : {}),
+    }).catch(() => ({ status: 0, json: undefined, text: undefined, headers: undefined }))
+    const json = res.json !== null && typeof res.json === "object" && !Array.isArray(res.json) ? (res.json as Record<string, unknown>) : {}
+    return { status: res.status, json }
+  }
+  return {
+    transportName: "transport:telegram-poll",
+    async connect(options) {
+      if (tokenOf() === "") {
+        options.reportFailure({ error: "telegram transport refused: TELEGRAM_BOT_TOKEN is not set (env ref by name only)" })
+        return false
+      }
+      stopped = false
+      const loop = async (): Promise<void> => {
+        while (!stopped) {
+          try {
+            const timeout = deps.pollTimeoutSec ?? 25
+            const { status, json } = await api(`getUpdates?offset=${offset}&timeout=${timeout}`)
+            if (status !== 200 || json["ok"] !== true) {
+              options.reportFailure({ error: `telegram getUpdates failed (HTTP ${status})`, retryAfterSeconds: 5 })
+              await sleep(5000)
+              continue
+            }
+            const results = Array.isArray(json["result"]) ? json["result"] : []
+            for (const raw of results) {
+              const rec = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {}
+              const uid = rec["update_id"]
+              if (typeof uid === "number" && uid >= offset) offset = uid + 1
+              const normalized = deps.normalize(raw)
+              if (normalized !== null) await options.dispatch(normalized)
+            }
+          } catch {
+            if (!stopped) {
+              options.reportFailure({ error: "telegram poll transport error (network)", retryAfterSeconds: 5 })
+              await sleep(5000)
+            }
+          }
+        }
+      }
+      void loop()
+      return true
+    },
+    async disconnect() {
+      stopped = true
+    },
+    async send(outbound): Promise<GatewayDeliveryResult> {
+      if (tokenOf() === "") return { ok: false, errorKind: "unknown", error: "telegram send refused: TELEGRAM_BOT_TOKEN is not set" }
+      const body = deps.render(outbound)
+      const { status, json } = await api("sendMessage", body)
+      if (status === 200 && json["ok"] === true) {
+        const result = json["result"] !== null && typeof json["result"] === "object" ? (json["result"] as Record<string, unknown>) : {}
+        return { ok: true, ...(typeof result["message_id"] === "number" ? { messageId: String(result["message_id"]) } : {}) }
+      }
+      if (status === 403) return { ok: false, errorKind: "forbidden", error: "telegram send forbidden (bot blocked or removed)" }
+      if (status === 404) return { ok: false, errorKind: "chat_not_found", error: "telegram chat not found" }
+      if (status === 429) {
+        const params = json["parameters"] !== null && typeof json["parameters"] === "object" ? (json["parameters"] as Record<string, unknown>) : {}
+        const retry = typeof params["retry_after"] === "number" ? params["retry_after"] : 5
+        return { ok: false, errorKind: "rate_limited", error: "telegram rate limited", retryAfterSeconds: retry }
+      }
+      return { ok: false, errorKind: "transient", error: `telegram send failed (HTTP ${status})`, retryAfterSeconds: 5 }
+    },
+    async getChatInfo(chatId) {
+      if (tokenOf() === "") return null
+      const { status, json } = await api(`getChat?chat_id=${encodeURIComponent(chatId)}`)
+      if (status !== 200 || json["ok"] !== true) return null
+      const result = json["result"] !== null && typeof json["result"] === "object" ? (json["result"] as Record<string, unknown>) : {}
+      return {
+        name: typeof result["title"] === "string" ? result["title"] : typeof result["first_name"] === "string" ? result["first_name"] : chatId,
+        type: typeof result["type"] === "string" ? result["type"] : "unknown",
+        chatId,
+      }
+    },
+  }
+}

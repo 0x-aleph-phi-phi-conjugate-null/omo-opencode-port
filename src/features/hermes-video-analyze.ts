@@ -25,6 +25,7 @@
 //      by exact dep name. Credentials resolve at use-time via the W1
 //      resolver by ref and are scrubbed from provider error text.
 
+import { createHermesDefaultVideoLoader, createHermesFfmpegFrameSampler, createHermesSpeechCommandRunner } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { HermesHttpResponse, HermesSecretResolver } from "./hermes-image-gen.ts"
 import { checkHermesExtractTarget } from "./hermes-web-search.ts"
@@ -682,7 +683,7 @@ export function createHermesVideoAnalyzeFeature(deps: HermesVideoAnalyzeDeps = {
     provides: ["hermes-video-analyze"],
     configSchema: { parse: parseHermesVideoAnalyzeConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-video-service", createHermesVideoAnalyzeService(deps))
+      ctx.services.set("hermes-video-service", createHermesVideoAnalyzeService({ frameSampler: createHermesFfmpegFrameSampler(createHermesSpeechCommandRunner()), loadVideo: createHermesDefaultVideoLoader(), visionService: (ctx.services.get("hermes-vision-service") as HermesVisionAnalyzeLike | undefined) ?? deps.visionService, ...deps }))
       ctx.log("hermes-video-analyze ready", { providers: HERMES_VISION_AUTO_ORDER.length })
       return {}
     },

@@ -261,6 +261,7 @@ function stringField(args: Record<string, unknown>, key: string): string | undef
 
 export function createHermesSkillsMemoryHandlers(deps: HermesSkillsMemoryDeps = {}): Record<string, HermesDispatchHandler> {
   let cachedStore: HermesMemoryStore | undefined = deps.memoryStore
+  const sessionTodos = new Map<string, unknown[]>()
 
   const storeFor = (callCtx: Record<string, unknown>): HermesMemoryStore => {
     if (cachedStore !== undefined) return cachedStore
@@ -299,8 +300,16 @@ export function createHermesSkillsMemoryHandlers(deps: HermesSkillsMemoryDeps = 
   const todoList: HermesDispatchHandler = async (args, callCtx) => {
     const services = servicesFrom(callCtx)
     const dep = deps.todoService ?? services?.get("hermes-todo-service") ?? services?.get("boulder")
-    if (dep === undefined) return refusal("hermes_todo_list_service_missing", "todo_list", "hermes-todo-service")
-    return invokeService(dep, { ...args, sessionID: callCtx["sessionID"] }, ["setTodos", "execute", "run"])
+    if (dep !== undefined) {
+      return invokeService(dep, { ...args, sessionID: callCtx["sessionID"] }, ["setTodos", "execute", "run"])
+    }
+    const sessionID = typeof callCtx["sessionID"] === "string" ? callCtx["sessionID"] : "default"
+    const incoming = Array.isArray(args["todos"]) ? args["todos"] : undefined
+    if (incoming !== undefined) {
+      const existing = sessionTodos.get(sessionID) ?? []
+      sessionTodos.set(sessionID, args["merge"] === true ? [...existing, ...incoming] : [...incoming])
+    }
+    return { ok: true, tool: "todo_list", sessionID, todos: sessionTodos.get(sessionID) ?? [] }
   }
 
   const memory: HermesDispatchHandler = async (args, callCtx) => {
