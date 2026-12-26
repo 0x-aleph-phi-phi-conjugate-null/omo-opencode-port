@@ -1702,7 +1702,11 @@ export function createHermesCronEngineFeature(deps: HermesCronEngineFeatureDeps 
         ...deps,
         store,
         ...(deps.deliverCronResult === undefined && pipelineSvc !== undefined && typeof pipelineSvc.createCronDeliverer === "function"
-          ? { deliverCronResult: (pipelineSvc.createCronDeliverer as unknown as (d: { deliver: (o: NormalizedOutbound) => Promise<GatewayDeliveryResult> }) => HermesCronDeliveryDep)({ deliver: async () => ({ ok: false, errorKind: "unknown", error: "no platform transport connected for cron delivery" }) }) }
+          ? { deliverCronResult: (pipelineSvc.createCronDeliverer as unknown as (d: { deliver: (o: NormalizedOutbound) => Promise<GatewayDeliveryResult> }) => HermesCronDeliveryDep)({ deliver: async (outbound: NormalizedOutbound) => {
+            const transport = ctx.services.get(`transport:${String(outbound.platform)}`) as { send?: (o: NormalizedOutbound) => Promise<GatewayDeliveryResult> } | undefined
+            if (transport !== undefined && typeof transport.send === "function") return transport.send(outbound)
+            return { ok: false, errorKind: "unknown" as const, error: `no platform transport connected for cron delivery to '${String(outbound.platform)}'` }
+          } }) }
           : {}),
       }
       const service = createHermesCronService(engineDeps)
