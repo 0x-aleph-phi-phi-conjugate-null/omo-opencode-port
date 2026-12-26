@@ -62,6 +62,13 @@ export interface PromptGatePort {
   isActive(sessionID: string): Promise<boolean>
   /** Host-event driving of the active set (optional: ports without it rely on reserve/hold semantics only). */
   setActive?(sessionID: string, active: boolean): void
+  /** Sanctioned new-child-session prompt (delegation only; not injection into a live session). */
+  createAndPromptChild?(input: {
+    title?: string
+    metadata?: Record<string, unknown>
+    text: string
+    signal?: AbortSignal
+  }): Promise<unknown>
 }
 
 export function defineFeature<C>(feature: MicroFeature<C>): MicroFeature<C> {

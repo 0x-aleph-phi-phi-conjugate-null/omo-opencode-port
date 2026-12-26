@@ -20,6 +20,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { appendFileSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
+import { createHermesDelegateChildRunner } from "../kernel/local-runners.ts"
 import {
   delegateTaskArgsError,
   HermesDelegationBackends,
@@ -720,7 +721,11 @@ export function createHermesDelegationFeature(deps: HermesDelegationFeatureDeps 
     configSchema: { parse: parseHermesDelegationConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const home = deps.profileHome ?? join(ctx.paths.dataDir, "hermes")
-      const wrapper = createHermesDelegationService({ ...deps, profileHome: home })
+      const withDefaults: HermesDelegationFeatureDeps = { ...deps, profileHome: home }
+      if (withDefaults.runDelegateChild === undefined) {
+        withDefaults.runDelegateChild = createHermesDelegateChildRunner(ctx.injector)
+      }
+      const wrapper = createHermesDelegationService(withDefaults)
       ctx.services.set("hermes-delegation", wrapper)
       ctx.services.set("hermes-delegation-service", wrapper)
       ctx.log("hermes-delegation ready", { profileHome: home, maxConcurrentChildren: wrapper.service.config.maxConcurrentChildren, maxSpawnDepth: wrapper.service.config.maxSpawnDepth })

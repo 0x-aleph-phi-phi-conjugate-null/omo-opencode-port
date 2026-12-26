@@ -78,4 +78,48 @@ export class PromptGate implements PromptGatePort {
       this.reserved.delete(input.sessionID)
     }
   }
+
+  /**
+   * Sanctioned child-session prompt (delegation): creates a NEW session
+   * owned by the caller and runs one synchronous prompt in it. This is not
+   * injection into a live parent session (that stays inject() above); the
+   * new session has no other driver, so direct prompt here is safe.
+   */
+  async createAndPromptChild(input: {
+    title?: string
+    metadata?: Record<string, unknown>
+    text: string
+    signal?: AbortSignal
+  }): Promise<unknown> {
+    if (typeof this.client.session.create !== "function") {
+      throw new Error("hermes_delegation_host_create_missing: host client session.create is unavailable")
+    }
+    const created = await this.client.session.create({
+      body: {
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      },
+    })
+    const root = (created !== null && typeof created === "object" && !Array.isArray(created) ? created : {}) as Record<string, unknown>
+    const data = (root["data"] !== null && typeof root["data"] === "object" && !Array.isArray(root["data"]) ? root["data"] : {}) as Record<string, unknown>
+    const idRaw = root["id"] ?? root["sessionID"] ?? root["sessionId"] ?? data["id"] ?? data["sessionID"] ?? data["sessionId"]
+    if (typeof idRaw !== "string" || idRaw === "") {
+      throw new Error("hermes_delegation_child_create_failed: host session.create returned no session id")
+    }
+    const onAbort = (): void => {
+      void this.client.session.abort({ path: { id: idRaw } }).catch(() => undefined)
+    }
+    if (input.signal) {
+      if (input.signal.aborted) onAbort()
+      else input.signal.addEventListener("abort", onAbort, { once: true })
+    }
+    try {
+      return await this.client.session.prompt({
+        path: { id: idRaw },
+        body: { parts: [{ type: "text", text: input.text }] },
+      })
+    } finally {
+      input.signal?.removeEventListener("abort", onAbort)
+    }
+  }
 }

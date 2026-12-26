@@ -1,4 +1,10 @@
 import { MicroFeatureRegistry, composeFeatures } from "./kernel/composer.ts"
+import {
+  createHermesHttpFetcher,
+  createHermesMcpStdioRunner,
+  createHermesSpeechCommandRunner,
+  createHermesTerminalRunner,
+} from "./kernel/local-runners.ts"
 import { resolveEffectivePortDataDir } from "./kernel/data-migration.ts"
 import { canonicalAgentDir, resolvePortDataDir } from "./kernel/paths.ts"
 import { loadDurableConfig, mergePortConfig } from "./kernel/config.ts"
@@ -136,6 +142,11 @@ import {
 
 export const PLUGIN_ID = "omo-opencode-port"
 
+const hermesFetcher = createHermesHttpFetcher()
+const hermesTerminalRunner = createHermesTerminalRunner()
+const hermesSpeechRunner = createHermesSpeechCommandRunner()
+const hermesMcpStdioRunner = createHermesMcpStdioRunner()
+
 export function allMicroFeatures(): MicroFeature[] {
   const rec = (f: unknown): MicroFeature => f as MicroFeature
   return [
@@ -240,18 +251,18 @@ export function allMicroFeatures(): MicroFeature[] {
     rec(createHermesPlatformsFeature()),
     rec(createHermesVoicePipelineFeature()),
     rec(createHermesRelayBotsFeature()),
-    rec(createHermesImageGenFeature()),
-    rec(createHermesVideoGenFeature()),
-    rec(createHermesWebSearchFeature()),
-    rec(createHermesBrowserCloudFeature()),
+    rec(createHermesImageGenFeature({ fetcher: hermesFetcher })),
+    rec(createHermesVideoGenFeature({ fetcher: hermesFetcher })),
+    rec(createHermesWebSearchFeature({ fetcher: hermesFetcher })),
+    rec(createHermesBrowserCloudFeature({ fetcher: hermesFetcher })),
     rec(createHermesBrowserSupervisorFeature()),
-    rec(createHermesTerminalBackendsFeature()),
+    rec(createHermesTerminalBackendsFeature({ runner: hermesTerminalRunner, fetcher: hermesFetcher })),
     rec(createHermesExecuteCodeFeature()),
     rec(createHermesComputerUseFeature()),
-    rec(createHermesSpeechFeature()),
-    rec(createHermesMcpClientFeature()),
-    rec(createHermesVisionAnalyzeFeature()),
-    rec(createHermesVideoAnalyzeFeature()),
+    rec(createHermesSpeechFeature({ fetcher: hermesFetcher, commandRunner: hermesSpeechRunner })),
+    rec(createHermesMcpClientFeature({ fetcher: hermesFetcher, stdioRunner: hermesMcpStdioRunner })),
+    rec(createHermesVisionAnalyzeFeature({ fetcher: hermesFetcher })),
+    rec(createHermesVideoAnalyzeFeature({ fetcher: hermesFetcher })),
     rec(createHermesTuiGatewayFeature()),
     rec(createHermesWebDashboardFeature()),
     rec(createHermesDesktopBridgeFeature()),
