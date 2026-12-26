@@ -38,6 +38,7 @@ import type { AccountSecretApi } from "../features/account.ts"
 import { getActiveHermesProfile } from "../features/hermes-profiles.ts"
 import { parseHermesConfig } from "../features/hermes-config-schema.ts"
 import { HERMES_TOOL_NAMES } from "../features/hermes-tool-registry.ts"
+import { PairingService } from "../features/hermes-gateway-pipeline.ts"
 import { isLiteralTokenLike } from "../features/messenger-token.ts"
 import {
   createHermesBackup,
@@ -683,6 +684,25 @@ function serviceHandler(verb: string): HermesCommandsVerbHandler {
   return (ctx, args) => dispatchToService(ctx, verb, args)
 }
 
+async function pairingHandler(ctx: HermesCommandsCliCtx, args: readonly string[]): Promise<HermesCommandsCliResult> {
+  const sub = args[0] ?? "list"
+  if (sub !== "approve" && sub !== "list") return dispatchToService(ctx, "pairing", args)
+  const pairing = new PairingService({ filePath: join(ctx.dataDir, "hermes", "gateway", "pairing.json") })
+  if (sub === "list") {
+    const pending = pairing.pendingList()
+    if (pending.length === 0) return result(0, ["pairing: no pending requests"])
+    return result(0, pending.map((r) => `${r.platform}/${r.userId} expires ${new Date(r.expiresAtMs).toISOString()}`))
+  }
+  const platform = args[1] ?? "telegram"
+  const userId = args[2] ?? ""
+  const code = args[3] ?? ""
+  if (userId === "" || code === "") {
+    return result(1, ["usage: omo-port hermes pairing approve <platform> <userId> <code>"])
+  }
+  const ok = pairing.approve(platform, userId, code)
+  return result(ok ? 0 : 1, [ok ? `pairing approved: ${platform}/${userId}` : "pairing refused: code is wrong, expired, or locked"])
+}
+
 async function secretsHandler(ctx: HermesCommandsCliCtx, args: readonly string[]): Promise<HermesCommandsCliResult> {
   const sub = args[0]
   if (sub === "bitwarden" || sub === "onepassword" || sub === "op") {
@@ -734,7 +754,7 @@ export const HERMES_COMMANDS_VERBS: Readonly<Record<string, HermesCommandsVerbHa
   config: substrateHandler("config"),
   skin: serviceHandler("skin"),
   console: () => consoleVerb(),
-  pairing: serviceHandler("pairing"),
+  pairing: pairingHandler,
   skills: serviceHandler("skills"),
   bundles: serviceHandler("bundles"),
   machines: serviceHandler("machines"),
@@ -785,7 +805,11 @@ export async function runHermesCommandsCli(ctx: HermesCommandsCliCtx, args: read
   if (rawVerb === "version" || rawVerb === "--version" || rawVerb === "-V") {
     return versionVerb(ctx)
   }
-  if (hasLiteralSecretArg(args.slice(1))) {
+  // Pairing codes are 8-char one-time codes shown to the requester, not
+  // credentials; the approve position is exempt from the secret-arg guard
+  // (the handler never echoes the code back).
+  const pairingApprove = rawVerb === "pairing" && args[1] === "approve"
+  if (!pairingApprove && hasLiteralSecretArg(args.slice(1))) {
     return refusalResult(1, SECRET_ARG_REFUSAL)
   }
   const verb = HERMES_CLI_VERB_ALIASES[rawVerb] ?? rawVerb

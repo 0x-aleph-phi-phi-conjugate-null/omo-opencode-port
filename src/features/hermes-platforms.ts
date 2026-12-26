@@ -983,9 +983,11 @@ export function createHermesPlatformsFeature(): MicroFeature<Record<string, unkn
           : undefined
       if (telegramTransport !== undefined) ctx.services.set("transport:telegram-poll", telegramTransport)
       if (telegramTransport !== undefined && telegramAdapter !== undefined && (process.env["TELEGRAM_BOT_TOKEN"] ?? "") !== "") {
-        const pipeline = ctx.services.get("hermes-gateway-pipeline") as { processInbound?: unknown; pairing?: unknown; ledger?: unknown; deadTargets?: unknown; mutes?: unknown; botGuard?: unknown } | undefined
-        if (pipeline !== undefined && typeof pipeline.processInbound === "function") {
-          const processInbound = pipeline.processInbound as (event: NormalizedInbound, deps: Record<string, unknown>) => Promise<unknown>
+        const pipeline = ctx.services.get("hermes-gateway-pipeline") as { processInbound?: unknown; processInboundWithDefaults?: unknown; pairing?: unknown; ledger?: unknown; deadTargets?: unknown; mutes?: unknown; botGuard?: unknown } | undefined
+        if (pipeline !== undefined && (typeof pipeline.processInboundWithDefaults === "function" || typeof pipeline.processInbound === "function")) {
+          const processInbound = (typeof pipeline.processInboundWithDefaults === "function"
+            ? (pipeline.processInboundWithDefaults as (event: NormalizedInbound, deps: Record<string, unknown>) => Promise<unknown>)
+            : (pipeline.processInbound as (event: NormalizedInbound, deps: Record<string, unknown>) => Promise<unknown>))
           void connectGatewayAdapter(telegramAdapter, {
             transport: telegramTransport,
             hasSecret: (refName: string) => (process.env[refName] ?? "") !== "",

@@ -18,7 +18,9 @@
 // injected deps: turn runner, deliverer, stores, clock. No timers, no
 // network in this module.
 
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { HermesCronDeliveryDep, HermesCronDeliveryInput } from "./hermes-cron-engine.ts"
 import {
@@ -146,6 +148,8 @@ export interface GatewayAuthorizationConfig {
   platforms: Partial<Record<string, GatewayPlatformAuthorization>>
   /** Per-platform profiles whose pairing codes suppress allowlist pairing (M05 flag). */
   pairingSuppressPlatforms?: readonly string[]
+  /** Persisted pairing approvals merged into every allowlist check. */
+  extraAllowedUsers?: Partial<Record<string, readonly string[]>>
 }
 
 export type AuthorizationVerdict =
@@ -210,6 +214,7 @@ export function authorizeGatewayEvent(
       return { admitted: false, code: "unauthorized_group", pairingEligible: false }
     }
     const allowed = coerceAllowSet(cfg.groupAllowedUsers ?? cfg.allowedUsers)
+    for (const u of config.extraAllowedUsers?.[platform] ?? []) allowed.add(u)
     if (allowSetAdmits(allowed, principal)) return { admitted: true, via: "allowlist" }
     return { admitted: false, code: "unauthorized_group", pairingEligible: false }
   }
@@ -217,6 +222,7 @@ export function authorizeGatewayEvent(
   if (policy === "disabled") return { admitted: false, code: "dm_policy_disabled", pairingEligible: false }
   if (policy === "open") return { admitted: true, via: "dm_policy_open" }
   const allowed = coerceAllowSet(cfg.allowedUsers)
+  for (const u of config.extraAllowedUsers?.[platform] ?? []) allowed.add(u)
   if (allowSetAdmits(allowed, principal)) return { admitted: true, via: "allowlist" }
   if (policy === "pairing") return { admitted: true, via: "pairing_intake" }
   const pairingEligible = !(config.pairingSuppressPlatforms ?? []).includes(platform)
@@ -268,26 +274,101 @@ export const PAIRING_REQUEST_MIN_INTERVAL_MS = 10 * 60 * 1000
 export const PAIRING_MAX_FAILED_APPROVALS = 5
 
 export interface PairingRecord {
-  code: string
+  codeHash: string
   platform: string
   userId: string
   createdAtMs: number
   expiresAtMs: number
 }
 
+export interface PairingApprovedRecord {
+  platform: string
+  userId: string
+  approvedAtMs: number
+}
+
+export interface PairingPendingView {
+  platform: string
+  userId: string
+  expiresAtMs: number
+}
+
+function pairingCodeHash(code: string): string {
+  return createHash("sha256").update(code.trim().toUpperCase()).digest("hex")
+}
+
 export class PairingService {
   private readonly records: PairingRecord[] = []
+  private readonly approved: PairingApprovedRecord[] = []
+  private readonly filePath?: string
   private readonly lastRequestAt = new Map<string, number>()
   private readonly failures = new Map<string, number>()
   private readonly nowFn: () => number
   private readonly codeGen: () => string
-  constructor(deps: { nowMs?: () => number; codeGen?: () => string } = {}) {
+  constructor(deps: { nowMs?: () => number; codeGen?: () => string; filePath?: string } = {}) {
     this.nowFn = deps.nowMs ?? (() => Date.now())
+    this.filePath = deps.filePath
     this.codeGen = deps.codeGen ?? (() => {
       const bytes = randomBytes(PAIRING_CODE_LENGTH)
       return [...bytes].map((b) => PAIRING_ALPHABET[b % PAIRING_ALPHABET.length]!).join("")
     })
+    this.load()
   }
+
+  private load(): void {
+    if (this.filePath === undefined || !existsSync(this.filePath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Record<string, unknown>
+      const records = Array.isArray(parsed["records"]) ? parsed["records"] : []
+      for (const raw of records) {
+        const r = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {}
+        if (typeof r["codeHash"] === "string" && typeof r["platform"] === "string" && typeof r["userId"] === "string") {
+          this.records.push({ codeHash: r["codeHash"], platform: r["platform"], userId: r["userId"], createdAtMs: typeof r["createdAtMs"] === "number" ? r["createdAtMs"] : 0, expiresAtMs: typeof r["expiresAtMs"] === "number" ? r["expiresAtMs"] : 0 })
+        }
+      }
+      const approved = Array.isArray(parsed["approved"]) ? parsed["approved"] : []
+      for (const raw of approved) {
+        const r = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {}
+        if (typeof r["platform"] === "string" && typeof r["userId"] === "string") {
+          this.approved.push({ platform: r["platform"], userId: r["userId"], approvedAtMs: typeof r["approvedAtMs"] === "number" ? r["approvedAtMs"] : 0 })
+        }
+      }
+    } catch {
+      // Corrupt pairing store loads as empty; approvals re-pair rather than crash boot.
+    }
+  }
+
+  private persist(): void {
+    if (this.filePath === undefined) return
+    try {
+      mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 })
+      const tmp = `${this.filePath}.tmp-${process.pid}`
+      writeFileSync(tmp, JSON.stringify({ records: this.records, approved: this.approved }), "utf8")
+      renameSync(tmp, this.filePath)
+    } catch {
+      // Persistence is best-effort; in-memory pairing still works this process.
+    }
+  }
+
+  isApproved(platform: string, userId: string): boolean {
+    return this.approved.some((r) => r.platform === platform && r.userId === userId)
+  }
+
+  approvedByPlatform(): Partial<Record<string, string[]>> {
+    const out: Partial<Record<string, string[]>> = {}
+    for (const r of this.approved) {
+      const list = out[r.platform] ?? []
+      list.push(r.userId)
+      out[r.platform] = list
+    }
+    return out
+  }
+
+  pendingList(): PairingPendingView[] {
+    this.prune(this.nowFn())
+    return this.records.map((r) => ({ platform: r.platform, userId: r.userId, expiresAtMs: r.expiresAtMs }))
+  }
+
   private prune(nowMs: number): void {
     for (let i = this.records.length - 1; i >= 0; i -= 1) {
       if (this.records[i]!.expiresAtMs <= nowMs) this.records.splice(i, 1)
@@ -310,8 +391,9 @@ export class PairingService {
       return { ok: false, code: "pairing_pending_full", error: "pairing_pending_full: maximum pending pairing requests reached for this platform" }
     }
     const code = this.codeGen()
-    const record: PairingRecord = { code, platform, userId, createdAtMs: nowMs, expiresAtMs: nowMs + PAIRING_TTL_MS }
+    const record: PairingRecord = { codeHash: pairingCodeHash(code), platform, userId, createdAtMs: nowMs, expiresAtMs: nowMs + PAIRING_TTL_MS }
     this.records.push(record)
+    this.persist()
     this.lastRequestAt.set(lockKey, nowMs)
     return { ok: true, code, expiresAtMs: record.expiresAtMs }
   }
@@ -319,7 +401,8 @@ export class PairingService {
   approve(platform: string, userId: string, code: string): boolean {
     const nowMs = this.nowFn()
     this.prune(nowMs)
-    const index = this.records.findIndex((r) => r.platform === platform && r.userId === userId && r.code === code.trim().toUpperCase())
+    const hash = pairingCodeHash(code)
+    const index = this.records.findIndex((r) => r.platform === platform && r.userId === userId && r.codeHash === hash)
     if (index === -1) {
       const lockKey = `${platform}:${userId}`
       this.failures.set(lockKey, (this.failures.get(lockKey) ?? 0) + 1)
@@ -327,6 +410,8 @@ export class PairingService {
     }
     this.records.splice(index, 1)
     this.failures.delete(`${platform}:${userId}`)
+    if (!this.isApproved(platform, userId)) this.approved.push({ platform, userId, approvedAtMs: nowMs })
+    this.persist()
     return true
   }
   pendingCount(platform?: string): number {
@@ -775,6 +860,11 @@ export interface HermesGatewayPipelineService {
     event: NormalizedInbound,
     deps: GatewayPipelineDeps & { config: GatewayAuthorizationConfig },
   ) => Promise<GatewayPipelineOutcome>
+  processInboundWithDefaults: (
+    event: NormalizedInbound,
+    deps?: Partial<GatewayPipelineDeps>,
+  ) => Promise<GatewayPipelineOutcome>
+  configOf: () => GatewayAuthorizationConfig
   authorize: typeof authorizeGatewayEvent
   pairing: PairingService
   ledger: DeliveryLedger
@@ -793,10 +883,33 @@ export function createHermesGatewayPipelineFeature(): MicroFeature<Record<string
     configSchema: { parse: (input: unknown) => (input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}) },
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const kv = createInMemoryKvStore()
+      const pairing = new PairingService({ filePath: join(ctx.paths.dataDir, "hermes", "gateway", "pairing.json") })
+      const configOf = (): GatewayAuthorizationConfig => {
+        const raw = ctx.config !== null && typeof ctx.config === "object" && !Array.isArray(ctx.config) ? (ctx.config as Record<string, unknown>) : {}
+        const platformsRaw = raw["platforms"] !== null && typeof raw["platforms"] === "object" && !Array.isArray(raw["platforms"]) ? (raw["platforms"] as Record<string, GatewayPlatformAuthorization>) : {}
+        return {
+          profile: typeof raw["profile"] === "string" ? raw["profile"] : "default",
+          ...(raw["globalAllowAll"] === true ? { globalAllowAll: true } : {}),
+          platforms: platformsRaw,
+          ...(Array.isArray(raw["pairingSuppressPlatforms"]) ? { pairingSuppressPlatforms: raw["pairingSuppressPlatforms"].filter((v): v is string => typeof v === "string") } : {}),
+          extraAllowedUsers: pairing.approvedByPlatform(),
+        }
+      }
       const service: HermesGatewayPipelineService = {
         processInbound: processGatewayInbound,
+        processInboundWithDefaults: (event: NormalizedInbound, deps: Partial<GatewayPipelineDeps> = {}) =>
+          processGatewayInbound(event, {
+            pairing,
+            ledger: service.ledger,
+            deadTargets: service.deadTargets,
+            mutes: service.mutes,
+            botGuard: service.botGuard,
+            ...deps,
+            config: configOf(),
+          }),
+        configOf,
         authorize: authorizeGatewayEvent,
-        pairing: new PairingService(),
+        pairing,
         ledger: new DeliveryLedger(),
         deadTargets: new DeadTargetRegistry(),
         lane: new GatewayTurnLane(),

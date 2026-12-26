@@ -172,3 +172,31 @@ describe("hermes dogfood defaults (telegram/todo)", () => {
     expect(listed).toMatchObject({ todos: [{ id: "1" }, { id: "2" }] })
   })
 })
+
+describe("gateway pairing persistence + CLI approve", () => {
+  test("#given file-backed pairing #when code requested then approved via CLI handler #then approved user persists across instances", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const { PairingService } = await import("../src/features/hermes-gateway-pipeline.ts")
+    const { runHermesCommandsCli } = await import("../src/cli/hermes-commands.ts")
+    const dir = mkdtempSync(join(tmpdir(), "hermes-pairing-"))
+    try {
+      const file = join(dir, "hermes", "gateway", "pairing.json")
+      const svc = new PairingService({ filePath: file, codeGen: () => "Q7Q7Q7Q7" })
+      const issued = svc.requestCode("telegram", "555")
+      expect(issued.ok).toBe(true)
+      if (!issued.ok) return
+      const cli = await runHermesCommandsCli({ dataDir: dir }, ["pairing", "approve", "telegram", "555", issued.code])
+      expect(cli.code).toBe(0)
+      const reloaded = new PairingService({ filePath: file })
+      expect(reloaded.isApproved("telegram", "555")).toBe(true)
+      expect(reloaded.approvedByPlatform()).toEqual({ telegram: ["555"] })
+      const list = await runHermesCommandsCli({ dataDir: dir }, ["pairing", "list"])
+      expect(list.code).toBe(0)
+      expect(list.lines.join("\n")).not.toContain(issued.code)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
