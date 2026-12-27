@@ -551,7 +551,7 @@ export function createHermesMcpClientFeature(deps: HermesMcpClientDeps = {}): Mi
         fetcher: createHermesHttpFetcher(),
         stdioRunner: createHermesMcpStdioRunner(),
         oauth: createHermesMcpOAuthDep({
-          grantStore: createHermesAuthGrantStore({ dataDir: ctx.paths.dataDir }),
+          grantStore: createHermesAuthGrantStore({ dataDir: ctx.paths?.dataDir ?? "" }),
           fetcher: createHermesHttpFetcher(),
           configByServer,
         }),

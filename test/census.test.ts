@@ -14,6 +14,7 @@ import { createRegistry, allMicroFeatures } from "../src/index.ts"
 // exactly.
 const EXPECTED_MICROLITHS = [
   "account",
+  "agent-usage-reminder",
   "boulder",
   "browser",
   "bunshin",
@@ -95,6 +96,7 @@ const EXPECTED_MICROLITHS = [
   "desktop-toolkit",
   "device-bootstrap",
   "device-relay-protocol",
+  "directory-readme-injector",
   "dori-gate",
   "dori-lanes",
   "dori-messenger",
@@ -104,6 +106,7 @@ const EXPECTED_MICROLITHS = [
   "goal",
   "hashline",
   "isolation",
+  "no-sisyphus-gpt",
   "keyword-modes",
   "kibitzer",
   "lane-runtime",
@@ -465,7 +468,7 @@ const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|o
 const FORBIDDEN_REMAINING = /^btw$/
 
 describe("registration census", () => {
-  test("#given full registry #when census #then exactly the 118 allowlisted microliths", () => {
+  test("#given full registry #when census #then exactly the 121 allowlisted microliths", () => {
     const registry = createRegistry()
     const c = registry.census()
     expect(c.features).toHaveLength(allMicroFeatures().length)

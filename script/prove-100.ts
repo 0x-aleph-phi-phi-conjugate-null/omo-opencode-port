@@ -6,11 +6,15 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { upstreamPackagesDir, upstreamTreeRoots } from "../src/kernel/upstream-tree.ts"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PKG = join(HERE, "..")
-const REPO_PACKAGES = join(PKG, "..")
-const PLAN_DIR = join(REPO_PACKAGES, "..", ".omo", "plans", "omo-opencode-port")
+const REPO_PACKAGES = upstreamPackagesDir(HERE) ?? join(PKG, "..")
+const PLAN_DIR =
+  upstreamTreeRoots(HERE)
+    .map((root) => join(root, ".omo", "plans", "omo-opencode-port"))
+    .find((dir) => existsSync(dir)) ?? join(REPO_PACKAGES, "..", ".omo", "plans", "omo-opencode-port")
 
 let pass = 0
 let fail = 0
@@ -20,7 +24,7 @@ function check(label: string, ok: boolean, detail = ""): void {
 }
 const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex")
 
-// --- A. Microlith registry: exactly the 118 allowlisted microliths ---
+// --- A. Microlith registry: exactly the 121 allowlisted microliths ---
 // 28 original + 7 formerly excluded units implemented as microliths:
 // device-relay-protocol, device-bootstrap, cold-wake, desktop-toolkit,
 // browser-bridge, relay, remote-sessions, plus lane-runtime and
@@ -31,9 +35,9 @@ const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("
 // registration named exactly btw stays banned).
 // Missing microliths FAIL loudly here until they are wired into the registry.
 const mod = await import("../src/index.ts")
-const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault", "monitor", "btw-side", "hermes", "hermes-approvals", "hermes-env", "hermes-profiles", "hermes-secret-store", "hermes-providers", "hermes-credential-pool", "hermes-auth-flows", "hermes-wire-adapters", "hermes-aux-router", "hermes-model-catalog", "hermes-usage-billing", "hermes-acp-bridge", "hermes-endpoint-detect", "hermes-state-db", "hermes-memory-layers", "hermes-memory-providers", "hermes-episodic-search", "hermes-retention", "hermes-dispatch", "hermes-prompt-assembly", "hermes-learning-loop", "hermes-agent-loop", "hermes-compaction", "hermes-tool-registry", "hermes-tools-files", "hermes-tools-web-media", "hermes-tools-skills-memory", "hermes-tools-delegation", "hermes-tools-kanban", "hermes-tools-terminal", "hermes-tools-desktop", "hermes-tools-a2a", "hermes-skills-index", "hermes-skills-authoring", "hermes-skills-hub", "hermes-skills-curator", "hermes-cron-store", "hermes-cron-engine", "hermes-delegation", "hermes-kanban", "hermes-blueprints", "hermes-managed-workers", "hermes-gateway-core", "hermes-gateway-pipeline", "hermes-api-server", "hermes-webhooks", "hermes-hosted-rooms", "hermes-platforms", "hermes-voice-pipeline", "hermes-relay-bots", "hermes-image-gen", "hermes-video-gen", "hermes-web-search", "hermes-browser-cloud", "hermes-browser-supervisor", "hermes-terminal-backends", "hermes-execute-code", "hermes-computer-use", "hermes-speech", "hermes-mcp-client", "hermes-vision-analyze", "hermes-video-analyze", "hermes-tui-gateway", "hermes-web-dashboard", "hermes-desktop-bridge", "hermes-acp", "hermes-backup", "hermes-startup-update", "hermes-sandbox-guards"]
+const expectedMicroliths = ["keyword-modes", "planner", "ulw-execute", "ulw-research", "ulw-loop", "workflow-dag", "orchestration", "teams", "goal", "boulder", "memory", "kibitzer", "computer-use", "browser", "account", "sync", "multi-account", "skills-runtime", "lsp", "hashline", "rules-injector", "comment-checker", "tmux", "openclaw", "telemetry", "lifecycle", "fallback", "isolation", "device-relay-protocol", "device-bootstrap", "cold-wake", "desktop-toolkit", "browser-bridge", "relay", "remote-sessions", "lane-runtime", "term-gateway", "dori-lanes", "dori-gate", "dori-watchers", "dori-messenger", "mesh-pairing", "remote-exec", "fleet", "bunshin", "mesh-vault", "monitor", "btw-side", "no-sisyphus-gpt", "agent-usage-reminder", "directory-readme-injector", "hermes", "hermes-approvals", "hermes-env", "hermes-profiles", "hermes-secret-store", "hermes-providers", "hermes-credential-pool", "hermes-auth-flows", "hermes-wire-adapters", "hermes-aux-router", "hermes-model-catalog", "hermes-usage-billing", "hermes-acp-bridge", "hermes-endpoint-detect", "hermes-state-db", "hermes-memory-layers", "hermes-memory-providers", "hermes-episodic-search", "hermes-retention", "hermes-dispatch", "hermes-prompt-assembly", "hermes-learning-loop", "hermes-agent-loop", "hermes-compaction", "hermes-tool-registry", "hermes-tools-files", "hermes-tools-web-media", "hermes-tools-skills-memory", "hermes-tools-delegation", "hermes-tools-kanban", "hermes-tools-terminal", "hermes-tools-desktop", "hermes-tools-a2a", "hermes-skills-index", "hermes-skills-authoring", "hermes-skills-hub", "hermes-skills-curator", "hermes-cron-store", "hermes-cron-engine", "hermes-delegation", "hermes-kanban", "hermes-blueprints", "hermes-managed-workers", "hermes-gateway-core", "hermes-gateway-pipeline", "hermes-api-server", "hermes-webhooks", "hermes-hosted-rooms", "hermes-platforms", "hermes-voice-pipeline", "hermes-relay-bots", "hermes-image-gen", "hermes-video-gen", "hermes-web-search", "hermes-browser-cloud", "hermes-browser-supervisor", "hermes-terminal-backends", "hermes-execute-code", "hermes-computer-use", "hermes-speech", "hermes-mcp-client", "hermes-vision-analyze", "hermes-video-analyze", "hermes-tui-gateway", "hermes-web-dashboard", "hermes-desktop-bridge", "hermes-acp", "hermes-backup", "hermes-startup-update", "hermes-sandbox-guards"]
 const names = mod.createRegistry().names()
-check("A microlith registry == 118 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("A microlith registry == 121 expected", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 
 // --- B. Composed tools: exactly the 226 allowlisted tools (158 + 68 Hermes W5) ---
 // 69 host-proven tools plus the new microlith claims on disk (browser-bridge
@@ -137,7 +141,7 @@ const census = mod.createRegistry().census()
 const allNames = [...census.features, ...census.tools, ...census.agents, ...census.commands, ...census.mcps, ...census.skills, ...actualTools]
 const LEGACY_TOOL_NAME = /omo_desktop_toolkit|omo_browser_bridge|remote_attach|omo_remote/
 const FORBIDDEN_REMAINING = /^btw$/
-check("E microlith registry == 118 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
+check("E microlith registry == 121 allowlist", JSON.stringify([...names].sort()) === JSON.stringify([...expectedMicroliths].sort()), `${names.length} microliths`)
 check("E2 no legacy Senpi tool spellings (omo_desktop_toolkit/omo_browser_bridge/remote_attach/omo_remote)", ![...census.tools, ...actualTools].some((t) => LEGACY_TOOL_NAME.test(t)))
 check("E3 exactly-btw registration absent from every registration", !allNames.some((n) => FORBIDDEN_REMAINING.test(n)))
 

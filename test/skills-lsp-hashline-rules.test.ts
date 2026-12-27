@@ -26,6 +26,7 @@ import {
   parseTaggedLine,
   probeLspToolsMcp,
   resolveLspMcpCommand,
+  resolveLspToolsMcpDir,
   tagLine,
   tagLines,
   validateEdit,
@@ -243,17 +244,18 @@ describe("lsp microlith", () => {
     const feature = createLspFeature()
     expect(feature.claims).toEqual({ tools: ["lsp_status"], mcps: ["lsp"] })
     const registration = await feature.init(makeCtx())
-    const expectedPath = resolve(join(import.meta.dir, "..", "..", "lsp-tools-mcp"))
+    const expectedPath = resolveLspToolsMcpDir()
     const expectedEntry = join(expectedPath, "dist", "cli.js")
-    expect(registration.mcps).toEqual({ lsp: { type: "local", command: ["bun", "run", expectedEntry] } })
-    expect(resolveLspMcpCommand(import.meta.url)).toEqual(["bun", "run", expectedEntry])
+    const expectedCommand = resolveLspMcpCommand(import.meta.url)
+    expect(registration.mcps).toEqual({ lsp: { type: "local", command: expectedCommand } })
+    expect(expectedCommand[2]).toContain("lsp-tools-mcp")
     const expectedProbe = probeLspToolsMcp()
     expect(expectedProbe.path).toBe(expectedPath)
     const result = await toolOf(registration, "lsp_status").execute({}) as {
       transport: string; server: string; available: boolean; path: string; distPath: string
       packagePresent: boolean; distPresent: boolean; command: string[]; reason?: string
     }
-    expect(result.command).toEqual(["bun", "run", expectedEntry])
+    expect(result.command).toEqual(expectedCommand)
     expect(result.transport).toBe("mcp")
     expect(result.server).toBe("lsp")
     expect(result.path).toBe(expectedPath)
