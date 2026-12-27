@@ -527,3 +527,177 @@ export function createHermesTelegramPollTransport(deps: HermesTelegramPollDeps):
     },
   }
 }
+
+// ---------------------------------------------------------------------------
+// MCP OAuth dep (HermesMcpOAuthDep): config-driven authorization-code +
+// PKCE flow over the hermes-auth-callback grant store.
+// Flow: authorize(server) returns Bearer headers from the in-memory
+// cache while the token is valid. With no cached token it exchanges a
+// consumed loopback grant (delivered via handleGrant, which the daemon
+// callback route feeds from HermesAuthGrantStore.consume) at the
+// configured token endpoint and caches + persists the result behind a
+// token-store ref. With neither, it begins a grant (S256 pair +
+// server-side pending state in the grant store) and THROWS naming the
+// exact authorization URL the host must open: the MCP client call site
+// (hermes-mcp-client.ts httpRequest) awaits authorize() inside its try
+// block and classifies a thrown "oauth" error as mcp_oauth_required,
+// so no token is ever faked and the refusal surfaces by server name.
+// ---------------------------------------------------------------------------
+
+import type { HermesMcpOAuthDep } from "../features/hermes-mcp-client.ts"
+import { createHermesPkcePair } from "../features/hermes-auth-flows.ts"
+import type { HermesAuthGrantStore } from "../daemon/hermes-auth-callback.ts"
+
+export interface HermesMcpOAuthServerConfig {
+  authorizationUrl: string
+  tokenUrl: string
+  clientId: string
+  scopes?: readonly string[]
+  redirectPath?: string
+  redirectUri?: string
+  clientSecret?: string
+}
+
+export interface HermesMcpOAuthTokenStoreDep {
+  saveTokens: (input: {
+    profileId: string
+    tokens: { accessToken: string; refreshToken?: string; expiresIn?: number }
+  }) => Promise<string> | string
+}
+
+export interface HermesMcpOAuthDepDeps {
+  grantStore?: HermesAuthGrantStore
+  fetcher?: HermesHttpFetcher
+  configByServer: Record<string, HermesMcpOAuthServerConfig>
+  tokenStore?: HermesMcpOAuthTokenStoreDep
+  nowMs?: () => number
+  random?: () => Uint8Array
+}
+
+export interface HermesMcpOAuthDepImpl extends HermesMcpOAuthDep {
+  /** Begins a PKCE grant for one server; returns the URL the host must open. */
+  begin(server: string): { authorizationUrl: string; state: string; expiresAtMs: number }
+  /** Feeds one consumed loopback grant (daemon callback wiring calls this). */
+  handleGrant(grant: { code: string; verifier: string; profileId: string }): void
+}
+
+const MCP_OAUTH_REFRESH_SKEW_MS = 60_000
+
+export function createHermesMcpOAuthDep(deps: HermesMcpOAuthDepDeps): HermesMcpOAuthDepImpl {
+  const fetcher = deps.fetcher ?? createHermesHttpFetcher()
+  const now = deps.nowMs ?? Date.now
+  const cache = new Map<string, { accessToken: string; expiresAtMs: number }>()
+  const pending = new Map<string, { state: string; verifier: string }>()
+  const queuedGrants = new Map<string, Array<{ code: string; verifier: string }>>()
+
+  const configOf = (server: string): HermesMcpOAuthServerConfig => {
+    const cfg = deps.configByServer[server]
+    if (cfg === undefined) {
+      throw new Error(
+        `mcp_oauth_config_missing: MCP server '${server}' has no OAuth config (authorizationUrl/tokenUrl/clientId); refusing to invent endpoints`,
+      )
+    }
+    return cfg
+  }
+
+  const redirectUriOf = (cfg: HermesMcpOAuthServerConfig): string =>
+    cfg.redirectUri ?? `http://127.0.0.1:1455${cfg.redirectPath ?? "/hermes/auth/callback"}`
+
+  const begin = (server: string): { authorizationUrl: string; state: string; expiresAtMs: number } => {
+    const cfg = configOf(server)
+    if (deps.grantStore === undefined) {
+      throw new Error(
+        `mcp_oauth_grant_store_missing: MCP server '${server}' OAuth begin requires the injected grant store dep 'hermes-auth-grant-store'`,
+      )
+    }
+    const pair = createHermesPkcePair(deps.random)
+    const begun = deps.grantStore.begin({
+      flowId: "mcp-oauth",
+      profileId: server,
+      verifier: pair.verifier,
+      redirectPath: cfg.redirectPath,
+      state: pair.state,
+    })
+    pending.set(server, { state: begun.state, verifier: pair.verifier })
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: cfg.clientId,
+      redirect_uri: redirectUriOf(cfg),
+      state: begun.state,
+      code_challenge: pair.challenge,
+      code_challenge_method: "S256",
+    })
+    if (cfg.scopes !== undefined && cfg.scopes.length > 0) params.set("scope", cfg.scopes.join(" "))
+    const sep = cfg.authorizationUrl.includes("?") ? "&" : "?"
+    return { authorizationUrl: `${cfg.authorizationUrl}${sep}${params.toString()}`, state: begun.state, expiresAtMs: begun.expiresAtMs }
+  }
+
+  const exchangeQueued = async (
+    server: string,
+    cfg: HermesMcpOAuthServerConfig,
+    grant: { code: string; verifier: string },
+  ): Promise<{ headers: Record<string, string> }> => {
+    const form = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: grant.code,
+      code_verifier: grant.verifier,
+      client_id: cfg.clientId,
+      redirect_uri: redirectUriOf(cfg),
+    })
+    const headers: Record<string, string> = {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    }
+    if (cfg.clientSecret !== undefined && cfg.clientSecret !== "") {
+      headers["Authorization"] = `Basic ${Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`, "utf8").toString("base64")}`
+    }
+    const res = await fetcher({ url: cfg.tokenUrl, method: "POST", headers, body: form.toString() }).catch(() => undefined)
+    if (res === undefined) {
+      throw new Error(`mcp_oauth_exchange_failed: MCP server '${server}' token exchange transport failed (network)`)
+    }
+    const json: Record<string, unknown> =
+      res.json !== null && typeof res.json === "object" && !Array.isArray(res.json) ? (res.json as Record<string, unknown>) : {}
+    const accessToken = typeof json["access_token"] === "string" ? json["access_token"] : ""
+    if (res.status < 200 || res.status >= 300 || accessToken === "") {
+      throw new Error(`mcp_oauth_exchange_failed: MCP server '${server}' token exchange refused (HTTP ${res.status})`)
+    }
+    const expiresIn = typeof json["expires_in"] === "number" && Number.isFinite(json["expires_in"]) && (json["expires_in"] as number) > 0 ? (json["expires_in"] as number) : 3600
+    const refreshToken = typeof json["refresh_token"] === "string" && json["refresh_token"] !== "" ? json["refresh_token"] : undefined
+    cache.set(server, { accessToken, expiresAtMs: now() + expiresIn * 1000 })
+    pending.delete(server)
+    if (deps.tokenStore !== undefined) {
+      // Persist behind the store ref only; the ref never enters headers or errors.
+      await deps.tokenStore.saveTokens({
+        profileId: server,
+        tokens: { accessToken, ...(refreshToken !== undefined ? { refreshToken } : {}), expiresIn },
+      })
+    }
+    return { headers: { Authorization: `Bearer ${accessToken}` } }
+  }
+
+  const impl: HermesMcpOAuthDepImpl = {
+    begin,
+    handleGrant(grant) {
+      const queue = queuedGrants.get(grant.profileId) ?? []
+      queue.push({ code: grant.code, verifier: grant.verifier })
+      queuedGrants.set(grant.profileId, queue)
+    },
+    async authorize(server) {
+      const cfg = configOf(server)
+      const cached = cache.get(server)
+      if (cached !== undefined && cached.expiresAtMs - now() > MCP_OAUTH_REFRESH_SKEW_MS) {
+        return { headers: { Authorization: `Bearer ${cached.accessToken}` } }
+      }
+      const queue = queuedGrants.get(server) ?? []
+      const grant = queue.shift()
+      if (grant !== undefined) {
+        return exchangeQueued(server, cfg, grant)
+      }
+      const begun = begin(server)
+      throw new Error(
+        `mcp_oauth_required: MCP server '${server}' needs browser authorization; open ${begun.authorizationUrl} and complete the loopback callback, then retry`,
+      )
+    },
+  }
+  return impl
+}

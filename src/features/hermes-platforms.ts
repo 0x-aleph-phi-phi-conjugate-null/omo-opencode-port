@@ -15,6 +15,7 @@
 // dep and refuses by exact transport/ref name (no SDK, no network).
 
 import { createHermesGatewayTurnRunner, createHermesTelegramPollTransport } from "../kernel/local-runners.ts"
+import { createHermesPlatformTransport, HERMES_PLATFORM_TRANSPORT_NAMES } from "../kernel/platform-transports.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import {
   connectGatewayAdapter,
@@ -1020,6 +1021,41 @@ export function createHermesPlatformsFeature(): MicroFeature<Record<string, unkn
         registerServices: registerHermesPlatformServices,
       }
       ctx.services.set("hermes-platforms", service)
+      for (const transportName of HERMES_PLATFORM_TRANSPORT_NAMES) {
+        try {
+          ctx.services.set(`transport:${transportName}`, createHermesPlatformTransport(transportName, {}))
+        } catch (err) {
+          ctx.log("hermes platform transport registration failed", { transportName, error: err instanceof Error ? err.message : String(err) })
+        }
+      }
+      {
+        const pipelineSvc = ctx.services.get("hermes-gateway-pipeline") as { processInboundWithDefaults?: unknown } | undefined
+        if (pipelineSvc !== undefined && typeof pipelineSvc.processInboundWithDefaults === "function") {
+          const withDefaults = pipelineSvc.processInboundWithDefaults as (event: NormalizedInbound, deps: Record<string, unknown>) => Promise<unknown>
+          for (const adapter of GATEWAY_PLATFORM_ADAPTERS) {
+            if (adapter.id === "telegram") continue
+            const envName = adapter.secretRefNames[0]
+            if (envName === undefined || (process.env[envName] ?? "") === "") continue
+            const transport = ctx.services.get(adapter.transportName) as { send?: (o: NormalizedOutbound) => Promise<unknown> } | undefined
+            if (transport === undefined || typeof transport.send !== "function") continue
+            void connectGatewayAdapter(adapter, {
+              transport: transport as never,
+              hasSecret: (refName: string) => (process.env[refName] ?? "") !== "",
+              onEvent: async (event: NormalizedInbound) => {
+                await withDefaults(event, {
+                  runTurn: createHermesGatewayTurnRunner(ctx.injector),
+                  deliver: (outbound: NormalizedOutbound) => transport.send!(outbound),
+                })
+              },
+              onFailure: (failure: { error: string }) => ctx.log(`hermes-${adapter.id} transport failure`, { error: failure.error }),
+            }).then((result) => {
+              ctx.log(`hermes-${adapter.id} auto-connect`, { ok: result.ok, code: result.ok ? "connected" : result.code })
+            }).catch((err: unknown) => {
+              ctx.log(`hermes-${adapter.id} auto-connect failed`, { error: err instanceof Error ? err.message : String(err) })
+            })
+          }
+        }
+      }
       ctx.log("hermes-platforms ready", { adapters: GATEWAY_PLATFORM_ADAPTERS.length })
       return {}
     },

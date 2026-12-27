@@ -26,6 +26,8 @@
 // argv+scrubbed env, HTTP fetcher); no global fetch, no spawn here, no
 // timers (cooldowns are pure over the injected clock).
 
+import { createHermesHttpFetcher, createHermesMcpOAuthDep, createHermesMcpStdioRunner, type HermesMcpOAuthDepDeps } from "../kernel/local-runners.ts"
+import { createHermesAuthGrantStore } from "../daemon/hermes-auth-callback.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { buildHermesSubprocessEnv } from "./hermes-dispatch.ts"
 import type { HermesHttpFetcher, HermesSecretResolver } from "./hermes-image-gen.ts"
@@ -543,7 +545,19 @@ export function createHermesMcpClientFeature(deps: HermesMcpClientDeps = {}): Mi
     provides: ["hermes-mcp-client"],
     configSchema: { parse: parseHermesMcpClientConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-mcp-client", createHermesMcpClientService(deps))
+      const oauthServersRaw = (ctx.config as Record<string, unknown>)?.["oauthServers"]
+      const configByServer = (oauthServersRaw !== null && typeof oauthServersRaw === "object" && !Array.isArray(oauthServersRaw) ? oauthServersRaw : {}) as HermesMcpOAuthDepDeps["configByServer"]
+      const withDefaults: HermesMcpClientDeps = {
+        fetcher: createHermesHttpFetcher(),
+        stdioRunner: createHermesMcpStdioRunner(),
+        oauth: createHermesMcpOAuthDep({
+          grantStore: createHermesAuthGrantStore({ dataDir: ctx.paths.dataDir }),
+          fetcher: createHermesHttpFetcher(),
+          configByServer,
+        }),
+        ...deps,
+      }
+      ctx.services.set("hermes-mcp-client", createHermesMcpClientService(withDefaults))
       ctx.log("hermes-mcp-client ready", { admission: "default-deny" })
       return {}
     },

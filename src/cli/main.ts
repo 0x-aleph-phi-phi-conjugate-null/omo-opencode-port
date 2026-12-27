@@ -21,6 +21,7 @@ import { wakeDevice, type WakeDeviceOptions, type WakeResult, type WakeRunner, t
 import { startDeviceDaemon } from "../daemon/server.ts"
 import { startDoriTimers, type DoriTimersHandle } from "../daemon/dori-timers.ts"
 import { startMessengerLoops, type MessengerLoopsHandle } from "../daemon/messenger-loops.ts"
+import { HERMES_AUTH_ENDPOINTS } from "../kernel/hermes-auth-endpoints.ts"
 import { runHermesCommandsCli } from "./hermes-commands.ts"
 import {
   createBrowserOpener,
@@ -1219,7 +1220,7 @@ if (import.meta.main) {
           dataDir: hermesDataDir,
           env: process.env,
           config: hermesBlock,
-          transport: createFetchTransport({}),
+          transport: createFetchTransport({ endpoints: HERMES_AUTH_ENDPOINTS }),
           prompter: createTtyPrompter({ input: process.stdin, output: process.stderr, isTTY }),
           tokenStore: createHermesTokenStore(hermesDataDir),
           browser: createBrowserOpener(),
