@@ -891,3 +891,37 @@ describe("dashboard daemon (live loopback)", () => {
     }
   })
 })
+
+describe("sherpa + porcupine wake engines (real subprocess)", () => {
+  test("#given sine wav #when sherpa engine detects #then boolean verdict from real sherpa-onnx inference", async () => {
+    const { createHermesSherpaWakeEngine, createHermesSpeechCommandRunner } = await import("../src/kernel/local-runners.ts")
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const { tmpdir } = await import("node:os")
+    const dir = mkdtempSync(join(tmpdir(), "hermes-sherpa-test-"))
+    try {
+      const runner = createHermesSpeechCommandRunner()
+      const wav = join(dir, "sine.wav")
+      const gen = await runner.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ar", "16000", "-ac", "1", wav], { env: { PATH: process.env["PATH"] ?? "" } })
+      expect(gen.exitCode).toBe(0)
+      const engine = createHermesSherpaWakeEngine(runner)
+      const detected = await engine.detects({ path: wav, mimeType: "audio/wav" })
+      expect(typeof detected).toBe("boolean")
+      expect(detected).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 300_000)
+
+  test("#given no PICOVOICE_ACCESS_KEY #when porcupine engine detects #then named refusal without executing", async () => {
+    const { createHermesPorcupineWakeEngine } = await import("../src/kernel/local-runners.ts")
+    const saved = process.env["PICOVOICE_ACCESS_KEY"]
+    delete process.env["PICOVOICE_ACCESS_KEY"]
+    try {
+      const engine = createHermesPorcupineWakeEngine()
+      await expect(engine.detects({ bytesBase64: "AAAA", mimeType: "audio/wav" })).rejects.toThrow("PICOVOICE_ACCESS_KEY")
+    } finally {
+      if (saved !== undefined) process.env["PICOVOICE_ACCESS_KEY"] = saved
+    }
+  })
+})

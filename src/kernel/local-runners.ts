@@ -1354,3 +1354,60 @@ export function createHermesPyOpenWakeEngine(runner: HermesSpeechCommandRunner =
     },
   }
 }
+
+/** Shared temp-file audio conversion for subprocess wake engines. */
+async function withConvertedWav<T>(
+  audio: { mimeType?: string; path?: string; bytesBase64?: string },
+  runner: HermesSpeechCommandRunner,
+  fn: (wavPath: string) => Promise<T>,
+): Promise<T> {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises")
+  const { tmpdir } = await import("node:os")
+  const dir = await mkdtemp(pathJoin(tmpdir(), "hermes-wake-"))
+  try {
+    let inputPath = audio.path
+    if (inputPath === undefined || inputPath === "") {
+      if (audio.bytesBase64 === undefined || audio.bytesBase64 === "") return null as T
+      inputPath = pathJoin(dir, "input.bin")
+      await writeFile(inputPath, Buffer.from(audio.bytesBase64, "base64"))
+    }
+    const wavPath = pathJoin(dir, "input.wav")
+    const conv = await runner.run(["ffmpeg", "-y", "-i", inputPath, "-ar", "16000", "-ac", "1", "-f", "wav", wavPath], { env: { PATH: process.env["PATH"] ?? "" } })
+    if (conv.exitCode !== 0) return false as T
+    return await fn(wavPath)
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+/** Default sherpa-onnx wake engine via uv-run vendored detector script. */
+export function createHermesSherpaWakeEngine(runner: HermesSpeechCommandRunner = createHermesSpeechCommandRunner()) {
+  return {
+    async detects(audio: { mimeType?: string; path?: string; bytesBase64?: string }): Promise<boolean> {
+      return withConvertedWav(audio, runner, async (wavPath) => {
+        const script = new URL("../../assets/hermes-wake/sherpa_detect.py", import.meta.url)
+        const res = await runner.run(["uv", "run", "--with", "sherpa-onnx", "python3", script.pathname, wavPath], { env: { PATH: process.env["PATH"] ?? "" } })
+        if (res.exitCode !== 0) throw new Error(`sherpa-onnx wake detector failed: ${res.stderr.slice(0, 400)}`)
+        return res.stdout.trim().endsWith("true")
+      })
+    },
+  }
+}
+
+/** Default Porcupine wake engine via uv-run vendored detector; requires PICOVOICE_ACCESS_KEY env. */
+export function createHermesPorcupineWakeEngine(runner: HermesSpeechCommandRunner = createHermesSpeechCommandRunner()) {
+  return {
+    async detects(audio: { mimeType?: string; path?: string; bytesBase64?: string }): Promise<boolean> {
+      const accessKey = process.env["PICOVOICE_ACCESS_KEY"] ?? ""
+      if (accessKey === "") {
+        throw new Error("porcupine wake engine refused: PICOVOICE_ACCESS_KEY env ref is not configured (set the env var; the value never enters argv/logs)")
+      }
+      return withConvertedWav(audio, runner, async (wavPath) => {
+        const script = new URL("../../assets/hermes-wake/porcupine_detect.py", import.meta.url)
+        const res = await runner.run(["uv", "run", "--with", "pvporcupine", "python3", script.pathname, wavPath], { env: { PATH: process.env["PATH"] ?? "", PICOVOICE_ACCESS_KEY: accessKey } })
+        if (res.exitCode !== 0) throw new Error(`porcupine wake detector failed: ${res.stderr.slice(0, 400)}`)
+        return res.stdout.trim().endsWith("true")
+      })
+    },
+  }
+}
