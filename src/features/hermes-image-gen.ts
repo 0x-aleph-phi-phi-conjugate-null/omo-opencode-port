@@ -22,6 +22,7 @@
 // never in URLs, argv, logs, or results. Async providers (fal queue, krea
 // jobs) poll through bounded fetcher rounds over an injected clock.
 
+import { hermesNousManagedGatewayBaseUrl } from "../kernel/hermes-auth-endpoints.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 
 export interface HermesHttpRequest {
@@ -35,6 +36,8 @@ export interface HermesHttpResponse {
   json?: unknown
   text?: string
   headers?: Record<string, string>
+  /** Raw body bytes when the fetcher captured them (binary-safe media lanes). */
+  bytes?: Uint8Array
 }
 export type HermesHttpFetcher = (req: HermesHttpRequest) => Promise<HermesHttpResponse>
 
@@ -492,7 +495,17 @@ export function createHermesImageGenFeature(deps: HermesImageGenDeps = {}): Micr
     provides: ["hermes-image-gen"],
     configSchema: { parse: parseHermesImageGenConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-image-generate-service", createHermesImageGenService(deps))
+      // W12 defaults: managed Nous gateway origins derive from the nous
+      // portal entry (fal-gateway / krea-gateway on the portal domain),
+      // matching hermes-agent managed_tool_gateway.py. Injected origins win.
+      ctx.services.set(
+        "hermes-image-generate-service",
+        createHermesImageGenService({
+          ...deps,
+          managedFalBaseUrl: deps.managedFalBaseUrl ?? hermesNousManagedGatewayBaseUrl("fal"),
+          managedKreaBaseUrl: deps.managedKreaBaseUrl ?? hermesNousManagedGatewayBaseUrl("krea"),
+        }),
+      )
       ctx.log("hermes-image-gen ready", { providers: HERMES_IMAGE_PROVIDERS.length })
       return {}
     },

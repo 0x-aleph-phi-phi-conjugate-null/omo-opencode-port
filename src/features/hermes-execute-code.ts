@@ -34,6 +34,8 @@
 // timeout opts); remote mode exchanges cell request/response files
 // through the injected fetcher (loopback harness in tests).
 
+import { fileURLToPath } from "node:url"
+import { createHermesPythonKernelRunner } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { buildHermesSubprocessEnv } from "./hermes-dispatch.ts"
 import type { HermesHttpFetcher } from "./hermes-image-gen.ts"
@@ -638,7 +640,12 @@ export function createHermesExecuteCodeFeature(deps: HermesExecuteCodeDeps = {})
     provides: ["hermes-execute-code"],
     configSchema: { parse: parseHermesExecuteCodeConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-execute-code-service", createHermesExecuteCodeService(deps))
+      // W12 default: the vendored Hermes python kernel runner over
+      // assets/hermes-kernel/code_kernel.py. A missing python3 binary
+      // refuses by exact name at spawn; nothing is faked.
+      const scriptPath = fileURLToPath(new URL("../../assets/hermes-kernel/code_kernel.py", import.meta.url))
+      const kernelRunner = deps.kernelRunner ?? createHermesPythonKernelRunner({ scriptPath })
+      ctx.services.set("hermes-execute-code-service", createHermesExecuteCodeService({ ...deps, kernelRunner }))
       ctx.log("hermes-execute-code ready", { timeoutS: deps.timeoutS ?? EXECUTE_CODE_DEFAULT_TIMEOUT_S })
       return {}
     },

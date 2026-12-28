@@ -28,9 +28,10 @@
 // and refuses by dep name when no transport is injected; it launches no
 // Chromium of its own.
 
+import { createHermesBrowserHarness, createHermesHttpFetcher } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { CdpSession, CdpTransport } from "./browser-bridge.ts"
-import { BROWSER_BRIDGE_LOOPBACK_HOST } from "./browser-bridge.ts"
+import { BROWSER_BRIDGE_LOOPBACK_HOST, createHttpCdpTransport } from "./browser-bridge.ts"
 import { checkHermesExtractTarget, isPrivateOrLoopbackHost } from "./hermes-web-search.ts"
 import type { HermesSecretResolver } from "./hermes-image-gen.ts"
 
@@ -494,7 +495,13 @@ export function createHermesBrowserSupervisorFeature(deps: HermesBrowserSupervis
     provides: ["hermes-browser-supervisor"],
     configSchema: { parse: parseHermesBrowserSupervisorConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      const service = createHermesBrowserSupervisorService(deps)
+      // W12 defaults: the browser-bridge CDP transport and the local
+      // Chromium harness (kernel) stand in only when no dep was injected.
+      // A missing chromium-family binary still refuses by exact name at
+      // exec time; nothing is faked.
+      const transport = deps.transport ?? createHttpCdpTransport()
+      const harnessExec = deps.harnessExec ?? createHermesBrowserHarness({ transport, fetcher: createHermesHttpFetcher() })
+      const service = createHermesBrowserSupervisorService({ ...deps, transport, harnessExec })
       ctx.services.set("hermes-browser-service", service)
       ctx.services.set("hermes-browser-vault-service", service)
       ctx.log("hermes-browser-supervisor ready", { loopbackHost: BROWSER_BRIDGE_LOOPBACK_HOST })

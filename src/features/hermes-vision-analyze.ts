@@ -27,7 +27,7 @@
 // Hermes re-encodes them with Pillow, which the confined-runtime seam owns
 // (see the image-loader dep contract in HermesVisionDeps).
 
-import { createHermesDefaultImageLoader } from "../kernel/local-runners.ts"
+import { createHermesDefaultImageLoader, createHermesFfmpegCropper } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { HermesHttpResponse, HermesSecretResolver } from "./hermes-image-gen.ts"
 import { checkHermesExtractTarget } from "./hermes-web-search.ts"
@@ -727,7 +727,12 @@ export function createHermesVisionAnalyzeFeature(deps: HermesVisionDeps = {}): M
     provides: ["hermes-vision-analyze"],
     configSchema: { parse: parseHermesVisionAnalyzeConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-vision-service", createHermesVisionAnalyzeService({ loadImage: createHermesDefaultImageLoader(), ...deps }))
+      // W12 default: ffmpeg pixel cropper (kernel). A missing ffmpeg
+      // binary refuses by exact name when a region crop is requested.
+      ctx.services.set(
+        "hermes-vision-service",
+        createHermesVisionAnalyzeService({ loadImage: createHermesDefaultImageLoader(), cropImage: createHermesFfmpegCropper(), ...deps }),
+      )
       ctx.log("hermes-vision-analyze ready", { providers: HERMES_VISION_PROVIDERS.length })
       return {}
     },

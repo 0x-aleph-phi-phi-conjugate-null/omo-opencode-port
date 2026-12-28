@@ -25,6 +25,8 @@
 // service keys; the canonical Bot Chat proof feeds the W5 gate.
 
 import { randomBytes } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { HermesMessageAgentDispatch, HermesMessageAgentRoster } from "./hermes-tools-a2a.ts"
 import {
@@ -182,6 +184,44 @@ export function createInMemoryBotRelayFileStore(): BotRelayFileStore {
     async listDir(path: string): Promise<string[]> {
       const prefix = path.endsWith("/") ? path : `${path}/`
       return [...files.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))
+    },
+  }
+}
+
+let relayTmpCounter = 0
+
+/**
+ * File-backed relay store (same BotRelayFileStore interface) rooted at
+ * a directory: JSON files by relative path, atomic 0600 writes, paths
+ * confined under the root (traversal refuses).
+ */
+export function createFileBotRelayFileStore(rootDir: string): BotRelayFileStore {
+  const root = resolve(rootDir)
+  const confined = (path: string): string => {
+    const target = resolve(join(root, path))
+    if (target !== root && !target.startsWith(`${root}/`)) {
+      throw new Error(`hermes_relay_path_refused: path '${path}' escapes the relay store root`)
+    }
+    return target
+  }
+  return {
+    async readJson(path: string): Promise<unknown> {
+      const target = confined(path)
+      if (!existsSync(target)) return null
+      return JSON.parse(readFileSync(target, "utf8")) as unknown
+    },
+    async writeJson(path: string, value: unknown): Promise<void> {
+      const target = confined(path)
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+      relayTmpCounter += 1
+      const tmp = `${target}.tmp-${process.pid}-${relayTmpCounter}`
+      writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 })
+      renameSync(tmp, target)
+    },
+    async listDir(path: string): Promise<string[]> {
+      const target = confined(path)
+      if (!existsSync(target)) return []
+      return readdirSync(target).sort()
     },
   }
 }
@@ -665,7 +705,8 @@ export function createHermesRelayBotsFeature(deps: { kv?: GatewayKvStore; files?
     provides: ["hermes-relay-bots"],
     configSchema: { parse: (input: unknown) => (input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}) },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      const files = deps.files ?? createInMemoryBotRelayFileStore()
+      // W12 default: fs-backed relay files under dataDir/hermes/relay/.
+      const files = deps.files ?? createFileBotRelayFileStore(join(ctx.paths.dataDir, "hermes", "relay"))
       const botRelay = new HermesBotRelay({ files })
       const kv: GatewayKvStore = deps.kv ?? {
         get: async () => null,

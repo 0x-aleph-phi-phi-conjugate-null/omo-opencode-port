@@ -93,6 +93,52 @@ export function createInMemoryKvStore(): GatewayKvStore {
   }
 }
 
+let kvTmpCounter = 0
+
+/**
+ * File-backed KV store (same GatewayKvStore interface): sync fs load at
+ * construction, atomic 0600 save on every mutation. A corrupt file
+ * loads as empty (mute semantics: nothing provably muted).
+ */
+export function createFileGatewayKvStore(filePath: string): GatewayKvStore {
+  const rows = new Map<string, unknown>()
+  try {
+    if (existsSync(filePath)) {
+      const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"))
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) rows.set(key, value)
+      }
+    }
+  } catch (error) {
+    void (error instanceof Error ? error.message : String(error))
+    rows.clear()
+  }
+  const save = (): void => {
+    const dir = dirname(filePath)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    kvTmpCounter += 1
+    const tmp = `${filePath}.tmp-${process.pid}-${kvTmpCounter}`
+    writeFileSync(tmp, `${JSON.stringify(Object.fromEntries(rows))}\n`, { encoding: "utf8", mode: 0o600 })
+    renameSync(tmp, filePath)
+  }
+  return {
+    async get(key: string): Promise<unknown> {
+      return rows.get(key)
+    },
+    async set(key: string, value: unknown): Promise<void> {
+      rows.set(key, value)
+      save()
+    },
+    async delete(key: string): Promise<void> {
+      rows.delete(key)
+      save()
+    },
+    async list(prefix: string): Promise<string[]> {
+      return [...rows.keys()].filter((k) => k.startsWith(prefix))
+    },
+  }
+}
+
 export interface GatewayPipelineTurnInput {
   sessionKey: string
   event: NormalizedInbound
@@ -875,14 +921,21 @@ export interface HermesGatewayPipelineService {
   createCronDeliverer: typeof createGatewayCronDeliverer
 }
 
-export function createHermesGatewayPipelineFeature(): MicroFeature<Record<string, unknown>> {
+export interface HermesGatewayPipelineFeatureDeps {
+  kv?: GatewayKvStore
+  kvPath?: string
+}
+
+export function createHermesGatewayPipelineFeature(deps: HermesGatewayPipelineFeatureDeps = {}): MicroFeature<Record<string, unknown>> {
   return defineFeature<Record<string, unknown>>({
     name: "hermes-gateway-pipeline",
     apiVersion: 1,
     provides: ["hermes-gateway-pipeline"],
     configSchema: { parse: (input: unknown) => (input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}) },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      const kv = createInMemoryKvStore()
+      // W12 default: mutes persist in the file-backed KV store so they
+      // survive re-instantiation (same interface, sync fs load/save).
+      const kv = deps.kv ?? createFileGatewayKvStore(deps.kvPath ?? join(ctx.paths.dataDir, "hermes", "gateway", "kv.json"))
       const pairing = new PairingService({ filePath: join(ctx.paths.dataDir, "hermes", "gateway", "pairing.json") })
       const configOf = (): GatewayAuthorizationConfig => {
         const raw = ctx.config !== null && typeof ctx.config === "object" && !Array.isArray(ctx.config) ? (ctx.config as Record<string, unknown>) : {}

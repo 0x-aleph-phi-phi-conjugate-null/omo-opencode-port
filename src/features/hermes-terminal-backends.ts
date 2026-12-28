@@ -510,7 +510,23 @@ export function createHermesTerminalBackendsFeature(deps: HermesTerminalBackends
     provides: ["hermes-terminal-backends"],
     configSchema: { parse: parseHermesTerminalBackendsConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-terminal-service", createHermesTerminalBackendsService(deps))
+      // W12: the bound-only device backend resolves an exact
+      // 'user-device-exec' service when one is registered with the
+      // HermesDeviceExecDep shape. The remote-exec service does NOT
+      // match that shape (its exec takes a named remote and carries no
+      // grant/env contract), so it is deliberately not adapted here:
+      // the device backend keeps its exact-name refusal until a real
+      // bound device-exec dep exists.
+      const deviceCandidate = ctx.services.get("user-device-exec")
+      const deviceExec =
+        deps.deviceExec ??
+        (deviceCandidate !== null &&
+        typeof deviceCandidate === "object" &&
+        !Array.isArray(deviceCandidate) &&
+        typeof (deviceCandidate as Record<string, unknown>)["exec"] === "function"
+          ? (deviceCandidate as unknown as HermesDeviceExecDep)
+          : undefined)
+      ctx.services.set("hermes-terminal-service", createHermesTerminalBackendsService({ ...deps, ...(deviceExec !== undefined ? { deviceExec } : {}) }))
       ctx.log("hermes-terminal-backends ready", { backends: HERMES_TERMINAL_BACKENDS.length })
       return {}
     },

@@ -90,14 +90,24 @@ export class PromptGate implements PromptGatePort {
     metadata?: Record<string, unknown>
     text: string
     signal?: AbortSignal
+    /** Optional pinned model for the child. Wire shape matches the v2 adapter modelRefOf. */
+    model?: { providerID?: string; modelID: string }
   }): Promise<unknown> {
     if (typeof this.client.session.create !== "function") {
       throw new Error("hermes_delegation_host_create_missing: host client session.create is unavailable")
     }
+    // v2-adapter modelRefOf shape: {providerID?, id}. The create body carries
+    // it on V2 hosts (session.create forwards body.model); the prompt body
+    // carries it on V1 hosts. Both rides are pinned to the same child.
+    const modelBody =
+      input.model !== undefined
+        ? { ...(input.model.providerID !== undefined && input.model.providerID !== "" ? { providerID: input.model.providerID } : {}), id: input.model.modelID }
+        : undefined
     const created = await this.client.session.create({
       body: {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+        ...(modelBody !== undefined ? { model: modelBody } : {}),
       },
     })
     const root = (created !== null && typeof created === "object" && !Array.isArray(created) ? created : {}) as Record<string, unknown>
@@ -116,7 +126,10 @@ export class PromptGate implements PromptGatePort {
     try {
       return await this.client.session.prompt({
         path: { id: idRaw },
-        body: { parts: [{ type: "text", text: input.text }] },
+        body: {
+          parts: [{ type: "text", text: input.text }],
+          ...(modelBody !== undefined ? { model: modelBody } : {}),
+        },
       })
     } finally {
       input.signal?.removeEventListener("abort", onAbort)

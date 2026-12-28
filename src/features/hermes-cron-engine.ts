@@ -39,6 +39,7 @@ import {
   hermesCronSchedulePeriodSeconds,
   hermesCronSpreadOffsetSeconds,
   type HermesCronJob,
+  type HermesCronJobDefinition,
   type HermesCronResult,
   type HermesCronSchedule,
   HermesCronStore,
@@ -1692,7 +1693,67 @@ export function createHermesCronEngineFeature(deps: HermesCronEngineFeatureDeps 
     configSchema: { parse: parseHermesCronEngineConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const home = deps.profileHome ?? join(deps.dataDir ?? ctx.paths.dataDir, "hermes")
-      const store = deps.store ?? new HermesCronStore(home, deps.storeOpts)
+      // W12 gates: main-model pin resolves from config
+      // (defaultModelProvider/defaultModelId), validated against the
+      // hermes-providers service when one is registered; creation
+      // approval rides the hermes-memory-write-approve service. Both
+      // stay exact-name refusals when nothing resolves.
+      const cfg = isRecord(ctx.config) ? ctx.config : {}
+      const providersSvc = ctx.services.get("hermes-providers")
+      const pinFromRecord = (value: unknown): { provider: string; model: string } | null => {
+        const rec = isRecord(value) ? value : {}
+        const provider = typeof rec["provider"] === "string" ? (rec["provider"] as string) : typeof rec["providerID"] === "string" ? (rec["providerID"] as string) : ""
+        const model = typeof rec["model"] === "string" ? (rec["model"] as string) : typeof rec["modelID"] === "string" ? (rec["modelID"] as string) : typeof rec["id"] === "string" ? (rec["id"] as string) : ""
+        return provider !== "" && model !== "" ? { provider, model } : null
+      }
+      const mainModelPin = (): { provider: string; model: string } | null => {
+        if (isRecord(providersSvc)) {
+          for (const key of ["mainModelPin", "defaultModel", "resolveMainModel"]) {
+            const fn = providersSvc[key]
+            if (typeof fn === "function") return pinFromRecord((fn as () => unknown).call(providersSvc))
+          }
+        }
+        const provider = typeof cfg["defaultModelProvider"] === "string" ? (cfg["defaultModelProvider"] as string) : typeof cfg["defaultProvider"] === "string" ? (cfg["defaultProvider"] as string) : ""
+        const model = typeof cfg["defaultModelId"] === "string" ? (cfg["defaultModelId"] as string) : typeof cfg["defaultModel"] === "string" ? (cfg["defaultModel"] as string) : ""
+        if (provider === "" || model === "") return null
+        if (isRecord(providersSvc) && typeof providersSvc["getProfile"] === "function") {
+          const profile = (providersSvc["getProfile"] as (id: string) => unknown).call(providersSvc, provider)
+          if (profile === undefined || profile === null) return null
+        }
+        return { provider, model }
+      }
+      type MemoryWriteApproveFn = (input: {
+        tool: string
+        args?: unknown
+        operations?: readonly { action?: string; content?: string; newText?: string }[]
+      }) => Promise<boolean> | boolean
+      const approveCandidate = ctx.services.get("hermes-memory-write-approve")
+      const approveFn: MemoryWriteApproveFn | undefined =
+        typeof approveCandidate === "function"
+          ? (approveCandidate as MemoryWriteApproveFn)
+          : isRecord(approveCandidate) && typeof approveCandidate["approve"] === "function"
+            ? (approveCandidate["approve"] as MemoryWriteApproveFn)
+            : undefined
+      const approveCronCreate =
+        approveFn !== undefined
+          ? async (definition: HermesCronJobDefinition): Promise<boolean> =>
+              (await approveFn({
+                tool: "cronjob_manage",
+                args: { ...definition },
+                operations: [{ action: "create", content: definition.prompt ?? definition.name ?? "" }],
+              })) === true
+          : undefined
+      const storeOpts = deps.storeOpts
+      const store =
+        deps.store ??
+        new HermesCronStore(home, {
+          ...storeOpts,
+          gates: {
+            ...storeOpts?.gates,
+            mainModelPin: storeOpts?.gates?.mainModelPin ?? mainModelPin,
+            ...(storeOpts?.gates?.approveCronCreate === undefined && approveCronCreate !== undefined ? { approveCronCreate } : {}),
+          },
+        })
       const speechRunner = createHermesSpeechCommandRunner()
       const pipelineSvc = ctx.services.get("hermes-gateway-pipeline") as { createCronDeliverer?: unknown } | undefined
       const engineDeps: HermesCronEngineDeps = {
@@ -1712,6 +1773,7 @@ export function createHermesCronEngineFeature(deps: HermesCronEngineFeatureDeps 
       const service = createHermesCronService(engineDeps)
       ctx.services.set("hermes-cron-engine", service)
       ctx.services.set("hermes-cron-service", service)
+      ctx.services.set("hermes-cron-store", store)
       ctx.log("hermes-cron-engine ready", { profileHome: home })
       return {}
     },

@@ -18,6 +18,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { createHermesManagedWorkerDeps } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { atomicWriteHermesCronJson } from "./hermes-cron-store.ts"
 
@@ -507,7 +508,16 @@ export function createHermesManagedWorkersFeature(deps: HermesManagedWorkersFeat
     configSchema: { parse: parseHermesManagedWorkersConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const home = deps.profileHome ?? join(deps.dataDir ?? ctx.paths.dataDir, "hermes")
-      const workers = new HermesManagedWorkers(deps, home)
+      // W12 defaults: kernel terminal-runner spawn/stop (handle registry).
+      const defaults = createHermesManagedWorkerDeps()
+      const workers = new HermesManagedWorkers(
+        {
+          ...deps,
+          spawnManagedWorker: deps.spawnManagedWorker ?? defaults.spawnManagedWorker,
+          stopManagedWorker: deps.stopManagedWorker ?? defaults.stopManagedWorker,
+        },
+        home,
+      )
       ctx.services.set("hermes-managed-workers", workers)
       ctx.log("hermes-managed-workers ready", { profileHome: home })
       return {}

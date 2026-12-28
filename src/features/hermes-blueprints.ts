@@ -692,7 +692,22 @@ export function createHermesBlueprintsFeature(deps: HermesBlueprintsFeatureDeps 
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const home = deps.profileHome ?? join(deps.dataDir ?? ctx.paths.dataDir, "hermes")
       const catalog = deps.catalog ?? new HermesBlueprintCatalog()
-      const cronStore = deps.cronStore ?? new HermesCronStore(home, deps.storeOpts)
+      // W12 default: resolve the shared cron store from services
+      // (hermes-cron-store, or the hermes-cron-service/engine store prop)
+      // instead of holding a second job engine per microlith.
+      const storeFromServices = (): HermesCronStore | undefined => {
+        const asStore = (value: unknown): HermesCronStore | undefined =>
+          isRecord(value) && typeof value["createJob"] === "function" ? (value as unknown as HermesCronStore) : undefined
+        const direct = asStore(ctx.services.get("hermes-cron-store"))
+        if (direct !== undefined) return direct
+        for (const key of ["hermes-cron-service", "hermes-cron-engine"]) {
+          const svc = ctx.services.get(key)
+          const viaStore = isRecord(svc) ? asStore(svc["store"]) ?? asStore(svc["cronStore"]) : undefined
+          if (viaStore !== undefined) return viaStore
+        }
+        return undefined
+      }
+      const cronStore = deps.cronStore ?? storeFromServices() ?? new HermesCronStore(home, deps.storeOpts)
       const service = {
         catalog,
         instantiate: (key: string | HermesAutomationBlueprint, values: Record<string, unknown>) =>

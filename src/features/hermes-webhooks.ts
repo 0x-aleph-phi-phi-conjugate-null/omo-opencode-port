@@ -19,6 +19,8 @@
 // result, log, or URL.
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { GATEWAY_PLATFORM_IDS, isLeftCorePlatformName } from "./hermes-gateway-core.ts"
 import type { HermesStateHandle } from "./hermes-state-db.ts"
@@ -175,6 +177,65 @@ export class InMemoryWebhookReceiptStore implements WebhookReceiptStore {
       this.rows.delete(oldest)
     }
   }
+  get(deliveryId: string): WebhookReceipt | null {
+    return this.rows.get(deliveryId) ?? null
+  }
+}
+
+let webhookReceiptTmpCounter = 0
+
+/**
+ * File-backed receipt store (restart-safe replay ledger): sync fs load
+ * at construction, atomic 0600 save per record, oldest-first pruning
+ * past the cap. A corrupt ledger fails closed (empty reads would
+ * replay deliveries), matching webhook_replay.py.
+ */
+export class FileWebhookReceiptStore implements WebhookReceiptStore {
+  readonly filePath: string
+  private readonly rows = new Map<string, WebhookReceipt>()
+
+  constructor(filePath: string) {
+    this.filePath = filePath
+    if (existsSync(filePath)) {
+      const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"))
+      if (!Array.isArray(parsed)) {
+        throw new Error(`webhook_receipts_corrupt: receipt ledger at ${filePath} is not a JSON array; refusing to replay deliveries against an unreadable ledger`)
+      }
+      for (const entry of parsed as unknown[]) {
+        if (entry !== null && typeof entry === "object" && !Array.isArray(entry) && typeof (entry as Record<string, unknown>)["deliveryId"] === "string") {
+          const receipt = entry as unknown as WebhookReceipt
+          this.rows.set(receipt.deliveryId, receipt)
+        }
+      }
+    }
+  }
+
+  private save(): void {
+    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 })
+    webhookReceiptTmpCounter += 1
+    const tmp = `${this.filePath}.tmp-${process.pid}-${webhookReceiptTmpCounter}`
+    writeFileSync(tmp, `${JSON.stringify([...this.rows.values()], null, 2)}\n`, { encoding: "utf8", mode: 0o600 })
+    renameSync(tmp, this.filePath)
+  }
+
+  has(deliveryId: string): boolean {
+    return this.rows.has(deliveryId)
+  }
+
+  record(receipt: WebhookReceipt): void {
+    this.rows.set(receipt.deliveryId, receipt)
+    this.prune()
+    this.save()
+  }
+
+  prune(maxReceipts: number = WEBHOOK_MAX_RECEIPTS): void {
+    while (this.rows.size > maxReceipts) {
+      const oldest = this.rows.keys().next().value
+      if (oldest === undefined) break
+      this.rows.delete(oldest)
+    }
+  }
+
   get(deliveryId: string): WebhookReceipt | null {
     return this.rows.get(deliveryId) ?? null
   }
@@ -450,23 +511,35 @@ export async function handleHermesWebhook(
 export interface HermesWebhooksService {
   handle: typeof handleHermesWebhook
   verifySignature: typeof verifyWebhookSignature
-  receipts: InMemoryWebhookReceiptStore
+  receipts: WebhookReceiptStore
 }
 
-export function createHermesWebhooksFeature(deps: HermesWebhookDeps & { routes?: readonly HermesWebhookRoute[] } = { routes: [], receipts: new InMemoryWebhookReceiptStore() }): MicroFeature<Record<string, unknown>> {
+export interface HermesWebhooksFeatureDeps extends Partial<Omit<HermesWebhookDeps, "routes">> {
+  routes?: readonly HermesWebhookRoute[]
+  receiptsPath?: string
+}
+
+export function createHermesWebhooksFeature(deps: HermesWebhooksFeatureDeps = {}): MicroFeature<Record<string, unknown>> {
   return defineFeature<Record<string, unknown>>({
     name: "hermes-webhooks",
     apiVersion: 1,
     provides: ["hermes-webhooks"],
     configSchema: { parse: (input: unknown) => (input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}) },
     init(ctx: FeatureContext<Record<string, unknown>>) {
+      // W12 default: restart-safe file-backed receipts under
+      // dataDir/hermes/webhooks/receipts.json (unless a store was injected).
+      const receipts =
+        deps.receipts ??
+        new FileWebhookReceiptStore(deps.receiptsPath ?? join(ctx.paths.dataDir, "hermes", "webhooks", "receipts.json"))
+      const routes = deps.routes ?? []
+      const effectiveDeps: HermesWebhookDeps = { ...deps, routes, receipts }
       const service: HermesWebhooksService = {
-        handle: (rawBody, headers) => handleHermesWebhook(rawBody, headers, deps),
+        handle: (rawBody, headers) => handleHermesWebhook(rawBody, headers, effectiveDeps),
         verifySignature: verifyWebhookSignature,
-        receipts: deps.receipts instanceof InMemoryWebhookReceiptStore ? deps.receipts : new InMemoryWebhookReceiptStore(),
+        receipts,
       }
       ctx.services.set("hermes-webhooks", service)
-      ctx.log("hermes-webhooks ready", { routes: deps.routes.length })
+      ctx.log("hermes-webhooks ready", { routes: routes.length })
       return {}
     },
   })

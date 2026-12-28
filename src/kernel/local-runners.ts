@@ -32,7 +32,8 @@ export function createHermesHttpFetcher(opts: { timeoutMs?: number } = {}): Herm
     res.headers.forEach((value, key) => {
       headers[key] = value
     })
-    const text = await res.text()
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    const text = new TextDecoder().decode(bytes)
     let json: unknown
     if (text !== "") {
       try {
@@ -41,7 +42,7 @@ export function createHermesHttpFetcher(opts: { timeoutMs?: number } = {}): Herm
         json = undefined
       }
     }
-    return { status: res.status, json, text, headers }
+    return { status: res.status, json, text, headers, bytes }
   }
 }
 
@@ -112,6 +113,8 @@ export function createHermesTerminalRunner(): HermesTerminalRunner {
         ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
         stdio: ["pipe", "pipe", "pipe"],
       })
+      // A child that exits before a late write must not crash the host on EPIPE.
+      child.stdin.on("error", () => undefined)
       let stdout = ""
       let stderr = ""
       let exitCode: number | null = null
@@ -193,6 +196,8 @@ export interface HermesChildPromptGate {
     metadata?: Record<string, unknown>
     text: string
     signal?: AbortSignal
+    /** Optional pinned model; rides into the child session create + prompt bodies. */
+    model?: { providerID?: string; modelID: string }
   }): Promise<unknown>
 }
 
@@ -326,11 +331,14 @@ export function createHermesCronTurnRunner(gate: HermesChildPromptGate): HermesC
       return { status: "error", error: "hermes_cron_turn_runner_missing: host PromptGate child prompt unavailable" }
     }
     try {
+      const provider = typeof input.job.provider === "string" && input.job.provider !== "" ? input.job.provider : undefined
+      const modelID = typeof input.job.model === "string" && input.job.model !== "" ? input.job.model : undefined
       const result = await gate.createAndPromptChild({
         title: `hermes-cron:${input.job.name}`,
         metadata: { cronJobId: input.job.id, executionId: input.executionId },
         text: input.prompt,
         signal: input.signal,
+        ...(modelID !== undefined ? { model: { ...(provider !== undefined ? { providerID: provider } : {}), modelID } } : {}),
       })
       if (input.isCancelled()) return { status: "error", error: "cron turn cancelled" }
       const output = extractHermesChildText(result)
@@ -700,4 +708,620 @@ export function createHermesMcpOAuthDep(deps: HermesMcpOAuthDepDeps): HermesMcpO
     },
   }
   return impl
+}
+
+// ---------------------------------------------------------------------------
+// W12 init defaults: browser harness, python code kernel, kanban attachment
+// fetcher, managed worker spawn/stop, ffmpeg vision cropper. All spawn/fetch
+// boundaries live here in the kernel; features receive these as injected
+// deps at init. argv-only spawn (shell:false); a missing host binary refuses
+// by its exact name instead of being faked.
+// ---------------------------------------------------------------------------
+
+import { randomBytes } from "node:crypto"
+import { mkdir } from "node:fs/promises"
+import { createServer } from "node:net"
+import { fileURLToPath } from "node:url"
+import { createHttpCdpTransport, type CdpTransport } from "../features/browser-bridge.ts"
+import { checkHermesExtractTarget } from "../features/hermes-web-search.ts"
+import type {
+  HermesCodeKernelRunner,
+  HermesKernelCellReply,
+  HermesKernelHandle,
+} from "../features/hermes-execute-code.ts"
+import type {
+  HermesManagedWorkerSpawner,
+  HermesManagedWorkerStopper,
+} from "../features/hermes-managed-workers.ts"
+import type { HermesRegionCropper } from "../features/hermes-vision-analyze.ts"
+
+const realSleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// --- Browser harness --------------------------------------------------------
+
+export interface HermesBrowserSpawnHandle {
+  pid: number
+  kill(signal?: string): void
+}
+
+export type HermesBrowserSpawner = (
+  argv: readonly string[],
+  opts: { env: Record<string, string> },
+) => Promise<HermesBrowserSpawnHandle> | HermesBrowserSpawnHandle
+
+export interface HermesBrowserHarnessLaunch {
+  endpoint: string
+  webSocketDebuggerUrl: string
+  port: number
+  binary: string
+  pid: number
+}
+
+export interface HermesBrowserHarnessRequest {
+  code: string
+  session: string
+  timeoutS?: number
+  cdpUrl?: string
+}
+
+export interface HermesBrowserHarness {
+  (req: HermesBrowserHarnessRequest): Promise<unknown>
+  launch(): Promise<HermesBrowserHarnessLaunch>
+  close(): Promise<void>
+  endpoint(): string | null
+}
+
+export interface HermesBrowserHarnessDeps {
+  spawner?: HermesBrowserSpawner
+  fetcher?: HermesHttpFetcher
+  transport?: CdpTransport
+  binaries?: readonly string[]
+  sleepMs?: (ms: number) => Promise<void>
+  maxPolls?: number
+  pollIntervalMs?: number
+  env?: Record<string, string>
+  freePort?: () => Promise<number>
+  userDataDir?: string
+}
+
+export const HERMES_BROWSER_HARNESS_BINARIES = ["chromium", "chromium-browser", "google-chrome"] as const
+
+function defaultBrowserSpawner(argv: readonly string[], opts: { env: Record<string, string> }): Promise<HermesBrowserSpawnHandle> {
+  return new Promise((resolve, reject) => {
+    const [command, ...args] = argv as [string, ...string[]]
+    const child = spawn(command, args, { shell: false, env: opts.env, detached: true, stdio: "ignore" })
+    let settled = false
+    child.once("error", (err) => {
+      if (!settled) {
+        settled = true
+        reject(err)
+      }
+    })
+    child.once("spawn", () => {
+      if (settled) return
+      settled = true
+      child.unref()
+      resolve({
+        pid: child.pid ?? -1,
+        kill: (signal) => {
+          try {
+            child.kill((signal as NodeJS.Signals | undefined) ?? "SIGTERM")
+          } catch (err) {
+            void (err instanceof Error ? err.message : String(err))
+          }
+        },
+      })
+    })
+  })
+}
+
+function defaultFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address()
+      const port = addr !== null && typeof addr === "object" ? addr.port : 0
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+/**
+ * Local browser harness for browser_exec: launches a headless Chromium-family
+ * binary on a free loopback debugging port with a throwaway profile dir,
+ * polls /json/version (bounded) until the CDP endpoint answers, then runs
+ * the requested JS over the browser-bridge CDP transport. A missing binary
+ * refuses by exact name (`hermes_browser_binary_missing`, tried list).
+ */
+export function createHermesBrowserHarness(deps: HermesBrowserHarnessDeps = {}): HermesBrowserHarness {
+  const spawner = deps.spawner ?? defaultBrowserSpawner
+  const fetcher = deps.fetcher ?? createHermesHttpFetcher()
+  const transport = deps.transport ?? createHttpCdpTransport()
+  const sleep = deps.sleepMs ?? realSleep
+  const maxPolls = deps.maxPolls ?? 50
+  const pollIntervalMs = deps.pollIntervalMs ?? 200
+  const binaries = deps.binaries ?? HERMES_BROWSER_HARNESS_BINARIES
+  const env = deps.env ?? { PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin" }
+  let launched: (HermesBrowserHarnessLaunch & { handle: HermesBrowserSpawnHandle; ownedDir: string | null }) | null = null
+  let launchPromise: Promise<HermesBrowserHarnessLaunch> | null = null
+
+  async function probeVersion(base: string): Promise<string | undefined> {
+    let res: HermesHttpResponse
+    try {
+      res = await fetcher({ url: `${base.replace(/\/$/, "")}/json/version`, method: "GET", headers: {} })
+    } catch {
+      return undefined
+    }
+    if (res.status !== 200) return undefined
+    const json = recordOf(res.json)
+    return typeof json["webSocketDebuggerUrl"] === "string" && json["webSocketDebuggerUrl"] !== "" ? (json["webSocketDebuggerUrl"] as string) : undefined
+  }
+
+  async function doLaunch(): Promise<HermesBrowserHarnessLaunch> {
+    const port = await (deps.freePort ?? defaultFreePort)()
+    const ownedDir = deps.userDataDir === undefined ? await mkdtemp(pathJoin(tmpdir(), "hermes-browser-")) : null
+    const userDataDir = deps.userDataDir ?? ownedDir!
+    const failures: string[] = []
+    for (const binary of binaries) {
+      let handle: HermesBrowserSpawnHandle
+      try {
+        handle = await spawner([binary, "--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${userDataDir}`, "about:blank"], { env })
+      } catch (err) {
+        failures.push(`${binary} (${err instanceof Error ? err.message : String(err)})`)
+        continue
+      }
+      const base = `http://127.0.0.1:${port}`
+      for (let poll = 0; poll < maxPolls; poll += 1) {
+        const wsUrl = await probeVersion(base)
+        if (wsUrl !== undefined) {
+          launched = { endpoint: base, webSocketDebuggerUrl: wsUrl, port, binary, pid: handle.pid, handle, ownedDir }
+          return launched
+        }
+        if (poll < maxPolls - 1) await sleep(pollIntervalMs)
+      }
+      try {
+        handle.kill("SIGKILL")
+      } catch (err) {
+        void (err instanceof Error ? err.message : String(err))
+      }
+      failures.push(`${binary} (spawned pid ${handle.pid} but /json/version never answered within ${maxPolls} polls)`)
+    }
+    if (ownedDir !== null) await rm(ownedDir, { recursive: true, force: true }).catch(() => undefined)
+    throw new Error(
+      `hermes_browser_binary_missing: no Chromium-family browser could launch (tried: ${binaries.join(", ")}); install one of those exact binaries or inject a harness spawner. Failures: ${failures.join("; ")}`,
+    )
+  }
+
+  function launch(): Promise<HermesBrowserHarnessLaunch> {
+    if (launched !== null) return Promise.resolve(launched)
+    if (launchPromise === null) {
+      launchPromise = doLaunch().catch((err) => {
+        launchPromise = null
+        throw err
+      })
+    }
+    return launchPromise
+  }
+
+  async function resolveWsUrl(cdpUrl: string | undefined): Promise<string> {
+    if (cdpUrl !== undefined && cdpUrl !== "") {
+      if (cdpUrl.startsWith("ws://") || cdpUrl.startsWith("wss://")) return cdpUrl
+      const wsUrl = await probeVersion(cdpUrl)
+      if (wsUrl !== undefined) return wsUrl
+      throw new Error(`hermes_browser_version_probe_failed: CDP endpoint '${cdpUrl}' did not answer /json/version`)
+    }
+    const up = await launch()
+    return up.webSocketDebuggerUrl
+  }
+
+  async function exec(req: HermesBrowserHarnessRequest): Promise<unknown> {
+    const wsUrl = await resolveWsUrl(req.cdpUrl)
+    const session = await transport.connect(wsUrl)
+    try {
+      const sendPromise = session.send("Runtime.evaluate", { expression: req.code, returnByValue: true, awaitPromise: true })
+      const raw =
+        req.timeoutS !== undefined && req.timeoutS > 0
+          ? await Promise.race([
+              sendPromise,
+              sleep(req.timeoutS * 1000).then(() => {
+                throw new Error(`hermes_browser_exec_timeout: browser_exec exceeded ${req.timeoutS}s`)
+              }),
+            ])
+          : await sendPromise
+      const root = recordOf(raw)
+      const result = recordOf(root["result"])
+      if ("value" in result) return result["value"]
+      return raw
+    } finally {
+      session.close()
+    }
+  }
+
+  async function close(): Promise<void> {
+    const current = launched
+    launched = null
+    launchPromise = null
+    if (current !== null) {
+      try {
+        current.handle.kill("SIGTERM")
+      } catch (err) {
+        void (err instanceof Error ? err.message : String(err))
+      }
+      if (current.ownedDir !== null) await rm(current.ownedDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+
+  const harnessFn = async (req: HermesBrowserHarnessRequest): Promise<unknown> => exec(req)
+  return Object.assign(harnessFn, {
+    launch,
+    close,
+    endpoint: (): string | null => launched?.endpoint ?? null,
+  })
+}
+
+// --- Python code kernel (vendored runner, sentinel framing) ----------------
+
+export interface HermesPythonKernelRunnerDeps {
+  /** Explicit interpreter binary; wins over the argv[0] the feature passes. */
+  pythonBin?: string
+  scriptPath?: string
+  sentinel?: string
+  env?: Record<string, string>
+}
+
+export function defaultHermesKernelScriptPath(): string {
+  return fileURLToPath(new URL("../../assets/hermes-kernel/code_kernel.py", import.meta.url))
+}
+
+function kernelReplyOf(payload: unknown, fallbackId: string, fallbackCwd: string): HermesKernelCellReply {
+  const rec = recordOf(payload)
+  const statusRaw = rec["status"]
+  return {
+    id: typeof rec["id"] === "string" && rec["id"] !== "" ? (rec["id"] as string) : fallbackId,
+    status: statusRaw === "error" || statusRaw === "exit" ? statusRaw : "ok",
+    stdout: typeof rec["stdout"] === "string" ? (rec["stdout"] as string) : "",
+    stderr: typeof rec["stderr"] === "string" ? (rec["stderr"] as string) : "",
+    traceback: typeof rec["traceback"] === "string" ? (rec["traceback"] as string) : "",
+    execution_count: typeof rec["execution_count"] === "number" ? (rec["execution_count"] as number) : 0,
+    cwd: typeof rec["cwd"] === "string" && rec["cwd"] !== "" ? (rec["cwd"] as string) : fallbackCwd,
+    ...(rec["stdout_clipped"] === true ? { stdout_clipped: true } : {}),
+    ...(rec["stderr_clipped"] === true ? { stderr_clipped: true } : {}),
+    ...(Array.isArray(rec["stale_modules"]) ? { stale_modules: (rec["stale_modules"] as unknown[]).filter((v): v is string => typeof v === "string") } : {}),
+    ...(typeof rec["stdout_spill_path"] === "string" && rec["stdout_spill_path"] !== "" ? { stdout_spill_path: rec["stdout_spill_path"] as string } : {}),
+  }
+}
+
+/**
+ * Real python kernel runner over the vendored Hermes runner script:
+ * spawns `python3 -u <script>` (argv-only, shell:false), speaks the
+ * upstream sentinel framing, one serialized cell at a time. A missing
+ * interpreter refuses by exact binary name; a cell timeout kills the
+ * kernel (state loss is deliberate, the feature drops and respawns).
+ */
+export function createHermesPythonKernelRunner(deps: HermesPythonKernelRunnerDeps = {}): HermesCodeKernelRunner {
+  const scriptPath = deps.scriptPath ?? defaultHermesKernelScriptPath()
+  return {
+    async spawn(argv, opts): Promise<HermesKernelHandle> {
+      const pythonBin = deps.pythonBin ?? (typeof argv[0] === "string" && argv[0] !== "" ? argv[0] : undefined) ?? "python3"
+      const sentinel = deps.sentinel ?? `@@HERMES-KERNEL-${randomBytes(16).toString("hex")}@@`
+      if (opts.cwd !== undefined) {
+        try {
+          await mkdir(opts.cwd, { recursive: true })
+        } catch (err) {
+          void (err instanceof Error ? err.message : String(err))
+        }
+      }
+      const env: Record<string, string> = {
+        PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+        ...opts.env,
+        ...(deps.env ?? {}),
+        HERMES_KERNEL_SENTINEL: sentinel,
+        PYTHONUNBUFFERED: "1",
+      }
+      const marker = Buffer.from(`\n${sentinel} `, "utf8")
+      return new Promise<HermesKernelHandle>((resolveSpawn, rejectSpawn) => {
+        const child = spawn(pythonBin, ["-u", scriptPath], {
+          shell: false,
+          env,
+          ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+          stdio: ["pipe", "pipe", "pipe"],
+        })
+        let settled = false
+        let exited = false
+        let exitCode = -1
+        let buffer = Buffer.alloc(0)
+        let rawStdout = ""
+        let stderrTail = ""
+        const queued: unknown[] = []
+        let waiter: {
+          id: string
+          resolve: (reply: HermesKernelCellReply) => void
+          reject: (err: Error) => void
+          timer: ReturnType<typeof setTimeout> | undefined
+        } | null = null
+        const closePromise = new Promise<{ exitCode: number }>((resolveClose) => {
+          child.on("close", (code) => {
+            exited = true
+            exitCode = code ?? -1
+            resolveClose({ exitCode })
+          })
+        })
+
+        const deliver = (payload: unknown): void => {
+          if (waiter === null) {
+            queued.push(payload)
+            return
+          }
+          const current = waiter
+          waiter = null
+          if (current.timer !== undefined) clearTimeout(current.timer)
+          const reply = kernelReplyOf(payload, current.id, opts.cwd ?? "")
+          reply.stdout = rawStdout + reply.stdout
+          reply.stderr = reply.stderr + stderrTail
+          rawStdout = ""
+          stderrTail = ""
+          current.resolve(reply)
+        }
+
+        const drainFrames = (): void => {
+          for (;;) {
+            const idx = buffer.indexOf(marker)
+            if (idx < 0) {
+              if (buffer.byteLength > 8192) {
+                const keep = marker.byteLength
+                rawStdout += buffer.subarray(0, buffer.byteLength - keep).toString("utf8")
+                buffer = buffer.subarray(buffer.byteLength - keep)
+              }
+              return
+            }
+            if (idx > 0) rawStdout += buffer.subarray(0, idx).toString("utf8")
+            const rest = buffer.subarray(idx + marker.byteLength)
+            const nl = rest.indexOf(0x0a)
+            if (nl < 0) {
+              buffer = buffer.subarray(idx)
+              return
+            }
+            const len = Number.parseInt(rest.subarray(0, nl).toString("utf8"), 10)
+            if (!Number.isFinite(len) || len < 0) {
+              rawStdout += marker.toString("utf8")
+              buffer = rest
+              continue
+            }
+            const bodyStart = nl + 1
+            if (rest.byteLength < bodyStart + len) {
+              buffer = buffer.subarray(idx)
+              return
+            }
+            const body = rest.subarray(bodyStart, bodyStart + len)
+            buffer = rest.subarray(bodyStart + len)
+            try {
+              deliver(JSON.parse(body.toString("utf8")) as unknown)
+            } catch {
+              deliver({ status: "error", stderr: "unparseable kernel frame" })
+            }
+          }
+        }
+
+        const failWaiter = (err: Error): void => {
+          if (waiter === null) return
+          const current = waiter
+          waiter = null
+          if (current.timer !== undefined) clearTimeout(current.timer)
+          current.reject(err)
+        }
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          buffer = Buffer.concat([buffer, chunk])
+          drainFrames()
+        })
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderrTail = (stderrTail + chunk.toString("utf8")).slice(-200_000)
+        })
+        child.stdin.on("error", (err) => {
+          failWaiter(new Error(`hermes_code_kernel_stdin_failed: kernel stdin errored: ${err instanceof Error ? err.message : String(err)}`))
+        })
+        child.on("error", (err) => {
+          const code = (err as { code?: unknown }).code
+          const named =
+            code === "ENOENT"
+              ? new Error(`hermes_code_kernel_binary_missing: python binary '${pythonBin}' could not be spawned (ENOENT); install python3 or point sysExecutable/pythonBin at an existing interpreter`)
+              : err instanceof Error
+                ? err
+                : new Error(String(err))
+          if (!settled) {
+            settled = true
+            rejectSpawn(named)
+            return
+          }
+          failWaiter(named)
+        })
+        child.on("close", () => {
+          failWaiter(new Error(`hermes_code_kernel_exited: kernel process exited (code ${exitCode})${stderrTail !== "" ? `: ${stderrTail.slice(-300)}` : ""}`))
+        })
+        child.once("spawn", () => {
+          if (settled) return
+          settled = true
+          const handle: HermesKernelHandle = {
+            pid: child.pid ?? -1,
+            send: async (request) => {
+              if (exited) throw new Error(`hermes_code_kernel_exited: kernel already exited (code ${exitCode}); respawn required`)
+              const ready = queued.shift()
+              if (ready !== undefined) return kernelReplyOf(ready, request.id, opts.cwd ?? "")
+              const replyPromise = new Promise<HermesKernelCellReply>((resolve, reject) => {
+                const timer =
+                  opts.timeoutMs > 0
+                    ? setTimeout(() => {
+                        try {
+                          child.kill("SIGKILL")
+                        } catch (err) {
+                          void (err instanceof Error ? err.message : String(err))
+                        }
+                        failWaiter(new Error(`hermes_code_kernel_cell_timeout: cell '${request.id}' exceeded ${opts.timeoutMs}ms; kernel killed (state lost)`))
+                      }, opts.timeoutMs)
+                    : undefined
+                timer?.unref?.()
+                waiter = { id: request.id, resolve, reject, timer }
+              })
+              child.stdin.write(`${JSON.stringify({ id: request.id, code: request.code, ...(request.cwd !== undefined ? { cwd: request.cwd } : {}) })}\n`)
+              return replyPromise
+            },
+            kill: (signal) => {
+              try {
+                child.kill((signal as NodeJS.Signals | undefined) ?? "SIGTERM")
+              } catch (err) {
+                void (err instanceof Error ? err.message : String(err))
+              }
+            },
+            wait: async () => closePromise,
+          }
+          resolveSpawn(handle)
+        })
+      })
+    },
+  }
+}
+
+// --- Kanban attachment fetcher (SSRF floor over the web-search helper) -----
+
+export interface HermesKanbanAttachmentFetcherDeps {
+  fetcher?: HermesHttpFetcher
+  allowLoopback?: boolean
+  allowPrivate?: boolean
+  maxBytes?: number
+}
+
+export type HermesKanbanAttachmentFetcher = (
+  url: string,
+) => Promise<{ content_base64: string; filename?: string; content_type?: string }>
+
+/**
+ * Default fetchKanbanAttachmentUrl dep: the shared SSRF floors from
+ * hermes-web-search (secret-URL, then unconditional metadata, then
+ * private/loopback unless explicitly allowed), then a bounded GET over
+ * the kernel fetcher. Errors name only the host, never the full URL.
+ */
+export function createHermesKanbanAttachmentFetcher(deps: HermesKanbanAttachmentFetcherDeps = {}): HermesKanbanAttachmentFetcher {
+  const fetcher = deps.fetcher ?? createHermesHttpFetcher()
+  const maxBytes = deps.maxBytes ?? 25 * 1024 * 1024
+  return async (url) => {
+    const floor = checkHermesExtractTarget(url, { allowLoopback: deps.allowLoopback === true, allowPrivate: deps.allowPrivate === true })
+    if (!floor.ok) throw new Error(`${floor.code}: ${floor.error}`)
+    let host = ""
+    let filename: string | undefined
+    try {
+      const parsed = new URL(url)
+      host = parsed.hostname
+      const last = parsed.pathname.split("/").filter((part) => part !== "").at(-1)
+      if (last !== undefined) {
+        try {
+          filename = decodeURIComponent(last)
+        } catch {
+          filename = last
+        }
+      }
+    } catch {
+      filename = undefined
+    }
+    const res = await fetcher({ url, method: "GET", headers: { Accept: "*/*" } })
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`hermes_kanban_attachment_fetch_failed: HTTP ${res.status} from host '${host}'`)
+    }
+    const bytes = res.bytes ?? new TextEncoder().encode(res.text ?? "")
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`hermes_kanban_attachment_too_large: ${bytes.byteLength} bytes exceeds the ${maxBytes}-byte cap`)
+    }
+    const contentTypeRaw = res.headers?.["content-type"] ?? res.headers?.["Content-Type"]
+    const contentType = contentTypeRaw !== undefined ? contentTypeRaw.split(";")[0]!.trim() : undefined
+    return {
+      content_base64: Buffer.from(bytes).toString("base64"),
+      ...(filename !== undefined && filename !== "" ? { filename } : {}),
+      ...(contentType !== undefined && contentType !== "" ? { content_type: contentType } : {}),
+    }
+  }
+}
+
+// --- Managed worker spawn/stop over the terminal runner --------------------
+
+export interface HermesManagedWorkerDepsImpl {
+  spawnManagedWorker: HermesManagedWorkerSpawner
+  stopManagedWorker: HermesManagedWorkerStopper
+}
+
+/**
+ * Default managed-worker deps: spawn each worker's argv through the
+ * terminal runner (detached per the worker record), deliver the
+ * bootstrap frame over stdin (never argv), and stop through the
+ * in-process handle registry keyed by execution id. Foreign pids
+ * (adopted workers) are signalled directly; an already-gone pid is a
+ * successful stop, not an error to fake around.
+ */
+export function createHermesManagedWorkerDeps(runner: HermesTerminalRunner = createHermesTerminalRunner()): HermesManagedWorkerDepsImpl {
+  const handles = new Map<string, HermesTerminalRunnerHandle>()
+  return {
+    async spawnManagedWorker(input) {
+      const handle = await runner.spawn(input.argv, { env: { PATH: process.env["PATH"] ?? "" }, backend: "managed-worker" })
+      handles.set(input.executionId, handle)
+      try {
+        void Promise.resolve(handle.write(`${JSON.stringify(input.bootstrap)}\n`)).catch(() => undefined)
+      } catch (err) {
+        void (err instanceof Error ? err.message : String(err))
+      }
+      return { pid: handle.pid, startedAtMs: Date.now() }
+    },
+    async stopManagedWorker(input) {
+      const handle = handles.get(input.executionId)
+      if (handle !== undefined) {
+        handles.delete(input.executionId)
+        try {
+          handle.kill(input.signal)
+        } catch (err) {
+          void (err instanceof Error ? err.message : String(err))
+        }
+        return
+      }
+      try {
+        process.kill(input.pid, input.signal as NodeJS.Signals)
+      } catch (err) {
+        const code = (err as { code?: unknown }).code
+        if (code !== "ESRCH") void (err instanceof Error ? err.message : String(err))
+      }
+    },
+  }
+}
+
+// --- Vision ffmpeg cropper ---------------------------------------------------
+
+/**
+ * Default pixel cropper for vision regions: writes the materialized
+ * image to a temp file, crops via `ffmpeg -vf crop=w:h:x:y` (argv
+ * only), reads the PNG back. A missing ffmpeg binary refuses by exact
+ * name (`hermes_ffmpeg_binary_missing`).
+ */
+export function createHermesFfmpegCropper(runner: HermesSpeechCommandRunner = createHermesSpeechCommandRunner()): HermesRegionCropper {
+  return async (input) => {
+    const dir = await mkdtemp(pathJoin(tmpdir(), "hermes-crop-"))
+    try {
+      const ext = input.mimeType === "image/jpeg" ? "jpg" : input.mimeType === "image/gif" ? "gif" : input.mimeType === "image/webp" ? "webp" : "png"
+      const inPath = pathJoin(dir, `input.${ext}`)
+      const outPath = pathJoin(dir, "crop.png")
+      await writeFile(inPath, input.bytes)
+      const filter = `crop=${input.region.width}:${input.region.height}:${input.region.x}:${input.region.y}`
+      let res: { exitCode: number; stdout: string; stderr: string }
+      try {
+        res = await runner.run(["ffmpeg", "-y", "-i", inPath, "-vf", filter, outPath], { env: { PATH: process.env["PATH"] ?? "" } })
+      } catch (err) {
+        throw new Error(
+          `hermes_ffmpeg_binary_missing: ffmpeg could not be spawned (${err instanceof Error ? err.message : String(err)}); install ffmpeg to enable vision region crops`,
+        )
+      }
+      if (res.exitCode !== 0) {
+        throw new Error(`hermes_ffmpeg_crop_failed: ffmpeg exited ${res.exitCode}: ${res.stderr.slice(0, 300)}`)
+      }
+      const bytes = new Uint8Array(await readFile(outPath))
+      return { bytes, mimeType: "image/png", width: input.region.width, height: input.region.height }
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
 }

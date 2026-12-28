@@ -22,6 +22,22 @@ export type { HermesEndpointConfig }
 // _poll_for_token line 463).
 const NOUS_PORTAL = "https://portal.nousresearch.com" // auth_constants.py:56
 const NOUS_CLIENT_ID = "hermes-cli" // auth_constants.py:62
+
+/** Nous Portal base (auth_constants.py:56); handy for managed-gateway derivation. */
+export const HERMES_NOUS_PORTAL_BASE_URL = NOUS_PORTAL
+
+/**
+ * Managed vendor gateway origin for a Nous-hosted passthrough vendor,
+ * mirroring hermes-agent tools/managed_tool_gateway.py:
+ * build_vendor_gateway_url returns `https://{vendor}-gateway.{domain}`
+ * with the default domain nousresearch.com. The domain derives from
+ * the Nous portal entry above (portal.<domain>) so the two never drift.
+ */
+export function hermesNousManagedGatewayBaseUrl(vendor: string): string {
+  const host = new URL(NOUS_PORTAL).hostname
+  const domain = host.startsWith("portal.") ? host.slice("portal.".length) : host
+  return `https://${vendor}-gateway.${domain}`
+}
 const nousDevice: HermesEndpointConfig = {
   // auth_device_flow.py:312 f"{portal_base_url}/api/oauth/device/code"
   deviceCodeUrl: `${NOUS_PORTAL}/api/oauth/device/code`,

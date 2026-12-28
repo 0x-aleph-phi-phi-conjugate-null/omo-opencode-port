@@ -18,6 +18,7 @@ import { Database } from "bun:sqlite"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { createHermesKanbanAttachmentFetcher } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { atomicWriteHermesCronJson } from "./hermes-cron-store.ts"
 
@@ -167,6 +168,11 @@ export interface HermesKanbanDeps {
   failureLimit?: number
   claimTtlSeconds?: number
   workerCommand?: string
+  /** Artifact store dir for bare-filename completion artifacts. Default: <rootDir>/kanban-artifacts. */
+  artifactDir?: string
+  /** SSRF rung for the default attachment fetcher: allow loopback targets (local dev servers). Default false. */
+  allowLoopbackAttachmentFetch?: boolean
+  allowPrivateAttachmentFetch?: boolean
 }
 
 const BASE_DDL = `
@@ -345,6 +351,11 @@ export class HermesKanbanStore {
 
   kanbanRoot(): string {
     return join(this.rootDir, "kanban")
+  }
+
+  /** Fs-backed artifact store dir (bare-filename completion artifacts live here). */
+  artifactDir(): string {
+    return this.deps.artifactDir ?? join(this.rootDir, "kanban-artifacts")
   }
 
   boardDir(slug: string): string {
@@ -656,8 +667,13 @@ export class HermesKanbanStore {
       const now = this.nowMs()
       const artifacts = Array.isArray(args["artifacts"]) ? (args["artifacts"] as unknown[]).filter((a): a is string => typeof a === "string") : []
       for (const artifactPath of artifacts) {
-        if (!existsSync(artifactPath)) return fail("hermes_kanban_artifact_missing", `declared artifact '${artifactPath}' does not exist; completion refused`)
-        this.storeAttachmentBytes(db, slug, taskId, artifactPath.split("/").pop() ?? "artifact", readFileSync(artifactPath), strOrNull(args["sessionID"]), now)
+        // Artifact store: an existing path wins; a bare filename resolves
+        // under the fs-backed artifact dir (<rootDir>/kanban-artifacts).
+        const baseName = artifactPath.split("/").pop() ?? "artifact"
+        const storedCandidate = join(this.artifactDir(), baseName)
+        const resolvedPath = existsSync(artifactPath) ? artifactPath : existsSync(storedCandidate) ? storedCandidate : undefined
+        if (resolvedPath === undefined) return fail("hermes_kanban_artifact_missing", `declared artifact '${artifactPath}' does not exist (also checked ${storedCandidate}); completion refused`)
+        this.storeAttachmentBytes(db, slug, taskId, baseName, readFileSync(resolvedPath), strOrNull(args["sessionID"]), now)
       }
       this.closeRun(db, task, "completed", { summary, created_cards: createdCards, metadata: isRecord(args["metadata"]) ? args["metadata"] : null }, now)
       db.query(
@@ -909,7 +925,12 @@ export class HermesKanbanStore {
     if (this.deps.fetchKanbanAttachmentUrl === undefined) {
       return fail("hermes_kanban_fetch_dep_missing", `kanban_attach_url requires the injected dep '${HERMES_KANBAN_FETCH_DEP}' (no network lives in features); refused`, HERMES_KANBAN_FETCH_DEP)
     }
-    const fetched = await this.deps.fetchKanbanAttachmentUrl(url)
+    let fetched: { content_base64: string; filename?: string; content_type?: string }
+    try {
+      fetched = await this.deps.fetchKanbanAttachmentUrl(url)
+    } catch (error) {
+      return fail("hermes_kanban_attachment_fetch_failed", `attachment fetch refused: ${errText(error)}`)
+    }
     return this.attachBase64(boardArg, taskId, {
       filename: strOrNull(args["filename"]) ?? strOrNull(args["title"]) ?? fetched.filename ?? parsed.pathname.split("/").pop() ?? "attachment",
       content_base64: fetched.content_base64,
@@ -1205,7 +1226,37 @@ export function createHermesKanbanFeature(deps: HermesKanbanFeatureDeps = {}): M
     configSchema: { parse: parseHermesKanbanConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
       const root = deps.rootDir ?? join(deps.dataDir ?? ctx.paths.dataDir, "hermes")
-      const store = deps.store ?? new HermesKanbanStore(root, deps)
+      // W12 defaults: attachment fetch over the kernel fetcher behind the
+      // SSRF floor, and worker spawn through the gate child prompt.
+      const effectiveDeps: HermesKanbanDeps = {
+        ...deps,
+        artifactDir: deps.artifactDir ?? join(root, "kanban-artifacts"),
+        fetchKanbanAttachmentUrl:
+          deps.fetchKanbanAttachmentUrl ??
+          createHermesKanbanAttachmentFetcher({
+            allowLoopback: deps.allowLoopbackAttachmentFetch === true,
+            allowPrivate: deps.allowPrivateAttachmentFetch === true,
+            maxBytes: HERMES_KANBAN_ATTACHMENT_MAX_BYTES,
+          }),
+        spawnKanbanWorker:
+          deps.spawnKanbanWorker ??
+          (async (input) => {
+            if (typeof ctx.injector.createAndPromptChild !== "function") {
+              throw new Error(`hermes_kanban_spawn_dep_missing: dispatcher requires the injected dep '${HERMES_KANBAN_SPAWN_DEP}' (host PromptGate child prompt unavailable)`)
+            }
+            await ctx.injector.createAndPromptChild({
+              title: `kanban-worker:${input.taskId}`,
+              metadata: { board: input.board, taskId: input.taskId, assignee: input.assignee, runId: input.runId },
+              text: [
+                `You are the kanban worker for task ${input.taskId} on board ${input.board}.`,
+                `Assignee: ${input.assignee}. Run: ${input.runId}.`,
+                `Worker argv: ${input.argv.join(" ")}`,
+                `Board env pinned: HERMES_KANBAN_BOARD=${input.env["HERMES_KANBAN_BOARD"] ?? input.board}`,
+              ].join("\n"),
+            })
+          }),
+      }
+      const store = deps.store ?? new HermesKanbanStore(root, effectiveDeps)
       const service = createHermesKanbanService(store)
       ctx.services.set("hermes-kanban", service)
       ctx.services.set("hermes-kanban-service", service)

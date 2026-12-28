@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, resolve, sep } from "node:path"
+import { fileURLToPath } from "node:url"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import { parseFrontmatter, normalizeSkillFrontmatter, type HermesSkillEntry } from "./hermes-skills-index.ts"
 import { scanForThreats } from "./hermes-memory-layers.ts"
@@ -1082,6 +1083,21 @@ export function summarizeEntriesForDelta(entries: readonly HermesSkillEntry[]): 
 // Feature
 // ---------------------------------------------------------------------------
 
+/** Shipped bundled-skills corpus root, resolved from this module location. */
+export function resolveBundledSkillsRoot(): string {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    join(here, "../../assets/skills-hermes"),
+    join(here, "../assets/skills-hermes"),
+    join(here, "../../../assets/skills-hermes"),
+    join(process.cwd(), "assets/skills-hermes"),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return candidates[0]!
+}
+
 export function parseHermesSkillsHubConfig(input: unknown): Record<string, unknown> {
   if (input !== null && typeof input === "object" && !Array.isArray(input)) return input as Record<string, unknown>
   return {}
@@ -1123,8 +1139,18 @@ export function createHermesSkillsHubFeature(deps: HermesSkillsHubDeps = {}): Mi
       })
       const sources = createHubSources({ fetcher: deps.fetcher, indexLoaders: deps.indexLoaders, endpoints: deps.endpoints })
       const bundleRegistry = new HermesSkillBundleRegistry()
+      // W12 defaults: gateway bearer probes the env:HERMES_API_SERVER_KEY
+      // ref value (name only in code; the value never leaves the header),
+      // and bundled sync reads the shipped assets/skills-hermes corpus.
+      const tokenSource: HermesGatewayGuidesDeps["tokenSource"] =
+        deps.tokenSource ??
+        (() => {
+          const value = process.env["HERMES_API_SERVER_KEY"]
+          return value !== undefined && value.trim() !== "" ? value : null
+        })
+      const bundledSource: HermesBundledSourceDep = deps.bundledSource ?? { root: resolveBundledSkillsRoot() }
       const gatewayDeps = (): HermesGatewayGuidesDeps => ({
-        tokenSource: deps.tokenSource,
+        tokenSource,
         fetcher: deps.fetcher,
         baseUrl: deps.gatewayBaseUrl,
         config: deps.config ?? ctx.config,
@@ -1142,12 +1168,9 @@ export function createHermesSkillsHubFeature(deps: HermesSkillsHubDeps = {}): Mi
         listGatewayGuides: () => listGatewayGuides(gatewayDeps()),
         viewGatewayGuide: (slug: string, filePath?: string) => viewGatewayGuide(slug, { ...gatewayDeps(), ...(filePath !== undefined ? { filePath } : {}) }),
         announceGatewayDelta,
-        syncBundledSkills: () => {
-          if (deps.bundledSource === undefined) {
-            return refusal("hermes_bundled_source_missing", "bundled sync requires the injected dep 'bundledSource' ({root} or {listBundled})", { missingDep: "bundledSource" }) as unknown as HermesBundledSyncReport
-          }
-          return syncBundledSkills(skillsDirOf(), deps.bundledSource)
-        },
+        bundledSource,
+        listBundled: () => listBundledEntries(bundledSource),
+        syncBundledSkills: () => syncBundledSkills(skillsDirOf(), bundledSource),
         contentHashVersion,
         composeIndexDelta,
         resolvePreload: resolveSkillPreload,

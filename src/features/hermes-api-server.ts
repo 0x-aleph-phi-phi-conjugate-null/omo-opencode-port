@@ -17,6 +17,7 @@
 // /v1/chat/completions content parts (A04).
 
 import { createHash, randomBytes } from "node:crypto"
+import { extractHermesChildText } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { MemorySessionRecallRequest, SearchHit } from "./hermes-episodic-search.ts"
 import { GATEWAY_PLATFORM_IDS } from "./hermes-gateway-core.ts"
@@ -711,7 +712,9 @@ export interface HermesApiServerService {
   capabilities: readonly string[]
   handle: typeof handleHermesApiRequest
   createState: typeof createHermesApiServerState
-  sessions: InMemoryHermesApiSessionStore
+  sessions: HermesApiSessionStore
+  /** Effective deps bound at init (service defaults resolved). */
+  deps: HermesApiServerDeps
 }
 
 export function createHermesApiServerFeature(deps: HermesApiServerDeps = {}): MicroFeature<Record<string, unknown>> {
@@ -721,17 +724,157 @@ export function createHermesApiServerFeature(deps: HermesApiServerDeps = {}): Mi
     provides: ["hermes-api-server"],
     configSchema: { parse: (input: unknown) => (isRecord(input) ? input : {}) },
     init(ctx: FeatureContext<Record<string, unknown>>) {
+      // W12 defaults: bind gate/recall/cron service surfaces at init so
+      // the service handle carries state across requests (the raw
+      // handler previously minted fresh state per call).
+      const sessions: HermesApiSessionStore = deps.sessions ?? new InMemoryHermesApiSessionStore()
+      const state = deps.state ?? createHermesApiServerState()
+
+      const childPrompt = ctx.injector.createAndPromptChild
+      const runTurn: HermesApiTurnRunner | undefined =
+        deps.runTurn ??
+        (typeof childPrompt === "function"
+          ? async (input) => {
+              const modelRaw = typeof input.model === "string" && input.model !== "" ? input.model : undefined
+              const slash = modelRaw !== undefined ? modelRaw.indexOf("/") : -1
+              const model =
+                modelRaw === undefined
+                  ? undefined
+                  : slash > 0
+                    ? { providerID: modelRaw.slice(0, slash), modelID: modelRaw.slice(slash + 1) }
+                    : { modelID: modelRaw }
+              const result = await childPrompt.call(ctx.injector, {
+                title: `hermes-api:${input.sessionId ?? input.runId ?? "turn"}`,
+                metadata: {
+                  ...(input.runId !== undefined ? { runId: input.runId } : {}),
+                  ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+                },
+                text: input.memoryContext !== undefined && input.memoryContext !== "" ? `${input.memoryContext}\n\n${input.prompt}` : input.prompt,
+                signal: input.signal,
+                ...(model !== undefined ? { model } : {}),
+              })
+              return { text: extractHermesChildText(result) }
+            }
+          : undefined)
+
+      let cachedHandle: unknown
+      const resolveStateHandle = (): unknown => {
+        if (cachedHandle !== undefined) return cachedHandle
+        const direct = ctx.services.get("hermes-state-handle")
+        if (direct !== undefined) {
+          cachedHandle = direct
+          return direct
+        }
+        const stateSvc = ctx.services.get("hermes-state-db")
+        if (isRecord(stateSvc)) {
+          if (typeof stateSvc["getHandle"] === "function") {
+            cachedHandle = (stateSvc["getHandle"] as () => unknown).call(stateSvc)
+            return cachedHandle
+          }
+          const open = stateSvc["open"]
+          const defaultScope = stateSvc["defaultScope"]
+          if (typeof open === "function" && typeof defaultScope === "function") {
+            cachedHandle = (open as (scope: unknown) => unknown).call(stateSvc, (defaultScope as () => unknown).call(stateSvc))
+            return cachedHandle
+          }
+        }
+        return undefined
+      }
+      const recallMemory: HermesApiRecall | undefined =
+        deps.recallMemory ??
+        (async (request: MemorySessionRecallRequest): Promise<SearchHit[]> => {
+              // Resolved at call time: service registration order at init
+              // must not strand recall when episodic-search inits later.
+              const episodic = ctx.services.get("hermes-episodic-search")
+              if (episodic === undefined) return []
+              if (typeof episodic === "function") return (episodic as HermesApiRecall)(request)
+              if (isRecord(episodic)) {
+                const recallFn = episodic["recall"] ?? episodic["memorySessionRecall"] ?? episodic["recallMemory"]
+                if (typeof recallFn === "function") {
+                  const fn = recallFn as (...args: unknown[]) => Promise<SearchHit[]> | SearchHit[]
+                  if (fn.length >= 2) {
+                    const handle = resolveStateHandle()
+                    if (handle === undefined) {
+                      throw new Error("hermes_api_dep_missing: recallMemory via 'hermes-episodic-search' requires a state handle (register 'hermes-state-handle' or 'hermes-state-db')")
+                    }
+                    return fn.call(episodic, handle, request)
+                  }
+                  return fn.call(episodic, request)
+                }
+                const searchFn = episodic["search"]
+                if (typeof searchFn === "function") {
+                  const handle = resolveStateHandle()
+                  if (handle === undefined) {
+                    throw new Error("hermes_api_dep_missing: session search via 'hermes-episodic-search' requires a state handle (register 'hermes-state-handle' or 'hermes-state-db')")
+                  }
+                  const result = await (searchFn as (...args: unknown[]) => Promise<unknown>).call(episodic, handle, {
+                    query: request.query,
+                    sessionId: request.sessionId,
+                    limit: request.limit,
+                  })
+                  const rec = isRecord(result) ? result : {}
+                  return Array.isArray(rec["hits"]) ? (rec["hits"] as SearchHit[]) : []
+                }
+              }
+              throw new Error("hermes_api_dep_missing: 'hermes-episodic-search' service exposes no recall/search surface")
+            })
+
+      const cronJobs: HermesApiCronJobsDoor | undefined =
+        deps.cronJobs ?? {
+          async handle(routeName, params, body) {
+                    // Resolved at call time (registration order at init
+                    // must not strand the jobs door).
+                    const cronSvc = ctx.services.get("hermes-cron-service") ?? ctx.services.get("hermes-cron-engine")
+                    if (cronSvc !== undefined && isRecord(cronSvc) && typeof cronSvc["handle"] === "function") {
+                      return (cronSvc as unknown as HermesApiCronJobsDoor).handle(routeName, params, body)
+                    }
+                    if (cronSvc === undefined || !isRecord(cronSvc) || typeof cronSvc["manage"] !== "function") {
+                      return {
+                        status: 503,
+                        body: { ok: false, code: "hermes_api_dep_missing", error: "hermes_api_dep_missing: route requires injected dep 'cronJobs'; none was provided", missingDep: "cronJobs" },
+                      }
+                    }
+                    const manage = (cronSvc as Record<string, unknown>)["manage"] as (args: Record<string, unknown>) => Promise<unknown>
+                    const jobId = params["job_id"] ?? ""
+                    if (routeName === "jobs_get") {
+                      const listed = await manage({ action: "list" })
+                      const jobs = isRecord(listed) && Array.isArray(listed["jobs"]) ? (listed["jobs"] as Array<Record<string, unknown>>) : []
+                      const job = jobs.find((row) => row["id"] === jobId)
+                      return job !== undefined
+                        ? { status: 200, body: { ok: true, job } }
+                        : { status: 404, body: { ok: false, code: "hermes_cron_job_not_found", error: `hermes_cron_job_not_found: no cron job '${jobId}'` } }
+                    }
+                    const actionByRoute: Record<string, Record<string, unknown>> = {
+                      jobs_list: { action: "list" },
+                      jobs_create: { action: "create", ...body },
+                      jobs_patch: { action: "update", job_id: jobId, ...body },
+                      jobs_delete: { action: "remove", job_id: jobId },
+                      jobs_pause: { action: "pause", job_id: jobId },
+                      jobs_resume: { action: "resume", job_id: jobId },
+                      jobs_run: { action: "run", job_id: jobId },
+                    }
+                    const args = actionByRoute[routeName] ?? { action: "list" }
+                    const result = await manage(args)
+                    const ok = isRecord(result) && result["ok"] === true
+                    const code = isRecord(result) && typeof result["code"] === "string" ? (result["code"] as string) : ""
+                    return {
+                      status: ok ? (routeName === "jobs_create" ? 201 : 200) : code.includes("not_found") ? 404 : 400,
+                      body: isRecord(result) ? result : { ok, value: result },
+                    }
+          },
+        }
+
+      const effectiveDeps: HermesApiServerDeps = { ...deps, runTurn, recallMemory, cronJobs, sessions, state }
       const service: HermesApiServerService = {
         routes: HERMES_API_SERVER_ROUTES,
         capabilities: HERMES_API_CAPABILITY_ORDER,
-        handle: handleHermesApiRequest,
+        handle: (request) => handleHermesApiRequest(request, effectiveDeps),
         createState: createHermesApiServerState,
-        sessions: new InMemoryHermesApiSessionStore(),
+        sessions,
+        deps: effectiveDeps,
       }
       ctx.services.set("hermes-api-server", service)
       ctx.log("hermes-api-server ready", { routes: HERMES_API_SERVER_ROUTES.length })
-      void deps
-      void ctx
       return {}
     },
   })

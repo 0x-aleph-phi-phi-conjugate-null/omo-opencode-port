@@ -227,7 +227,24 @@ export function createHermesDesktopBridgeFeature(deps: HermesDesktopBridgeDeps =
       parse: (input: unknown) => (input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}),
     },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      ctx.services.set("hermes-desktop-bridge", createHermesDesktopBridge(deps))
+      // W12 default: resolve the desktop-toolkit runner from services
+      // when present (a DesktopRunner function, or a deps-shaped record
+      // carrying runner/run/spawnSyncImpl/spawnSync/runCommand).
+      const toolkit = ctx.services.get("desktop-toolkit")
+      const runnerFromToolkit = (value: unknown): DesktopRunner | undefined => {
+        if (typeof value === "function") return value as DesktopRunner
+        if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+          const rec = value as Record<string, unknown>
+          for (const key of ["runner", "run", "spawnSyncImpl", "spawnSync", "runCommand"]) {
+            if (typeof rec[key] === "function") return rec[key] as DesktopRunner
+          }
+        }
+        return undefined
+      }
+      ctx.services.set(
+        "hermes-desktop-bridge",
+        createHermesDesktopBridge({ ...deps, runner: deps.runner ?? deps.run ?? deps.spawnSyncImpl ?? runnerFromToolkit(toolkit) }),
+      )
       ctx.log("hermes-desktop-bridge ready", { screens: HERMES_DESKTOP_SCREENS.length })
       return {}
     },
