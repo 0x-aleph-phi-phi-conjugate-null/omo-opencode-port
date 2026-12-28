@@ -23,6 +23,7 @@ import { startHermesCronDaemon } from "./hermes-cron.ts"
 import { HermesCronStore } from "../features/hermes-cron-store.ts"
 import { createHermesCronService } from "../features/hermes-cron-engine.ts"
 import { startHermesGatewayDaemon } from "./hermes-gateway.ts"
+import { startHermesDashboardDaemon } from "./hermes-dashboard.ts"
 import { startHermesTuiRpcServer } from "./hermes-tui-rpc.ts"
 import { buildHermesTuiGatewayMethods } from "../features/hermes-tui-gateway.ts"
 
@@ -363,6 +364,7 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
   // webhooks; token-gated by env:HERMES_API_SERVER_KEY ref, absent token
   // means every request 401s by exact code - never an open surface).
   const gatewayDaemon = startHermesGatewayDaemon({})
+  const dashboardDaemon = startHermesDashboardDaemon({ dataDir: dataDir ?? agentDir })
   // Hermes TUI RPC (307 methods) on its own loopback port; token floor:
   // HERMES_TUI_RPC_TOKEN env value gates every call (absent = all refused).
   const tuiRpcDaemon = startHermesTuiRpcServer({
@@ -379,6 +381,7 @@ export async function startDeviceDaemon(opts: StartDeviceDaemonOptions): Promise
       clearInterval(watchdogTimer)
       cronDaemon.stop()
       gatewayDaemon.close()
+      await dashboardDaemon.close()
       await tuiRpcDaemon.close()
       await server.stop(true)
     },

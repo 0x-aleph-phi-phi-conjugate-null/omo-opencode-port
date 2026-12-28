@@ -22,6 +22,11 @@ import { startDeviceDaemon } from "../daemon/server.ts"
 import { startDoriTimers, type DoriTimersHandle } from "../daemon/dori-timers.ts"
 import { startMessengerLoops, type MessengerLoopsHandle } from "../daemon/messenger-loops.ts"
 import { HERMES_AUTH_ENDPOINTS } from "../kernel/hermes-auth-endpoints.ts"
+import { createHermesCronService } from "../features/hermes-cron-engine.ts"
+import { HermesCronStore } from "../features/hermes-cron-store.ts"
+import { createHermesKanbanService, HermesKanbanStore } from "../features/hermes-kanban.ts"
+import { createHermesSkillsIndexService } from "../features/hermes-skills-index.ts"
+import { createHermesSkillsAuthoringService } from "../features/hermes-skills-authoring.ts"
 import { runHermesCommandsCli } from "./hermes-commands.ts"
 import {
   createBrowserOpener,
@@ -1224,7 +1229,20 @@ if (import.meta.main) {
           prompter: createTtyPrompter({ input: process.stdin, output: process.stderr, isTTY }),
           tokenStore: createHermesTokenStore(hermesDataDir),
           browser: createBrowserOpener(),
-          services: {},
+          services: (() => {
+            const cronSvc = createHermesCronService({ store: new HermesCronStore(join(hermesDataDir, "hermes")) })
+            const kanbanSvc = createHermesKanbanService(new HermesKanbanStore(join(hermesDataDir, "hermes", "kanban")))
+            const skillsIndexSvc = createHermesSkillsIndexService({ home: join(hermesDataDir, "hermes"), projectDir: process.cwd(), env: process.env })
+            return {
+              "hermes-cron-engine": cronSvc,
+              "hermes-cron-service": cronSvc,
+              "hermes-kanban": kanbanSvc,
+              "hermes-kanban-service": kanbanSvc,
+              "hermes-skills-index-service": skillsIndexSvc,
+              "hermes-skills-hub": skillsIndexSvc,
+              "hermes-skill-authoring-service": createHermesSkillsAuthoringService({ home: join(hermesDataDir, "hermes"), skillsDir: join(hermesDataDir, "hermes", "skills") }),
+            }
+          })(),
           applyConfig: (block) => {
             const configPath = join(resolveOpencodeRoots(process.env).config, "opencode.json")
             writeOpencodeConfigFile(configPath, (text) =>

@@ -864,3 +864,30 @@ describe("pyopen wake engine (real subprocess)", () => {
     }
   }, 120_000)
 })
+
+describe("dashboard daemon (live loopback)", () => {
+  test("#given env token #when dashboard serves #then unauthenticated 401, authenticated system/sessions/pages answer", async () => {
+    const { startHermesDashboardDaemon } = await import("../src/daemon/hermes-dashboard.ts")
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const { tmpdir } = await import("node:os")
+    const dir = mkdtempSync(join(tmpdir(), "hermes-dash-"))
+    const daemon = startHermesDashboardDaemon({ dataDir: dir, env: { HERMES_DASHBOARD_TOKEN: "test-token-123" } })
+    try {
+      const noAuth = await fetch(`${daemon.url}/api/system`)
+      expect(noAuth.status).toBe(401)
+      const authed = await fetch(`${daemon.url}/api/system`, { headers: { Authorization: "Bearer test-token-123" } })
+      expect(authed.status).toBe(200)
+      const body = (await authed.json()) as Record<string, unknown>
+      expect(body["service"]).toBe("hermes-dashboard")
+      const page = await fetch(`${daemon.url}/sessions`, { headers: { Authorization: "Bearer test-token-123" } })
+      expect(page.status).toBe(200)
+      expect(await page.text()).toContain("Sessions")
+      const sessions = await fetch(`${daemon.url}/api/sessions`, { headers: { Authorization: "Bearer test-token-123" } })
+      expect(sessions.status).toBe(200)
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

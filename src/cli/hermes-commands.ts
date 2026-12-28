@@ -703,6 +703,85 @@ async function pairingHandler(ctx: HermesCommandsCliCtx, args: readonly string[]
   return result(ok ? 0 : 1, [ok ? `pairing approved: ${platform}/${userId}` : "pairing refused: code is wrong, expired, or locked"])
 }
 
+function parseFlagArgs(args: readonly string[]): { pos: string[]; flags: Record<string, string> } {
+  const pos: string[] = []
+  const flags: Record<string, string> = {}
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? ""
+    if (arg.startsWith("--") && arg.length > 2) {
+      const eq = arg.indexOf("=")
+      if (eq > 2) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1)
+      } else {
+        const next = args[i + 1]
+        if (next !== undefined && !next.startsWith("--")) {
+          flags[arg.slice(2)] = next
+          i += 1
+        } else {
+          flags[arg.slice(2)] = "true"
+        }
+      }
+    } else {
+      pos.push(arg)
+    }
+  }
+  return { pos, flags }
+}
+
+function serviceRecord(ctx: HermesCommandsCliCtx, key: string): Record<string, unknown> | undefined {
+  const svc = (ctx.services ?? {})[key]
+  return svc !== null && typeof svc === "object" ? (svc as Record<string, unknown>) : undefined
+}
+
+async function cronHandler(ctx: HermesCommandsCliCtx, args: readonly string[]): Promise<HermesCommandsCliResult> {
+  const svc = serviceRecord(ctx, "hermes-cron-service") ?? serviceRecord(ctx, "hermes-cron-engine")
+  const manage = svc?.["manage"]
+  if (typeof manage !== "function") return dispatchToService(ctx, "cron", args)
+  const { pos, flags } = parseFlagArgs(args)
+  const action = pos[0] ?? "list"
+  const value = await (manage as (a: Record<string, unknown>) => Promise<unknown>).call(svc, {
+    action,
+    ...(flags["name"] !== undefined ? { name: flags["name"] } : {}),
+    ...(flags["schedule"] !== undefined ? { schedule: flags["schedule"] } : {}),
+    ...(flags["prompt"] !== undefined ? { prompt: flags["prompt"] } : pos[1] !== undefined && action === "create" ? { prompt: pos.slice(1).join(" ") } : {}),
+    ...(flags["id"] !== undefined ? { job_id: flags["id"] } : pos[1] !== undefined && action !== "create" ? { job_id: pos[1] } : {}),
+  })
+  return normalizeServiceResult(value, "cron")
+}
+
+async function kanbanHandler(ctx: HermesCommandsCliCtx, args: readonly string[]): Promise<HermesCommandsCliResult> {
+  const svc = serviceRecord(ctx, "hermes-kanban-service") ?? serviceRecord(ctx, "hermes-kanban")
+  const execute = svc?.["execute"]
+  if (typeof execute !== "function") return dispatchToService(ctx, "kanban", args)
+  const { pos, flags } = parseFlagArgs(args)
+  const sub = pos[0] ?? "list"
+  const tool = sub.startsWith("kanban_") ? sub : `kanban_${sub}`
+  const value = await (execute as (tool: string, a: Record<string, unknown>) => Promise<unknown>).call(svc, tool, {
+    ...(flags["title"] !== undefined ? { title: flags["title"] } : pos[1] !== undefined && sub === "create" ? { title: pos.slice(1).join(" ") } : {}),
+    ...(flags["assignee"] !== undefined ? { assignee: flags["assignee"] } : {}),
+    ...(flags["task"] !== undefined ? { task_id: flags["task"] } : pos[1] !== undefined && sub !== "create" ? { task_id: pos[1] } : {}),
+    ...(flags["summary"] !== undefined ? { summary: flags["summary"] } : {}),
+  })
+  return normalizeServiceResult(value, "kanban")
+}
+
+async function skillsHandler(ctx: HermesCommandsCliCtx, args: readonly string[]): Promise<HermesCommandsCliResult> {
+  const svc = serviceRecord(ctx, "hermes-skills-index-service") ?? serviceRecord(ctx, "hermes-skills-hub")
+  if (svc === undefined) return dispatchToService(ctx, "skills", args)
+  const { pos, flags } = parseFlagArgs(args)
+  const sub = pos[0] ?? "list"
+  if (sub === "view") {
+    const view = svc["view"]
+    if (typeof view !== "function") return dispatchToService(ctx, "skills", args)
+    const value = await (view as (a: Record<string, unknown>) => Promise<unknown>).call(svc, { name: pos[1] ?? flags["name"] ?? "", ...(flags["file"] !== undefined ? { file_path: flags["file"] } : {}) })
+    return normalizeServiceResult(value, "skills")
+  }
+  const list = svc["list"]
+  if (typeof list !== "function") return dispatchToService(ctx, "skills", args)
+  const value = await (list as (a: Record<string, unknown>) => Promise<unknown>).call(svc, { ...(flags["category"] !== undefined ? { category: flags["category"] } : {}) })
+  return normalizeServiceResult(value, "skills")
+}
+
 async function secretsHandler(ctx: HermesCommandsCliCtx, args: readonly string[]): Promise<HermesCommandsCliResult> {
   const sub = args[0]
   if (sub === "bitwarden" || sub === "onepassword" || sub === "op") {
@@ -734,11 +813,11 @@ export const HERMES_COMMANDS_VERBS: Readonly<Record<string, HermesCommandsVerbHa
   auth: authHandler("auth"),
   status: (ctx) => statusVerb(ctx),
   pause: serviceHandler("pause"),
-  cron: serviceHandler("cron"),
+  cron: cronHandler,
   webhook: serviceHandler("webhook"),
   peer: serviceHandler("peer"),
   portal: serviceHandler("portal"),
-  kanban: serviceHandler("kanban"),
+  kanban: kanbanHandler,
   project: serviceHandler("project"),
   hooks: serviceHandler("hooks"),
   doctor: (ctx) => doctorVerb(ctx),
@@ -755,7 +834,7 @@ export const HERMES_COMMANDS_VERBS: Readonly<Record<string, HermesCommandsVerbHa
   skin: serviceHandler("skin"),
   console: () => consoleVerb(),
   pairing: pairingHandler,
-  skills: serviceHandler("skills"),
+  skills: skillsHandler,
   bundles: serviceHandler("bundles"),
   machines: serviceHandler("machines"),
   plugins: serviceHandler("plugins"),
