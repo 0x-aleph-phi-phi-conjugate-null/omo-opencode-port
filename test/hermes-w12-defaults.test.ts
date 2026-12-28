@@ -842,3 +842,25 @@ describe("w12 terminal device exec", () => {
     expect(refused["code"]).toBe("hermes_terminal_device_exec_missing")
   })
 })
+
+describe("pyopen wake engine (real subprocess)", () => {
+  test("#given generated sine wav #when pyopen engine detects #then boolean verdict from real openWakeWord run", async () => {
+    const { createHermesPyOpenWakeEngine, createHermesSpeechCommandRunner } = await import("../src/kernel/local-runners.ts")
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const { tmpdir } = await import("node:os")
+    const dir = mkdtempSync(join(tmpdir(), "hermes-wake-test-"))
+    try {
+      const runner = createHermesSpeechCommandRunner()
+      const wav = join(dir, "sine.wav")
+      const gen = await runner.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ar", "16000", "-ac", "1", wav], { env: { PATH: process.env["PATH"] ?? "" } })
+      expect(gen.exitCode).toBe(0)
+      const engine = createHermesPyOpenWakeEngine(runner)
+      const detected = await engine.detects({ path: wav, mimeType: "audio/wav" })
+      expect(typeof detected).toBe("boolean")
+      expect(detected).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 120_000)
+})

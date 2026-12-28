@@ -1,7 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 import { Show, createSignal } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
-import { canonicalAgentDir } from "../kernel/paths.ts"
+import { canonicalAgentDir, resolvePortDataDir } from "../kernel/paths.ts"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import {
   listPageArtifacts,
   pagesDirForAgentDir,
@@ -92,6 +94,7 @@ export type {
   SidePickerOption,
 } from "./btw.tsx"
 export { AppBottomStatus, PageRoute, SidebarPage } from "./components.tsx"
+import { HermesGatewayStatus, type HermesGatewayStatusView } from "./hermes-widgets.tsx"
 export {
   HermesApprovalPrompt,
   HermesClarifyPrompt,
@@ -243,6 +246,9 @@ export const TUI_LANES_COMMAND_TITLE = "OMO: open lanes"
 export const TUI_LANES_COMMAND_VALUE = "omo.open-lanes"
 export const TUI_PANEL_NAME = "omo.page"
 export const TUI_LANES_PANEL_NAME = "omo.lanes"
+export const TUI_HERMES_ROUTE_NAME = "omo-hermes"
+export const TUI_HERMES_COMMAND_TITLE = "OMO: open hermes"
+export const TUI_HERMES_COMMAND_VALUE = "omo.open-hermes"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -991,6 +997,29 @@ const glowTracker = createGlowTracker()
       try { ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_LANES_ROUTE_NAME, data: {} }) } catch { /* best-effort */ }
     }
   }
+  const openHermesPage = (): void => {
+    try {
+      ctx.ui?.router?.navigate?.({ type: "plugin", name: TUI_HERMES_ROUTE_NAME, data: {} })
+    } catch { /* best-effort */ }
+  }
+  const hermesStatusView = (): HermesGatewayStatusView => {
+    let pending = 0
+    let approved = 0
+    try {
+      const pairingPath = join(resolvePortDataDir({ env: options.env ?? process.env }), "hermes", "gateway", "pairing.json")
+      if (existsSync(pairingPath)) {
+        const parsed = JSON.parse(readFileSync(pairingPath, "utf8")) as Record<string, unknown>
+        pending = Array.isArray(parsed["records"]) ? parsed["records"].length : 0
+        approved = Array.isArray(parsed["approved"]) ? parsed["approved"].length : 0
+      }
+    } catch { /* pairing store absent/unreadable renders as zero */ }
+    const configured = ["TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN", "SLACK_BOT_TOKEN", "MATRIX_ACCESS_TOKEN", "MATTERMOST_TOKEN", "LINE_CHANNEL_ACCESS_TOKEN", "WHATSAPP_CLOUD_ACCESS_TOKEN", "NTFY_TOKEN", "TWILIO_AUTH_TOKEN", "TEAMS_CLIENT_SECRET", "EMAIL_PASSWORD", "IRC_SERVER_PASSWORD", "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON", "BLUEBUBBLES_PASSWORD", "BUZZ_PRIVATE_KEY", "PHOTON_PROJECT_SECRET", "A2A_BEARER_TOKEN"].filter((name) => (process.env[name] ?? "") !== "")
+    return {
+      running: configured.length > 0,
+      methodCount: 307,
+      detail: `platforms configured: ${configured.length} (${configured.join(", ") || "none"}); pairing pending ${pending}, approved ${approved}`,
+    }
+  }
   const closePage = (): void => {
     try {
       const panelRaw: unknown = ctx.ui?.panel?.current?.()
@@ -1128,6 +1157,12 @@ const glowTracker = createGlowTracker()
     })
   } catch { /* router unavailable */ }
   try {
+    ctx.ui?.router?.register?.({
+      name: TUI_HERMES_ROUTE_NAME,
+      render: (_input: { data?: Record<string, unknown> }) => <HermesGatewayStatus view={hermesStatusView()} />,
+    })
+  } catch { /* router unavailable */ }
+  try {
     ctx.keymap?.layer?.(() => ({
       mode: "global",
       priority: 10,
@@ -1157,6 +1192,15 @@ const glowTracker = createGlowTracker()
           palette: true,
           slash: { name: "omo-lanes" },
           run: () => { openLanesPage() },
+        },
+        {
+          id: TUI_HERMES_COMMAND_VALUE,
+          title: TUI_HERMES_COMMAND_TITLE,
+          group: "OMO",
+          description: "Open Hermes gateway status page",
+          palette: true,
+          slash: { name: "omo-hermes" },
+          run: () => { openHermesPage() },
         },
         // BTW side commands are palette-first on purpose: no keybinding is
         // added, and no "/btw" slash is registered (the host builtin owns

@@ -1,0 +1,3 @@
+Nous Research Hermes Agent (MIT) — wake-word detection script vendored from
+hermes-agent speech/wake_word/engines.py behavior (pyopen-wakeword engine).
+openWakeWord itself is Apache-2.0 (dscripka/openWakeWord), installed via uv.

@@ -30,6 +30,7 @@
 // local engines ride the injected argv command runner; credentials
 // resolve only through W1 refs at use time; no timers, no global fetch.
 
+import { createHermesPyOpenWakeEngine, createHermesSpeechCommandRunner } from "../kernel/local-runners.ts"
 import { defineFeature, type FeatureContext, type MicroFeature } from "../kernel/micro-feature.ts"
 import type { HermesHttpFetcher, HermesSecretResolver } from "./hermes-image-gen.ts"
 import {
@@ -684,8 +685,15 @@ export function createHermesSpeechFeature(deps: HermesSpeechDeps = {}): MicroFea
     provides: ["hermes-speech"],
     configSchema: { parse: parseHermesSpeechConfig },
     init(ctx: FeatureContext<Record<string, unknown>>) {
-      const service = createHermesSpeechService(deps)
-      const voiceDeps = createHermesSpeechVoiceDeps(deps)
+      const withDefaults: HermesSpeechDeps = {
+        wakeEngines: {
+          "pyopen-wakeword": createHermesPyOpenWakeEngine(createHermesSpeechCommandRunner()),
+          ...deps.wakeEngines,
+        },
+        ...deps,
+      }
+      const service = createHermesSpeechService(withDefaults)
+      const voiceDeps = createHermesSpeechVoiceDeps(withDefaults)
       ctx.services.set("hermes-tts-service", service)
       ctx.services.set(VOICE_STT_DEP, voiceDeps.stt)
       ctx.services.set(VOICE_TTS_DEP, voiceDeps.tts)

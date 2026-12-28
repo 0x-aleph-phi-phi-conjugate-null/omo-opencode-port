@@ -1325,3 +1325,32 @@ export function createHermesFfmpegCropper(runner: HermesSpeechCommandRunner = cr
     }
   }
 }
+
+/** Default pyopen-wakeword engine: ffmpeg-convert audio to 16k wav, run the vendored detector via uv. */
+export function createHermesPyOpenWakeEngine(runner: HermesSpeechCommandRunner = createHermesSpeechCommandRunner()) {
+  return {
+    async detects(audio: { mimeType?: string; path?: string; bytesBase64?: string }): Promise<boolean> {
+      const { mkdtemp, readFile, rm, writeFile } = await import("node:fs/promises")
+      const { tmpdir } = await import("node:os")
+      const dir = await mkdtemp(pathJoin(tmpdir(), "hermes-wake-"))
+      try {
+        let inputPath = audio.path
+        if (inputPath === undefined || inputPath === "") {
+          if (audio.bytesBase64 === undefined || audio.bytesBase64 === "") return false
+          inputPath = pathJoin(dir, "input.bin")
+          await writeFile(inputPath, Buffer.from(audio.bytesBase64, "base64"))
+        }
+        const wavPath = pathJoin(dir, "input.wav")
+        const conv = await runner.run(["ffmpeg", "-y", "-i", inputPath, "-ar", "16000", "-ac", "1", "-f", "wav", wavPath], { env: { PATH: process.env["PATH"] ?? "" } })
+        if (conv.exitCode !== 0) return false
+        const script = new URL("../../assets/hermes-wake/pyopen_detect.py", import.meta.url)
+        const res = await runner.run(["uv", "run", "--with", "openwakeword", "python3", script.pathname, wavPath], { env: { PATH: process.env["PATH"] ?? "" } })
+        if (res.exitCode !== 0) throw new Error(`pyopen-wakeword detector failed: ${res.stderr.slice(0, 400)}`)
+        void readFile
+        return res.stdout.trim().endsWith("true")
+      } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    },
+  }
+}
