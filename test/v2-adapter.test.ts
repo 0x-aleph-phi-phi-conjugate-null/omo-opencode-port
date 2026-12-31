@@ -324,11 +324,12 @@ describe("V2 setup dual composition (server+setup entry simulation)", () => {
       // then: ledger execution reached a real child session via the default runner
       expect(taskOut["status"]).toBe("completed")
       expect(String(taskOut["result"])).toContain("DIAGOK")
-      // when: workflow start on the same composition
-      const started = await runTool(first.tools, "workflow", {
+      // when: workflow start on the same composition (detached drive; block on wait)
+      await runTool(first.tools, "workflow", {
         action: "start", workflowId: "diag-chain", maxConcurrent: 1,
         nodes: [{ id: "a", prompt: "Reply with exactly NODEOK" }],
       })
+      const started = await runTool(first.tools, "workflow", { action: "wait", workflowId: "diag-chain", detach: false })
       const counts = (started["snapshot"] as Record<string, unknown>)["counts"] as Record<string, unknown>
       // then: node completed, and the ledger<->runner re-entrancy guard kept
       // child creation at exactly one session per execution (no regress loop)
@@ -348,10 +349,11 @@ describe("V2 setup dual composition (server+setup entry simulation)", () => {
     const second = richCtx(secondHost.session)
     const secondCleanup = await createV2PluginDef({ id: "omo-opencode-port", registry: createRegistry(), announce: () => undefined }).setup(second.ctx)
     try {
-      const started2 = await runTool(second.tools, "workflow", {
+      await runTool(second.tools, "workflow", {
         action: "start", workflowId: "diag-chain-2", maxConcurrent: 1,
         nodes: [{ id: "a", prompt: "Reply with exactly NODEOK" }],
       })
+      const started2 = await runTool(second.tools, "workflow", { action: "wait", workflowId: "diag-chain-2", detach: false })
       const counts2 = (started2["snapshot"] as Record<string, unknown>)["counts"] as Record<string, unknown>
       expect(counts2).toMatchObject({ completed: 1, failed: 0 })
       expect(secondHost.calls.create).toHaveLength(1)

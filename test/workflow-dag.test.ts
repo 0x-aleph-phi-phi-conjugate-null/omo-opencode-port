@@ -28,6 +28,9 @@ function makeCtx(sharedData?: Map<string, unknown>): { ctx: FeatureContext; data
 }
 async function toolOf(ctx: FeatureContext): Promise<Tool> {
   const reg = await createWorkflowDagFeature().init(ctx); return reg.tools?.["workflow"] as Tool }
+async function settle(tool: Tool, workflowId: string, ctx?: { sessionID: string }): Promise<Record<string, unknown>> {
+  return asRec(await tool.execute({ action: "wait", workflowId, detach: false }, ctx))
+}
 function asRec(v: unknown): Record<string, unknown> { return v as Record<string, unknown> }
 function nodesOf(out: Record<string, unknown>): Array<Record<string, unknown>> {
   return asRec(out["snapshot"])["nodes"] as Array<Record<string, unknown>> }
@@ -162,10 +165,12 @@ describe("createWorkflowDagFeature", () => {
         const tool = await toolOf(ctx)
         const call = async (args: Record<string, unknown>): Promise<Record<string, unknown>> =>
           asRec(await tool.execute(args, { sessionID: "s1" }))
-        const started = await call({
+        const startedRaw = await call({
           action: "start", workflowId: "w1",
           nodes: [{ id: "a" }, { id: "b", dependsOn: ["a"] }],
         })
+        const started = await settle(tool, "w1", { sessionID: "s1" })
+        expect(startedRaw["promoted"]).toEqual(["a"])
         expect(started["promoted"]).toEqual(["a"])
         expect(started["execution"]).toBe("session-runner")
         expect(countsOf(started)).toMatchObject({ running: 0, pending: 1, failed: 1 })
@@ -206,18 +211,21 @@ describe("createWorkflowDagFeature", () => {
         const call = async (args: Record<string, unknown>): Promise<Record<string, unknown>> =>
           asRec(await tool.execute(args, { sessionID: "s1" }))
         await call({ action: "start", workflowId: "w2", nodes: [{ id: "x" }, { id: "y", dependsOn: ["x"] }] })
+        await settle(tool, "w2", { sessionID: "s1" })
         const engine = services.get("workflow-dag:w2") as DagEngine
         engine.fail("x")
         const retried = await call({ action: "retry", workflowId: "w2", nodeId: "x" })
         expect(asRec(retried["node"])["attempts"]).toBe(1)
-        expect(asRec(retried["node"])["status"]).toBe("failed")
+        const retriedSettled = await settle(tool, "w2", { sessionID: "s1" })
+        expect(nodesOf(retriedSettled).find((n) => n["id"] === "x")?.["status"]).toBe("failed")
         const waiting = await call({ action: "wait", workflowId: "w2" })
         expect(waiting["settled"]).toBe(false)
         engine.complete("x")
         const attached = await call({ action: "attach", workflowId: "w2" })
-        expect(attached["promoted"]).toEqual(["y"])
+        expect(attached["promoted"]).toContain("y")
         expect(attached["execution"]).toBe("session-runner")
-        expect(countsOf(attached)).toMatchObject({ completed: 1, failed: 1, pending: 0, running: 0 })
+        const attachedSettled = await settle(tool, "w2", { sessionID: "s1" })
+        expect(countsOf(attachedSettled)).toMatchObject({ completed: 1, failed: 1, pending: 0, running: 0 })
         engine.complete("y")
         const settled = await call({ action: "wait", workflowId: "w2" })
         expect(settled["settled"]).toBe(true)
@@ -234,9 +242,10 @@ describe("createWorkflowDagFeature", () => {
       test("#then the default runner fails the ready node with an explicit reason instead of leaving it pending", async () => {
         const { ctx } = makeCtx()
         const tool = await toolOf(ctx)
-        const started = asRec(await tool.execute({ action: "start", workflowId: "wp", nodes: [{ id: "a" }, { id: "b", dependsOn: ["a"] }] }, { sessionID: "s1" }))
-        expect(started["promoted"]).toEqual(["a"])
-        expect(started["execution"]).toBe("session-runner")
+        const startedRaw = asRec(await tool.execute({ action: "start", workflowId: "wp", nodes: [{ id: "a" }, { id: "b", dependsOn: ["a"] }] }, { sessionID: "s1" }))
+        expect(startedRaw["promoted"]).toEqual(["a"])
+        expect(startedRaw["execution"]).toBe("session-runner")
+        const started = await settle(tool, "wp", { sessionID: "s1" })
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed).toHaveLength(1)
         expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed" })
@@ -253,10 +262,11 @@ describe("createWorkflowDagFeature", () => {
         const seen: Array<Record<string, unknown>> = []
         services.set("session-runner", async (req: Record<string, unknown>) => { seen.push(req); return { status: "completed", output: `ok-${String(req["nodeId"])}` } })
         const tool = await toolOf(ctx)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wr",
           nodes: [{ id: "a", label: "Alpha", prompt: "do alpha" }, { id: "b", label: "Beta", prompt: "do beta", dependsOn: ["a"] }],
-        }, { sessionID: "s1" }))
+        }, { sessionID: "s1" })
+        const started = await settle(tool, "wr", { sessionID: "s1" })
         expect(started["execution"]).toBe("session-runner")
         expect(started["promoted"]).toEqual(["a", "b"])
         expect(seen.map((r) => r["prompt"])).toEqual(["do alpha", "do beta"])
@@ -274,10 +284,11 @@ describe("createWorkflowDagFeature", () => {
         const { ctx, services } = makeCtx()
         services.set("session-runner", { run: async (req: { nodeId: string }) => req.nodeId === "a" ? { status: "failed", error: "boom" } : { status: "completed" } })
         const tool = await toolOf(ctx)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wf", maxConcurrent: 1,
           nodes: [{ id: "a" }, { id: "b", dependsOn: ["a"] }, { id: "c" }],
-        }, { sessionID: "s1" }))
+        }, { sessionID: "s1" })
+        const started = await settle(tool, "wf", { sessionID: "s1" })
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed.map((e) => [e["nodeId"], e["status"]])).toEqual([["a", "failed"], ["c", "completed"]])
         expect(executed[0]?.["error"]).toBe("boom")
@@ -293,18 +304,22 @@ describe("createWorkflowDagFeature", () => {
         const first = makeCtx()
         first.services.set("session-runner", { executeNode: async () => { throw new Error("runner down") } })
         const toolA = await toolOf(first.ctx)
-        const failedRun = asRec(await toolA.execute({ action: "start", workflowId: "wt", nodes: [{ id: "a" }] }, { sessionID: "s1" }))
+        await toolA.execute({ action: "start", workflowId: "wt", nodes: [{ id: "a" }] }, { sessionID: "s1" })
+        const failedRun = await settle(toolA, "wt", { sessionID: "s1" })
         expect(countsOf(failedRun)).toMatchObject({ failed: 1 })
         expect((failedRun["executed"] as Array<Record<string, unknown>>)[0]).toMatchObject({ nodeId: "a", status: "failed", error: "runner down" })
         const second = makeCtx()
         let calls = 0
-        second.services.set("session-runner", async () => { calls += 1; return { status: "running", sessionID: "sess-1" } })
+        second.services.set("session-runner", async () => { calls += 1; return calls === 1 ? { status: "running", sessionID: "sess-1" } : { status: "completed", sessionID: "sess-1", output: "second try done" } })
         const toolB = await toolOf(second.ctx)
         const runningRun = asRec(await toolB.execute({ action: "start", workflowId: "wrun", nodes: [{ id: "a" }] }, { sessionID: "s1" }))
         expect(countsOf(runningRun)).toMatchObject({ running: 1 })
-        const waited = asRec(await toolB.execute({ action: "wait", workflowId: "wrun" }, { sessionID: "s1" }))
-        expect(waited["settled"]).toBe(false)
-        expect(calls).toBe(1)
+        const peeked = asRec(await toolB.execute({ action: "wait", workflowId: "wrun" }, { sessionID: "s1" }))
+        expect(peeked["settled"]).toBe(false)
+        const waited = await settle(toolB, "wrun", { sessionID: "s1" })
+        expect(waited["settled"]).toBe(true)
+        expect(countsOf(waited)).toMatchObject({ completed: 1, running: 0 })
+        expect(calls).toBe(2)
       })
     })
   })
@@ -317,13 +332,16 @@ describe("createWorkflowDagFeature", () => {
         services.set("session-runner", async () => failing ? { status: "failed", error: "no" } : { status: "completed" })
         const tool = await toolOf(ctx)
         const call = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => asRec(await tool.execute(args, { sessionID: "s1" }))
-        const started = await call({ action: "start", workflowId: "wretry", nodes: [{ id: "a" }] })
+        await call({ action: "start", workflowId: "wretry", nodes: [{ id: "a" }] })
+        const started = await settle(tool, "wretry")
         expect(countsOf(started)).toMatchObject({ failed: 1 })
         failing = false
         const retried = await call({ action: "retry", workflowId: "wretry", nodeId: "a" })
         expect(retried["execution"]).toBe("session-runner")
-        expect(asRec(retried["node"])).toMatchObject({ attempts: 1, status: "completed" })
-        expect(countsOf(retried)).toMatchObject({ completed: 1, failed: 0 })
+        expect(asRec(retried["node"])["attempts"]).toBe(1)
+        const retriedSettled = await settle(tool, "wretry")
+        expect(nodesOf(retriedSettled).find((n) => n["id"] === "a")).toMatchObject({ attempts: 1, status: "completed" })
+        expect(countsOf(retriedSettled)).toMatchObject({ completed: 1, failed: 0 })
       })
     })
   })
@@ -339,6 +357,7 @@ describe("createWorkflowDagFeature", () => {
         expect(cyclic["validation"]).toEqual(["dependency cycle: a -> b -> a"])
         expect(await call({ action: "snapshot", workflowId: "wcyc" })).toMatchObject({ error: "workflow not found" })
         await call({ action: "start", workflowId: "wkeep", nodes: [{ id: "a" }, { id: "b", dependsOn: ["a"] }] })
+        await settle(tool, "wkeep", { sessionID: "s1" })
         await call({ action: "cancel_node", workflowId: "wkeep", nodeId: "b", __userConfirmed: true })
         const amendCycle = await call({ action: "amend", workflowId: "wkeep", __userConfirmed: true, addNodes: [{ id: "z", dependsOn: ["z"] }] })
         expect(amendCycle["error"]).toBe("invalid_definition")
@@ -455,10 +474,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
           messages: async () => ({ data: [{ info: { role: "assistant", finish: "stop" }, parts: [{ type: "text", text: "alpha done" }] }] }),
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute(
+        await tool.execute(
           { action: "start", workflowId: "wa", prompt: "workspace context", nodes: [{ id: "a", label: "Alpha", prompt: "do alpha" }] },
           { sessionID: "parent-1" },
-        ))
+        )
+        const started = await settle(tool, "wa", { sessionID: "parent-1" })
         expect(started["execution"]).toBe("session-runner")
         expect(started["promoted"]).toEqual(["a"])
         expect(countsOf(started)).toMatchObject({ completed: 1, pending: 0, running: 0, failed: 0 })
@@ -479,14 +499,15 @@ describe("createWorkflowDagFeature default session-runner", () => {
           messages: async () => ({ data: { data: finishedMessages() } }),
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wb", maxConcurrent: 10,
           nodes: [
             { id: "a", label: "Alpha", prompt: "do a" },
             { id: "b", label: "Beta", prompt: "do b", dependsOn: ["a"] },
             { id: "c", label: "Gamma", prompt: "do c" },
           ],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wb", { sessionID: "parent-1" })
         expect(started["execution"]).toBe("session-runner")
         expect(started["promoted"]).toEqual(["a", "c", "b"])
         const executed = started["executed"] as Array<Record<string, unknown>>
@@ -505,10 +526,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
       test("#then the ready node fails with an explicit cannot-create reason and is never left pending or faked complete", async () => {
         const fake = makeHostCtx({ create: null })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wc",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }, { id: "b", label: "Beta", prompt: "do b", dependsOn: ["a"] }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wc", { sessionID: "parent-1" })
         expect(started["execution"]).toBe("session-runner")
         expect(started["promoted"]).toEqual(["a"])
         const executed = started["executed"] as Array<Record<string, unknown>>
@@ -531,10 +553,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
           inject: async () => ({ status: "skipped-active" as const, restored: true }),
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wd",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wd", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ failed: 1, completed: 0, pending: 0 })
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed", sessionID: "child-1" })
@@ -545,24 +568,28 @@ describe("createWorkflowDagFeature default session-runner", () => {
     })
   })
 
-  describe("#given a child session whose assistant message never finishes", () => {
-    describe("#when the poll budget is exhausted through the injected sleep", () => {
-      test("#then drive returns with the node failed as outcome_unknown instead of hanging", async () => {
+  describe("#given a child session whose assistant message stays unfinished for several polls, then finishes", () => {
+    describe("#when the default runner polls past the old 3-poll budget", () => {
+      test("#then the node completes on the terminal poll instead of failing outcome_unknown", async () => {
+        let polls = 0
         const fake = makeHostCtx({
-          messages: async () => [{ info: { role: "assistant" }, parts: [{ type: "text", text: "still working" }] }],
+          messages: async () => {
+            polls += 1
+            if (polls <= 5) return [{ info: { role: "assistant" }, parts: [{ type: "text", text: "still working" }] }]
+            return [{ info: { role: "assistant", finish: "stop", time: { completed: 99 } }, parts: [{ type: "text", text: "eventually done" }] }]
+          },
         })
-        const tool = await hostTool(fake, { maxPolls: 3, pollIntervalMs: 10 })
-        const started = asRec(await tool.execute({
+        const tool = await hostTool(fake, { pollIntervalMs: 10 })
+        await tool.execute({
           action: "start", workflowId: "we",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
-        expect(countsOf(started)).toMatchObject({ failed: 1, completed: 0 })
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "we", { sessionID: "parent-1" })
+        expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         const executed = started["executed"] as Array<Record<string, unknown>>
-        expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed" })
-        expect(String(executed[0]?.["error"])).toContain("outcome_unknown")
-        expect(String(executed[0]?.["error"])).toContain("did not finish within poll budget")
-        expect(fake.messageCalls).toEqual(["child-1", "child-1", "child-1"])
-        expect(fake.sleepCalls).toEqual([10, 10])
+        expect(executed[0]).toMatchObject({ nodeId: "a", status: "completed", output: "eventually done" })
+        expect(fake.messageCalls).toEqual(["child-1", "child-1", "child-1", "child-1", "child-1", "child-1"])
+        expect(fake.sleepCalls).toEqual([10, 10, 10, 10, 10])
       })
     })
   })
@@ -579,10 +606,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
           },
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wtoolcalls",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wtoolcalls", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed[0]).toMatchObject({ nodeId: "a", status: "completed", output: "MULTI-STEP-OK" })
@@ -593,23 +621,28 @@ describe("createWorkflowDagFeature default session-runner", () => {
   })
 
   describe("#given a child session whose assistant steps only ever finish with a tool-call variant and time.completed", () => {
-    describe("#when the poll budget is exhausted", () => {
-      test("#then the node fails as outcome_unknown with no output after 3 polls and 2 sleeps", async () => {
+    describe("#when the node is cancelled while polling", () => {
+      test("#then polling stops, the node is cancelled, and no outcome_unknown failure is produced", async () => {
         const fake = makeHostCtx({
           messages: async () => [{ info: { role: "assistant", finish: "Tool_Calls", time: { completed: 42 } }, parts: [{ type: "text", text: "still calling tools" }] }],
         })
-        const tool = await hostTool(fake, { maxPolls: 3, pollIntervalMs: 10 })
-        const started = asRec(await tool.execute({
+        const tool = await hostTool(fake, { pollIntervalMs: 10 })
+        await tool.execute({
           action: "start", workflowId: "wtoolcallsonly",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
-        expect(countsOf(started)).toMatchObject({ failed: 1, completed: 0 })
+        }, { sessionID: "parent-1" })
+        for (let i = 0; i < 50 && fake.messageCalls.length < 2; i += 1) {
+          await tool.execute({ action: "snapshot", workflowId: "wtoolcallsonly" }, { sessionID: "parent-1" })
+        }
+        const cancelled = asRec(await tool.execute({ action: "cancel_node", workflowId: "wtoolcallsonly", nodeId: "a", __userConfirmed: true }, { sessionID: "parent-1" }))
+        expect(asRec(cancelled["node"])["status"]).toBe("cancelled")
+        const started = await settle(tool, "wtoolcallsonly", { sessionID: "parent-1" })
+        expect(countsOf(started)).toMatchObject({ cancelled: 1, completed: 0, failed: 0 })
         const executed = started["executed"] as Array<Record<string, unknown>>
-        expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed" })
-        expect(executed[0]).not.toHaveProperty("output")
-        expect(String(executed[0]?.["error"])).toContain("outcome_unknown")
-        expect(fake.messageCalls).toEqual(["child-1", "child-1", "child-1"])
-        expect(fake.sleepCalls).toEqual([10, 10])
+        expect(executed[executed.length - 1]).toMatchObject({ nodeId: "a", status: "cancelled" })
+        expect(JSON.stringify(started)).not.toContain("outcome_unknown")
+        expect(fake.messageCalls.length).toBeGreaterThanOrEqual(2)
+        expect(fake.sleepCalls.every((ms) => ms === 10)).toBe(true)
       })
     })
   })
@@ -621,10 +654,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
           messages: async () => [{ info: { role: "assistant", error: { message: "model exploded" } }, parts: [] }],
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wh",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wh", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ failed: 1, completed: 0 })
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(String(executed[0]?.["error"])).toContain("model exploded")
@@ -646,10 +680,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
         const tool = await hostTool(fake, {
           runSession: async () => { depCalls += 1; return { status: "completed" } },
         })
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wf2",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wf2", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         expect(customCalls).toEqual(["a"])
         expect(depCalls).toBe(0)
@@ -668,10 +703,11 @@ describe("createWorkflowDagFeature default session-runner", () => {
         const tool = await hostTool(fake, {
           runSession: async (req) => { seen.push(req.nodeId); return { status: "completed", output: `dep-${req.nodeId}` } },
         })
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wi",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wi", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ completed: 1 })
         expect(seen).toEqual(["a"])
         expect(fake.createdTitles).toEqual([])
@@ -688,13 +724,14 @@ describe("createWorkflowDagFeature default session-runner", () => {
           create: async () => { n += 1; return { data: { data: { id: `child-${n}` } } } },
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wg", maxConcurrent: 1,
           nodes: [
             { id: "a", label: "Alpha", prompt: "do a" },
             { id: "b", label: "Beta", prompt: "do b", dependsOn: ["a"] },
           ],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wg", { sessionID: "parent-1" })
         expect(started["promoted"]).toEqual(["a", "b"])
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed.map((e) => [e["nodeId"], e["status"], e["sessionID"]])).toEqual([
@@ -759,10 +796,11 @@ describe("createWorkflowDagFeature default session-runner task-ledger transport"
         ])
         fake.services.set("task-ledger", ledger.service)
         const tool = await hostTool(fake, { pollIntervalMs: 10 })
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wta", prompt: "workspace context",
           nodes: [{ id: "a", label: "Alpha", prompt: "do alpha" }, { id: "b", label: "Beta", prompt: "work on beta", dependsOn: ["a"] }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wta", { sessionID: "parent-1" })
         expect(started["promoted"]).toEqual(["a", "b"])
         expect(countsOf(started)).toMatchObject({ completed: 2, pending: 0, running: 0, failed: 0 })
         const executed = started["executed"] as Array<Record<string, unknown>>
@@ -795,10 +833,11 @@ describe("createWorkflowDagFeature default session-runner task-ledger transport"
         ])
         fake.services.set("task-ledger", ledger.service)
         const tool = await hostTool(fake, { pollIntervalMs: 10 })
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wtf",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }, { id: "b", label: "Beta", prompt: "do b", dependsOn: ["a"] }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wtf", { sessionID: "parent-1" })
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed).toHaveLength(1)
         expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed" })
@@ -810,24 +849,49 @@ describe("createWorkflowDagFeature default session-runner task-ledger transport"
     })
   })
 
+  describe("#given a task-ledger service whose task stays running for several polls, then completes", () => {
+    describe("#when the ledger polls past the old budget", () => {
+      test("#then the node completes on the terminal poll instead of failing outcome_unknown", async () => {
+        const fake = makeHostCtx({ create: null })
+        const ledger = makeFakeTaskLedger([[{ status: "running" }, { status: "running" }, { status: "running" }, { status: "running" }, { status: "completed", result: "late task done" }]])
+        fake.services.set("task-ledger", ledger.service)
+        const tool = await hostTool(fake, { pollIntervalMs: 10 })
+        await tool.execute({
+          action: "start", workflowId: "wtd",
+          nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wtd", { sessionID: "parent-1" })
+        expect(countsOf(started)).toMatchObject({ completed: 1, pending: 0, running: 0, failed: 0 })
+        const executed = started["executed"] as Array<Record<string, unknown>>
+        expect(executed[executed.length - 1]).toMatchObject({ nodeId: "a", status: "completed", output: "late task done" })
+        expect(ledger.polls).toEqual(["workflow-dag:wtd:a:0:1", "workflow-dag:wtd:a:0:1", "workflow-dag:wtd:a:0:1", "workflow-dag:wtd:a:0:1", "workflow-dag:wtd:a:0:1"])
+        expect(fake.sleepCalls).toEqual([10, 10, 10, 10])
+        expect(JSON.stringify(started)).not.toContain("outcome_unknown")
+      })
+    })
+  })
+
   describe("#given a task-ledger service whose task never reaches a terminal status", () => {
-    describe("#when the poll budget is exhausted through the injected sleep", () => {
-      test("#then the node fails as outcome_unknown instead of hanging or staying pending", async () => {
+    describe("#when the node is cancelled while polling", () => {
+      test("#then polling stops, the node is cancelled, and no outcome_unknown failure is produced", async () => {
         const fake = makeHostCtx({ create: null })
         const ledger = makeFakeTaskLedger([[{ status: "running" }]])
         fake.services.set("task-ledger", ledger.service)
-        const tool = await hostTool(fake, { maxPolls: 3, pollIntervalMs: 10 })
-        const started = asRec(await tool.execute({
-          action: "start", workflowId: "wtd",
+        const tool = await hostTool(fake, { pollIntervalMs: 10 })
+        await tool.execute({
+          action: "start", workflowId: "wtd2",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
-        expect(countsOf(started)).toMatchObject({ failed: 1, pending: 0, running: 0, completed: 0 })
-        const executed = started["executed"] as Array<Record<string, unknown>>
-        expect(executed[0]).toMatchObject({ nodeId: "a", status: "failed" })
-        expect(String(executed[0]?.["error"])).toContain("outcome_unknown")
-        expect(String(executed[0]?.["error"])).toContain("did not reach a terminal status")
-        expect(ledger.polls).toEqual(["workflow-dag:wtd:a:0:1", "workflow-dag:wtd:a:0:1", "workflow-dag:wtd:a:0:1"])
-        expect(fake.sleepCalls).toEqual([10, 10])
+        }, { sessionID: "parent-1" })
+        for (let i = 0; i < 50 && ledger.polls.length < 2; i += 1) {
+          await tool.execute({ action: "snapshot", workflowId: "wtd2" }, { sessionID: "parent-1" })
+        }
+        const cancelled = asRec(await tool.execute({ action: "cancel_node", workflowId: "wtd2", nodeId: "a", __userConfirmed: true }, { sessionID: "parent-1" }))
+        expect(asRec(cancelled["node"])["status"]).toBe("cancelled")
+        const started = await settle(tool, "wtd2", { sessionID: "parent-1" })
+        expect(countsOf(started)).toMatchObject({ cancelled: 1, pending: 0, running: 0, completed: 0, failed: 0 })
+        expect(JSON.stringify(started)).not.toContain("outcome_unknown")
+        expect(ledger.polls.length).toBeGreaterThanOrEqual(2)
+        expect(fake.sleepCalls.every((ms) => ms === 10)).toBe(true)
       })
     })
   })
@@ -842,10 +906,11 @@ describe("createWorkflowDagFeature default session-runner task-ledger transport"
         const tool = await hostTool(fake, {
           runSession: async (req) => { seen.push(req.nodeId); return { status: "completed", output: `dep-${req.nodeId}` } },
         })
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wtp1",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wtp1", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         expect(seen).toEqual(["a"])
         expect(ledger.creates).toEqual([])
@@ -870,10 +935,11 @@ describe("createWorkflowDagFeature default session-runner task-ledger transport"
         const tool = await hostTool(fake, {
           runSession: async () => { depCalls += 1; return { status: "completed" } },
         })
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wtp2",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wtp2", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         expect(externalCalls).toEqual(["a"])
         expect(depCalls).toBe(0)
@@ -905,10 +971,11 @@ describe("createWorkflowDagFeature default session-runner task-ledger transport"
         }
         fake.services.set("task-ledger", service)
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wtr",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }, { sessionID: "parent-1" }))
+        }, { sessionID: "parent-1" })
+        const started = await settle(tool, "wtr", { sessionID: "parent-1" })
         expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         expect(creates).toHaveLength(1)
         expect(fake.createdTitles).toEqual(["workflow-dag: Alpha"])
@@ -924,10 +991,11 @@ describe("createWorkflowDagFeature default session-runner parent model inheritan
   const parentModel = { providerID: "openrouter", id: "meta/muse-ember-1.1:free" }
   const startDirect = async (fake: HostFake, workflowId: string): Promise<Record<string, unknown>> => {
     const tool = await hostTool(fake)
-    return asRec(await tool.execute({
+    await tool.execute({
       action: "start", workflowId,
       nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-    }, { sessionID: "parent-1" }))
+    }, { sessionID: "parent-1" })
+    return settle(tool, workflowId, { sessionID: "parent-1" })
   }
 
   describe("#given a host whose session.get returns the parent with a nested model", () => {
@@ -1023,10 +1091,11 @@ describe("createWorkflowDagFeature default session-runner parent model inheritan
           get: async () => ({ id: "parent-1", model: { providerID: "openrouter", id: "meta/muse-ember-1.1:free" } }),
         })
         const tool = await hostTool(fake)
-        const started = asRec(await tool.execute({
+        await tool.execute({
           action: "start", workflowId: "wmi-noparent",
           nodes: [{ id: "a", label: "Alpha", prompt: "do a" }],
-        }))
+        })
+        const started = await settle(tool, "wmi-noparent")
         expect(countsOf(started)).toMatchObject({ completed: 1, failed: 0 })
         expect(fake.getCalls).toEqual([])
         expect(fake.createdBodies).toEqual([{ title: "workflow-dag: Alpha" }])
@@ -1065,6 +1134,200 @@ describe("createWorkflowDagFeature default session-runner parent model inheritan
         expect(fake.injected).toEqual([{ sessionID: "child-1", text: "do a", source: "workflow-dag" }])
         const executed = started["executed"] as Array<Record<string, unknown>>
         expect(executed[0]).toMatchObject({ nodeId: "a", status: "completed", output: "ledger inner done" })
+      })
+    })
+  })
+})
+
+describe("DagEngine amend edits", () => {
+  describe("#given completed a->b and independent c", () => {
+    describe("#when a prompt edit is applied to a", () => {
+      test("#then a and its dependent b reset to pending while c keeps its completed result", () => {
+        const engine = new DagEngine([{ id: "a", prompt: "old a" }, { id: "b", prompt: "b", dependsOn: ["a"] }, { id: "c", prompt: "c" }])
+        engine.complete("a", { output: "a-out" }); engine.complete("b", { output: "b-out" }); engine.complete("c", { output: "c-out" })
+        const applied = engine.applyEdit({ id: "a", prompt: "new a" })
+        expect(applied.changed).toBe(true)
+        expect(applied.rerun).toEqual(["a", "b"])
+        expect(engine.getNode("a")).toMatchObject({ status: "pending", prompt: "new a" })
+        expect(engine.getNode("a")).not.toHaveProperty("output")
+        expect(engine.getNode("b")?.status).toBe("pending")
+        expect(engine.getNode("c")).toMatchObject({ status: "completed", output: "c-out" })
+        expect(engine.applyEdit({ id: "a", prompt: "new a" }).changed).toBe(false)
+      })
+    })
+  })
+})
+
+describe("createWorkflowDagFeature parity semantics", () => {
+  describe("#given a start by key", () => {
+    describe("#when the same key and definition start again, then a changed definition starts under the same key", () => {
+      test("#then the repeat reuses without re-running, and the change is definition_conflict", async () => {
+        const { ctx, services } = makeCtx()
+        let calls = 0
+        services.set("session-runner", async () => { calls += 1; return { status: "completed" } })
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", key: "k1", nodes: [{ id: "a", prompt: "do a" }] }, { sessionID: "s1" })
+        const first = await settle(tool, "k1", { sessionID: "s1" })
+        expect(countsOf(first)).toMatchObject({ completed: 1 })
+        expect(calls).toBe(1)
+        const reused = asRec(await tool.execute({ action: "start", key: "k1", nodes: [{ id: "a", prompt: "do a" }] }, { sessionID: "s1" }))
+        expect(reused["reused"]).toBe(true)
+        expect(reused["workflowId"]).toBe("k1")
+        await settle(tool, "k1", { sessionID: "s1" })
+        expect(calls).toBe(1)
+        const conflict = asRec(await tool.execute({ action: "start", key: "k1", nodes: [{ id: "a", prompt: "different" }] }, { sessionID: "s1" }))
+        expect(conflict["error"]).toBe("definition_conflict")
+      })
+    })
+  })
+
+  describe("#given completed a->b plus independent c through a recording runner", () => {
+    describe("#when amend edits a prompt", () => {
+      test("#then only a and b re-run with the new prompt and c keeps its cached result", async () => {
+        const { ctx, services } = makeCtx()
+        const seen: string[] = []
+        services.set("session-runner", async (req: Record<string, unknown>) => { seen.push(`${String(req["nodeId"])}:${String(req["prompt"])}`); return { status: "completed", output: "ok" } })
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", workflowId: "wamend", nodes: [{ id: "a", prompt: "a v1" }, { id: "b", prompt: "b v1", dependsOn: ["a"] }, { id: "c", prompt: "c v1" }] }, { sessionID: "s1" })
+        await settle(tool, "wamend", { sessionID: "s1" })
+        seen.length = 0
+        const amended = asRec(await tool.execute({ action: "amend", workflowId: "wamend", __userConfirmed: true, nodes: [{ id: "a", prompt: "a v2" }] }, { sessionID: "s1" }))
+        expect(amended["amended"]).toBe(true)
+        expect(amended["rerun"]).toEqual(["a", "b"])
+        const settledAmended = await settle(tool, "wamend", { sessionID: "s1" })
+        expect(countsOf(settledAmended)).toMatchObject({ completed: 3, pending: 0, running: 0 })
+        expect(seen).toEqual(["a:a v2", "b:b v1"])
+      })
+    })
+  })
+
+  describe("#given a node a runner keeps reporting running", () => {
+    describe("#when amend tries to edit its prompt", () => {
+      test("#then the amend is refused as amend_running_node and retry is run_still_active", async () => {
+        const { ctx, services } = makeCtx()
+        services.set("session-runner", async () => ({ status: "running", sessionID: "sess-run" }))
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", workflowId: "wrunning", nodes: [{ id: "a", prompt: "do a" }] }, { sessionID: "s1" })
+        const peek = asRec(await tool.execute({ action: "snapshot", workflowId: "wrunning" }, { sessionID: "s1" }))
+        expect(countsOf(peek)).toMatchObject({ running: 1 })
+        const refused = asRec(await tool.execute({ action: "amend", workflowId: "wrunning", __userConfirmed: true, nodes: [{ id: "a", prompt: "changed" }] }, { sessionID: "s1" }))
+        expect(refused["error"]).toBe("amend_running_node")
+        const retried = asRec(await tool.execute({ action: "retry", workflowId: "wrunning", nodeId: "a" }, { sessionID: "s1" }))
+        expect(retried["error"]).toBe("run_still_active")
+        await tool.execute({ action: "cancel_node", workflowId: "wrunning", nodeId: "a", __userConfirmed: true }, { sessionID: "s1" })
+        const settledRun = await settle(tool, "wrunning", { sessionID: "s1" })
+        expect(countsOf(settledRun)).toMatchObject({ cancelled: 1, running: 0 })
+      })
+    })
+  })
+
+  describe("#given failed nodes a and b", () => {
+    describe("#when retry runs with no ids after the runner flips to success", () => {
+      test("#then every failed node retries, and retrying a completed node is node_not_retryable", async () => {
+        const { ctx, services } = makeCtx()
+        let failing = true
+        const seen: string[] = []
+        services.set("session-runner", async (req: Record<string, unknown>) => { seen.push(String(req["nodeId"])); return failing ? { status: "failed", error: "no" } : { status: "completed" } })
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", workflowId: "wretryall", nodes: [{ id: "a" }, { id: "b" }] }, { sessionID: "s1" })
+        const failedState = await settle(tool, "wretryall", { sessionID: "s1" })
+        expect(countsOf(failedState)).toMatchObject({ failed: 2 })
+        failing = false
+        seen.length = 0
+        await tool.execute({ action: "retry", workflowId: "wretryall" }, { sessionID: "s1" })
+        const settledRetry = await settle(tool, "wretryall", { sessionID: "s1" })
+        expect(countsOf(settledRetry)).toMatchObject({ completed: 2, failed: 0 })
+        expect(seen.sort()).toEqual(["a", "b"])
+        expect(nodesOf(settledRetry).map((n) => n["attempts"])).toEqual([1, 1])
+        const refused = asRec(await tool.execute({ action: "retry", workflowId: "wretryall", nodeId: "a" }, { sessionID: "s1" }))
+        expect(refused["error"]).toBe("node_not_retryable")
+      })
+    })
+
+    describe("#when retry carries a prompt override for one node", () => {
+      test("#then the override prompt is what the runner receives", async () => {
+        const { ctx, services } = makeCtx()
+        let failing = true
+        const seen: string[] = []
+        services.set("session-runner", async (req: Record<string, unknown>) => { seen.push(String(req["prompt"])); return failing ? { status: "failed", error: "no" } : { status: "completed" } })
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", workflowId: "wretryname", nodes: [{ id: "a", prompt: "original" }] }, { sessionID: "s1" })
+        await settle(tool, "wretryname", { sessionID: "s1" })
+        failing = false
+        seen.length = 0
+        await tool.execute({ action: "retry", workflowId: "wretryname", nodeId: "a", prompt: "override prompt" }, { sessionID: "s1" })
+        const settledRetry = await settle(tool, "wretryname", { sessionID: "s1" })
+        expect(countsOf(settledRetry)).toMatchObject({ completed: 1 })
+        expect(seen).toEqual(["override prompt"])
+      })
+    })
+  })
+
+  describe("#given a failed node", () => {
+    describe("#when send revives it with a message", () => {
+      test("#then the runner receives the original prompt plus the steering message and the node completes", async () => {
+        const { ctx, services } = makeCtx()
+        let failing = true
+        const seen: string[] = []
+        services.set("session-runner", async (req: Record<string, unknown>) => { seen.push(String(req["prompt"])); return failing ? { status: "failed", error: "no" } : { status: "completed" } })
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", workflowId: "wsendrevive", nodes: [{ id: "a", prompt: "do a" }] }, { sessionID: "s1" })
+        await settle(tool, "wsendrevive", { sessionID: "s1" })
+        failing = false
+        seen.length = 0
+        const sent = asRec(await tool.execute({ action: "send", workflowId: "wsendrevive", nodeId: "a", message: "try the other approach", __userConfirmed: true }, { sessionID: "s1" }))
+        expect(sent["mode"]).toBe("revive")
+        expect(sent["delivered"]).toBe(true)
+        const settledSend = await settle(tool, "wsendrevive", { sessionID: "s1" })
+        expect(countsOf(settledSend)).toMatchObject({ completed: 1, failed: 0 })
+        expect(seen).toEqual(["do a\n\nOperator steering message: try the other approach"])
+      })
+    })
+  })
+
+  describe("#given a running node with a stored session", () => {
+    describe("#when send steers it", () => {
+      test("#then the message is injected into the stored child session", async () => {
+        const { ctx, services } = makeCtx()
+        services.set("session-runner", async () => ({ status: "running", sessionID: "sess-steer" }))
+        const injected: Array<{ sessionID: string; text: string }> = []
+        Object.assign(ctx, { injector: { inject: async (input: { sessionID: string; text: string }) => { injected.push({ sessionID: input.sessionID, text: input.text }); return { status: "dispatched" as const } }, isActive: async () => false } })
+        const tool = await toolOf(ctx)
+        await tool.execute({ action: "start", workflowId: "wsteer", nodes: [{ id: "a", prompt: "do a" }] }, { sessionID: "s1" })
+        let peek = asRec(await tool.execute({ action: "snapshot", workflowId: "wsteer" }, { sessionID: "s1" }))
+        for (let i = 0; i < 50 && nodesOf(peek).find((n) => n["id"] === "a")?.["sessionID"] !== "sess-steer"; i += 1) {
+          peek = asRec(await tool.execute({ action: "snapshot", workflowId: "wsteer" }, { sessionID: "s1" }))
+        }
+        expect(countsOf(peek)).toMatchObject({ running: 1 })
+        expect(nodesOf(peek).find((n) => n["id"] === "a")?.["sessionID"]).toBe("sess-steer")
+        const sent = asRec(await tool.execute({ action: "send", workflowId: "wsteer", nodeId: "a", message: "focus on tests", __userConfirmed: true }, { sessionID: "s1" }))
+        expect(sent["mode"]).toBe("steer")
+        expect(sent["delivered"]).toBe(true)
+        expect(injected).toEqual([{ sessionID: "sess-steer", text: "focus on tests" }])
+        await tool.execute({ action: "cancel_node", workflowId: "wsteer", nodeId: "a", __userConfirmed: true }, { sessionID: "s1" })
+        await settle(tool, "wsteer", { sessionID: "s1" })
+      })
+    })
+  })
+
+  describe("#given a persisted running node with a stored child session", () => {
+    describe("#when a fresh feature instance attaches", () => {
+      test("#then the node resumes by polling the stored session and completes without creating a new one", async () => {
+        const seeded = makeCtx()
+        seeded.data.set("workflow-dag/wresume", JSON.stringify({
+          nodes: [{ id: "a", label: "Alpha", dependsOn: [], status: "running", attempts: 0, prompt: "do a", sessionID: "child-9" }],
+          counts: { pending: 0, running: 1, completed: 0, failed: 0, cancelled: 0 },
+        }))
+        const fake = makeHostCtx()
+        fake.ctx.storage = seeded.ctx.storage
+        const tool = await hostTool(fake)
+        const attached = asRec(await tool.execute({ action: "attach", workflowId: "wresume" }, { sessionID: "parent-1" }))
+        expect(attached["execution"]).toBe("session-runner")
+        const settledResume = await settle(tool, "wresume", { sessionID: "parent-1" })
+        expect(countsOf(settledResume)).toMatchObject({ completed: 1, running: 0 })
+        expect(fake.createdTitles).toEqual([])
+        expect(fake.injected).toEqual([])
+        expect(fake.messageCalls).toEqual(["child-9"])
       })
     })
   })
